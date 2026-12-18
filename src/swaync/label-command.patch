@@ -1,11 +1,12 @@
 --- a/src/controlCenter/widgets/shared/toggleButton.vala
 +++ b/src/controlCenter/widgets/shared/toggleButton.vala
-@@ -2,11 +2,18 @@
+@@ -2,11 +2,19 @@
      class ToggleButton : Gtk.ToggleButton {
          private string command;
          private string update_command;
 +        // vegas: optional command that prints the button's label (multi-state buttons)
 +        private string label_command;
++        private string state_class = "";
          private ulong handler_id;
  
 -        public ToggleButton (string label, string command, string update_command, bool active) {
@@ -20,7 +21,7 @@
              this.label = label;
  
              this.set_has_frame (true);
-@@ -22,9 +29,20 @@
+@@ -22,9 +30,20 @@
              string msg = "";
              string[] env_additions = { "SWAYNC_TOGGLE_STATE=" + this.active.to_string () };
              yield Functions.execute_command (this.command, env_additions, out msg);
@@ -41,6 +42,27 @@
              if (update_command == "") {
                  return;
              }
+@@ -37,10 +56,19 @@
+                 Regex regex = new Regex ("\\s+$");
+                 string res = regex.replace (msg, msg.length, 0, "");
+                 GLib.SignalHandler.block (this, this.handler_id);
++                // vegas: any other word means "on, in state <word>": style class state-<word>
++                if (state_class != "") {
++                    this.remove_css_class (state_class);
++                    state_class = "";
++                }
+                 if (res.up () == "TRUE") {
+                     this.active = true;
+-                } else {
++                } else if (res.up () == "FALSE" || res == "") {
+                     this.active = false;
++                } else {
++                    state_class = "state-" + res.down ();
++                    this.add_css_class (state_class);
++                    this.active = true;
+                 }
+                 GLib.SignalHandler.unblock (this, this.handler_id);
+             } catch (RegexError e) {
 --- a/src/controlCenter/widgets/buttonsGrid/buttonsGrid.vala
 +++ b/src/controlCenter/widgets/buttonsGrid/buttonsGrid.vala
 @@ -17,6 +17,8 @@
