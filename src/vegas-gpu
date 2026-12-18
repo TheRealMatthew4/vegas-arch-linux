@@ -1,0 +1,10 @@
+#!/bin/sh
+# vegas-gpu NAME CMD [ARGS...]: run a GTK4 program with GPU drawing (Mali, through hybris-run).
+# If the flag file $XDG_RUNTIME_DIR/NAME.software exists (left by a crash), draw in software instead.
+[ $# -ge 2 ] || { echo "usage: vegas-gpu name command [args...]" >&2; exit 2; }
+name=$1; shift
+export VEGAS_GPU="$name"
+if [ -e "$XDG_RUNTIME_DIR/$name.software" ]; then
+  GSK_RENDERER=cairo exec "$@"
+fi
+GSK_RENDERER=gl exec /usr/local/bin/hybris-run "$@"

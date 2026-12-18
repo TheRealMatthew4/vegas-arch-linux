@@ -1,0 +1,10 @@
+[Unit]
+Description=Raise GPU clock while the screen is touched
+
+[Service]
+ExecStart=/usr/local/bin/vegas-touchboost
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

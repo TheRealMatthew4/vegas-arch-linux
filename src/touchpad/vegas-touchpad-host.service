@@ -1,0 +1,10 @@
+[Unit]
+Description=Phone as touchpad (PC side)
+
+[Service]
+ExecStart=%h/.local/bin/vegas-touchpad-host
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

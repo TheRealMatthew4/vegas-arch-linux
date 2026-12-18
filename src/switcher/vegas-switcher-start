@@ -1,0 +1,22 @@
+#!/bin/sh
+# Run the app switcher on the GPU, restarting it if it dies. After a crash it draws in software
+# until reboot, so a GPU problem cannot leave the phone without an app switcher.
+flag="$XDG_RUNTIME_DIR/vegas-switcher.software"
+# errors are kept here, to see why it misbehaved
+exec >>"$XDG_RUNTIME_DIR/vegas-switcher.log" 2>&1
+while :; do
+  if [ -e "$flag" ]; then
+    LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=cairo /usr/local/bin/vegas-switcher
+  else
+    LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=gl \
+      /usr/local/bin/hybris-run /usr/local/bin/vegas-switcher
+  fi
+  rc=$?
+  # 138 (USR1): vegas-sleep asks for a fresh start, as the display reset closes its surfaces
+  [ $rc -eq 138 ] && continue
+  # 0: asked to quit. 129-143: killed on purpose (HUP, INT, TERM)
+  case $rc in 0|129|130|137|143) exit 0 ;; esac
+  [ -S "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0}" ] || exit 0
+  touch "$flag"
+  sleep 1
+done

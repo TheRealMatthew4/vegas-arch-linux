@@ -1,0 +1,1155 @@
+#!/usr/bin/python3
+"""vegas-drawer: phone app drawer that follows the finger.
+
+Swipe up on the bare desktop to pull it out, swipe down on it to put it away. A transparent
+layer just above the wallpaper catches the swipe (a second process, --catcher), so it only
+happens where no window covers the desktop.
+
+Folders: tap to open, tap the name to rename. Press and hold, then drag, to organize: drop on
+the middle of another app to make a folder, on a folder to add it, on the edge of a tile to
+move it there, out of an open folder to take it out. The pinned row and the home screen can be
+rearranged the same way. Press and hold without moving for a menu.
+
+"Add to home screen" in that menu puts the app on the wallpaper (drawn by the catcher
+process), in a grid where it can be dragged to any square; dropping on another icon swaps
+them. Press and hold it there to remove it.
+
+Control: gapplication action org.archvegas.Drawer toggle|open|close|power
+(power shows the Android-style power menu; --power shows only that, for desktop mode)
+Started by vegas-drawer-start, which provides the GPU setup and gtk4-layer-shell.
+"""
+import json
+import os
+import shlex
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Graphene", "1.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Graphene, Gtk, Pango
+from gi.repository import Gtk4LayerShell as LayerShell
+
+sys.path.append("/usr/local/lib/vegas-power")
+from powermenu import PowerMenu
+
+APP_ID = "org.archvegas.Drawer"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+OPEN_FLAG = RUNTIME / "vegas-drawer-open"    # read by vegas-bard and the bottom bar
+ENV_FILE = RUNTIME / "vegas-drawer.env"      # environment from before the GPU setup
+# Exists while a finger is on one of our icons: vegas-longpress then buzzes but does not
+# right-click, which would cancel the touch
+HOLD_FLAG = RUNTIME / "vegas-drawer-holding"
+PIN_FILE = Path.home() / ".cache/nwg-pin-cache"   # same pins nwg-drawer used
+
+SLOP = 8             # travel before the sheet starts following (logical px)
+FLING = 350.0        # release speed that decides regardless of position (px/s)
+OPEN_AT = 0.3        # opening: stays open if pulled out further than this
+CLOSE_AT = 0.7       # closing: closes if pushed below this
+HOLD_MS = 420        # press this long to pick an app up
+DRAG_SLOP = 14       # a held app counts as dragged beyond this
+FOLDER_FILE = Path.home() / ".config/vegas-drawer/folders.json"
+HOME_FILE = Path.home() / ".config/vegas-drawer/home.json"
+ORDER_FILE = Path.home() / ".config/vegas-drawer/order.json"
+ICON = 72            # app icons, in the drawer and on the home screen
+COLUMNS, ROWS = 4, 6     # home screen grid (6 x 4 in landscape, where 6 rows do not fit)
+EDGE = 0.27          # this far in from a tile's side means "move here", further in "onto it"
+ANIM_US = 220000.0   # same easing and length as Quick Settings
+
+CSS = """
+window.vegas-drawer { background: transparent; }
+.sheet { background: #0c1018; border-radius: 24px 24px 0 0; }
+.root { color: #eef2f8; font-family: "Noto Sans", "Symbols Nerd Font", sans-serif; }
+.handle { background: rgba(255, 255, 255, 0.35); border-radius: 3px;
+          min-width: 44px; min-height: 5px; margin: 8px 0 4px 0; }
+.root entry { background: rgba(255, 255, 255, 0.10); color: #ffffff; border: none;
+              border-radius: 18px; padding: 4px 14px; min-height: 34px; font-size: 15px; }
+.root button { background: none; border: none; box-shadow: none; color: #eef2f8;
+               padding: 8px 1px; border-radius: 14px; font-size: 14px; min-height: 0; }
+.root button:active, .root button.drop { background: rgba(88, 166, 255, 0.35); }
+.root button.lifted { opacity: 0.3; }
+.root .cell { border-radius: 22px; }
+.root .cell.drop { background: rgba(88, 166, 255, 0.28); }
+.root button.before { border-left: 3px solid #58a6ff; }
+.root button.after { border-right: 3px solid #58a6ff; }
+.pinned { border-bottom: 1px solid rgba(255, 255, 255, 0.14); padding-bottom: 4px; }
+.root flowboxchild { padding: 0; }
+.folder-icon { background: rgba(255, 255, 255, 0.13); border-radius: 20px;
+               min-width: 72px; min-height: 72px; }
+.root button.scrim, .root button.scrim:active { background: rgba(0, 0, 0, 0.6);
+                                                border-radius: 24px 24px 0 0; }
+.card { background: #1a2130; border-radius: 26px; padding: 14px 8px; }
+.root entry.foldername { font-size: 18px; margin: 0 24px 10px 24px; }
+.root .card button.menuitem { font-size: 16px; padding: 14px 24px; }
+.menutitle { font-size: 13px; opacity: 0.65; margin: 0 16px 4px 16px; }
+"""
+
+
+def clamp(v):
+    return max(0.0, min(1.0, v))
+
+
+def read_pins():
+    try:
+        return [ln for ln in PIN_FILE.read_text().split("\n") if ln]
+    except OSError:
+        return []
+
+
+def read_list(path):
+    try:
+        return [str(a) for a in json.loads(path.read_text())]
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def write_json(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, indent=1) + "\n")
+    os.replace(tmp, path)
+
+
+def write_pins(pins):
+    PIN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    PIN_FILE.write_text("".join(p + "\n" for p in pins))
+
+
+def moved_next_to(items, item, target, after):
+    """items with item placed beside target, or at the end if there is no such target."""
+    items = [i for i in items if i != item]
+    at = items.index(target) + after if target in items else len(items)
+    items.insert(at, item)
+    return items
+
+
+def load_folders():
+    try:
+        folders = [{"id": str(f.get("id") or ""), "name": str(f["name"]), "apps": list(f["apps"])}
+                   for f in json.loads(FOLDER_FILE.read_text())]
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return []
+    if any(not f["id"] for f in folders):
+        for f in folders:
+            f["id"] = f["id"] or uuid.uuid4().hex[:8]
+        save_folders(folders)
+    return folders
+
+
+def save_folders(folders):
+    write_json(FOLDER_FILE, [f for f in folders if f["apps"]])
+
+
+def read_home():
+    """The home screen, square by square: an app id or None."""
+    try:
+        data = json.loads(HOME_FILE.read_text())
+        known = {i.get_id() for i in Gio.AppInfo.get_all()}
+        slots = [a if isinstance(a, str) and a in known else None for a in data]
+    except (OSError, ValueError, TypeError):
+        slots = []
+    return (slots + [None] * (COLUMNS * ROWS))[:COLUMNS * ROWS]
+
+
+def toggle_home(app_id):
+    """Remove the app from the home screen, or put it in the first free square."""
+    slots = read_home()
+    if app_id in slots:
+        slots[slots.index(app_id)] = None
+    elif None in slots:
+        slots[slots.index(None)] = app_id
+    write_json(HOME_FILE, slots)
+
+
+def app_tile(picture, name):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    box.append(picture)
+    box.append(Gtk.Label(label=name, ellipsize=Pango.EllipsizeMode.END,
+                         max_width_chars=12, width_chars=8))
+    return Gtk.Button(child=box, focusable=False)
+
+
+def item_under(win, x, y):
+    widget = win.pick(x, y, Gtk.PickFlags.DEFAULT)
+    while widget is not None and not hasattr(widget, "item"):
+        widget = widget.get_parent()
+    return widget
+
+
+def inside(win, widget, x, y):
+    ok, bounds = widget.compute_bounds(win)
+    return ok and (bounds.get_x() <= x <= bounds.get_x() + bounds.get_width()
+                   and bounds.get_y() <= y <= bounds.get_y() + bounds.get_height())
+
+
+def across(win, widget, x):
+    """How far x is from the left of widget to its right, 0..1."""
+    ok, bounds = widget.compute_bounds(win)
+    return clamp((x - bounds.get_x()) / max(1, bounds.get_width())) if ok else 0.5
+
+
+class Hover:
+    """Marks the tile a carried icon is over, and how it would be dropped there."""
+
+    def __init__(self):
+        self.widget = None
+        self.zone = None
+
+    def set(self, widget, zone=None):
+        css = {"on": "drop", "before": "before", "after": "after"}
+        if self.widget is not None:
+            self.widget.remove_css_class(css[self.zone])
+        self.widget, self.zone = widget, zone if widget is not None else None
+        if widget is not None:
+            widget.add_css_class(css[zone])
+
+
+def dim_layer(dismiss, top):
+    """A dimmed layer with a card on it; tapping outside the card dismisses it."""
+    scrim = Gtk.Button(focusable=False)
+    scrim.add_css_class("scrim")
+    scrim.connect("clicked", lambda _b: dismiss())
+    layer = Gtk.Overlay(child=scrim, visible=False)
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                   halign=Gtk.Align.CENTER, valign=Gtk.Align.START, margin_top=top)
+    card.add_css_class("card")
+    layer.add_overlay(card)
+    return layer, card
+
+
+def fill_menu(card, title, entries, close):
+    while (child := card.get_first_child()) is not None:
+        card.remove(child)
+    label = Gtk.Label(label=title, ellipsize=Pango.EllipsizeMode.END, max_width_chars=28)
+    label.add_css_class("menutitle")
+    card.append(label)
+    for text, action in entries:
+        button = Gtk.Button(label=text, focusable=False)
+        button.add_css_class("menuitem")
+        button.connect("clicked", lambda _b, f=action: (close(), f()))
+        card.append(button)
+
+
+def app_icon(info, size):
+    icon = Gtk.Image(pixel_size=size)
+    if info.get_icon() is not None:
+        icon.set_from_gicon(info.get_icon())
+    else:
+        icon.set_from_icon_name("application-x-executable")
+    return icon
+
+
+def launch(info):
+    """Start an app with the session's own environment, not the drawer's GPU setup."""
+    try:
+        orig = dict(e.split("=", 1) for e in ENV_FILE.read_text().split("\0") if "=" in e)
+    except OSError:
+        orig = dict(os.environ)
+    orig.pop("LD_PRELOAD", None)
+    ctx = Gdk.Display.get_default().get_app_launch_context()
+    for key in set(os.environ) - set(orig):
+        ctx.unsetenv(key)
+    for key, value in orig.items():
+        ctx.setenv(key, value)
+    try:
+        if info.get_boolean("Terminal"):
+            argv = [a for a in shlex.split(info.get_commandline()) if not a.startswith("%")]
+            subprocess.Popen(["foot", *argv], env=orig, start_new_session=True)
+        else:
+            info.launch([], ctx)
+    except (GLib.Error, OSError) as e:
+        print(f"vegas-drawer: cannot start {info.get_id()}: {e}", flush=True)
+
+
+class Sheet(Gtk.Widget):
+    """Draws its child slid down by the hidden fraction. The child is not redrawn while it
+    moves, so a frame costs very little."""
+
+    def __init__(self, child):
+        super().__init__(hexpand=True, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
+        self.set_layout_manager(Gtk.BinLayout())
+        self.child = child
+        child.set_parent(self)
+        self.reveal = 0.0
+
+    def do_snapshot(self, snapshot):
+        # Dim what is behind. It also guarantees every frame changes something: with nothing
+        # damaged the compositor sends no frame callback and an animation stalls for seconds
+        dim = Gdk.RGBA()
+        dim.alpha = 0.01 + 0.5 * self.reveal
+        top = (1.0 - self.reveal) * self.get_height()
+        # Only where the sheet is not (plus its rounded corners), so no pixel is painted twice
+        snapshot.append_color(dim, Graphene.Rect().init(0, 0, self.get_width(), top + 24))
+        snapshot.save()
+        snapshot.translate(Graphene.Point().init(0, top))
+        self.snapshot_child(self.child, snapshot)
+        snapshot.restore()
+
+
+class Tracker:
+    """Release speed over the last 100 ms."""
+
+    def __init__(self):
+        self.trail = []
+
+    def add(self, y):
+        now = time.monotonic()
+        self.trail = [t for t in self.trail if now - t[0] <= 0.1]
+        self.trail.append((now, y))
+
+    def speed(self):
+        if len(self.trail) < 2 or time.monotonic() - self.trail[-1][0] > 0.1:
+            return 0.0    # finger rested before lifting
+        (t0, y0), (t1, y1) = self.trail[0], self.trail[-1]
+        return (y1 - y0) / (t1 - t0) if t1 - t0 > 0.01 else 0.0
+
+
+def layer_window(name, layer):
+    """A see-through window filling the space between the bars."""
+    win = Gtk.Window()
+    win.add_css_class(name)
+    win.remove_css_class("background")
+    LayerShell.init_for_window(win)
+    LayerShell.set_namespace(win, name)
+    LayerShell.set_layer(win, layer)
+    for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                 LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+        LayerShell.set_anchor(win, edge, True)
+    return win
+
+
+def add_css(css):
+    provider = Gtk.CssProvider()
+    provider.load_from_string(css)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+
+class Catcher:
+    """The surface between the wallpaper and the windows: the home screen icons, and an upward
+    swipe on it becomes pull / pull-end actions on the drawer. It runs as its own process drawing
+    in software: as a GPU surface its buffer could show stale video memory, smearing old frames
+    over the screen."""
+
+    def __init__(self):
+        Gtk.init()
+        # Not fully transparent: with nothing to draw GTK never maps the surface
+        add_css(CSS + "window.vegas-desktop { background: rgba(0, 0, 0, 0.004); }")
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.drawer = Gio.DBusActionGroup.get(bus, APP_ID, "/org/archvegas/Drawer")
+        self.opening = False
+        self.value = 0.0
+        self.held = None
+        self.hold_timer = 0
+        self.win = layer_window("vegas-desktop", LayerShell.Layer.BOTTOM)
+
+        area = self.area = Gtk.Grid(row_homogeneous=True, column_homogeneous=True, hexpand=True,
+                        vexpand=True, margin_top=8, margin_bottom=8, margin_start=4,
+                        margin_end=4)
+        self.cells = []
+        for n in range(COLUMNS * ROWS):
+            cell = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, hexpand=True, vexpand=True)
+            cell.add_css_class("cell")
+            area.attach(cell, n % COLUMNS, n // COLUMNS, 1, 1)
+            self.cells.append(cell)
+        root = Gtk.Overlay(child=area)
+        root.add_css_class("root")
+        self.menu_layer, self.menu_card = dim_layer(self.close_menu, 200)
+        self.menu_card.set_size_request(300, -1)
+        root.add_overlay(self.menu_layer)
+        self.ghost_layer = Gtk.Fixed(can_target=False)
+        root.add_overlay(self.ghost_layer)
+        self.ghost = None
+        self.hover = Hover()
+
+        drag = Gtk.GestureDrag(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        drag.connect("drag-begin", self.begin)
+        drag.connect("drag-update", self.update)
+        drag.connect("drag-end", lambda *_: self.end(cancelled=False))
+        drag.connect("cancel", lambda *_: self.end(cancelled=True))
+        self.win.add_controller(drag)
+        self.win.set_child(root)
+
+        HOME_FILE.parent.mkdir(parents=True, exist_ok=True)
+        self.file = Gio.File.new_for_path(str(HOME_FILE))
+        self.watch = self.file.monitor_file(Gio.FileMonitorFlags.WATCH_MOVES, None)
+        self.watch.connect("changed", lambda *_: self.fill())
+        self.apps = Gio.AppInfoMonitor.get()
+        self.apps.connect("changed", lambda _m: self.fill())
+        self.fill()
+        self.win.present()
+        self.across = COLUMNS
+        self.win.get_surface().connect(
+            "layout", lambda _s, width, height: GLib.idle_add(self.arrange, width > height))
+
+    def arrange(self, landscape):
+        across = ROWS if landscape else COLUMNS
+        if across != self.across:
+            self.across = across
+            for cell in self.cells:
+                self.area.remove(cell)
+            for n, cell in enumerate(self.cells):
+                self.area.attach(cell, n % across, n // across, 1, 1)
+        return GLib.SOURCE_REMOVE
+
+    def fill(self):
+        by_id = {i.get_id(): i for i in Gio.AppInfo.get_all()}
+        for cell, app_id in zip(self.cells, read_home()):
+            while (child := cell.get_first_child()) is not None:
+                cell.remove(child)
+            if app_id in by_id:
+                info = by_id[app_id]
+                button = app_tile(app_icon(info, ICON), info.get_display_name())
+                button.set_halign(Gtk.Align.CENTER)
+                button.set_valign(Gtk.Align.CENTER)
+                button.set_vexpand(True)
+                button.item = info
+                button.connect("clicked", lambda b: launch(b.item))
+                cell.append(button)
+
+    def close_menu(self):
+        self.menu_layer.set_visible(False)
+
+    def cancel_hold(self):
+        if self.hold_timer:
+            GLib.source_remove(self.hold_timer)
+            self.hold_timer = 0
+
+    def show_menu(self, gesture):
+        self.hold_timer = 0
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)    # lifting must not launch it
+        self.holding = True
+        info = self.held
+        fill_menu(self.menu_card, info.get_display_name(),
+                  [("Remove from home screen", lambda: toggle_home(info.get_id()))],
+                  self.close_menu)
+        self.menu_layer.set_visible(True)
+        return GLib.SOURCE_REMOVE
+
+    def begin(self, gesture, x, y):
+        self.opening = False
+        self.holding = False
+        self.start = (x, y)
+        self.track = Tracker()
+        self.cancel_hold()
+        widget = None if self.menu_layer.get_visible() else item_under(self.win, x, y)
+        if widget is not None:
+            HOLD_FLAG.touch()
+            self.held = widget.item
+            self.hold_timer = GLib.timeout_add(HOLD_MS, self.show_menu, gesture)
+
+    def carry(self, dx, dy):
+        x, y = self.start[0] + dx, self.start[1] + dy
+        if self.ghost is None:
+            if dx * dx + dy * dy <= DRAG_SLOP ** 2:
+                return
+            self.close_menu()    # moving after a hold drags the icon instead
+            self.ghost = app_icon(self.held, ICON + 12)
+            self.ghost_layer.put(self.ghost, x - 42, y - 72)
+        self.ghost_layer.move(self.ghost, x - 42, y - 72)
+        target = next((c for c in self.cells if inside(self.win, c, x, y)), None)
+        self.hover.set(target, "on")
+
+    def put_down(self, cancelled):
+        target = self.hover.widget
+        self.hover.set(None)
+        self.ghost_layer.remove(self.ghost)
+        self.ghost = None
+        if target is not None and not cancelled:
+            slots = read_home()
+            if self.held.get_id() not in slots:    # removed while it was being dragged
+                return self.fill()
+            here, there = slots.index(self.held.get_id()), self.cells.index(target)
+            slots[here], slots[there] = slots[there], slots[here]    # swaps if taken
+            write_json(HOME_FILE, slots)
+
+    def update(self, gesture, dx, dy):
+        if self.holding:
+            self.carry(dx, dy)
+            return
+        if dx * dx + dy * dy > SLOP ** 2:
+            self.cancel_hold()
+        if not self.opening:
+            if self.menu_layer.get_visible() or -dy < SLOP or -dy < abs(dx) * 1.25:
+                return
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+            self.opening = True
+        self.track.add(dy)
+        self.value = clamp((-dy - SLOP) / max(1, self.win.get_height()))
+        self.drawer.activate_action("pull", GLib.Variant("d", self.value))
+
+    def end(self, cancelled):
+        self.cancel_hold()
+        HOLD_FLAG.unlink(missing_ok=True)
+        if self.ghost is not None:
+            self.put_down(cancelled)
+        if self.opening:
+            self.opening = False
+            speed = self.track.speed()
+            up = speed < 0 if abs(speed) >= FLING else self.value >= OPEN_AT
+            self.drawer.activate_action("pull-end", GLib.Variant("b", up and not cancelled))
+
+
+def power_window(on_close):
+    """The power menu over the whole screen, bars included."""
+    win = layer_window("vegas-power", LayerShell.Layer.OVERLAY)
+    LayerShell.set_exclusive_zone(win, -1)
+
+    def closed():
+        win.set_visible(False)
+        on_close()
+
+    menu = PowerMenu(closed)
+    win.set_child(menu)
+
+    def show():
+        win.present()
+        menu.show_menu()
+
+    return win, show
+
+
+class Drawer(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.anim = 0
+        self.win = None
+        self.opening = False    # a pull from the desktop is in progress
+        self.closing = False    # a push on the sheet is in progress
+        self.travel = 1000.0
+        self.folders = []
+        self.by_id = {}
+        self.folder = None      # the folder being shown
+        self.held = None        # tile under a finger that may be picked up
+        self.picked = None      # (kind, key) being carried
+        self.hold_timer = 0
+        self.scroll_tick = 0
+        self.hover = Hover()
+        self.top = []           # order of what the drawer shows outside folders
+
+    # ---- setup -----------------------------------------------------------------------
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        add_css(CSS)
+
+        self.power, self.show_power = power_window(lambda: None)
+        self.power.set_application(self)
+        for name, fn in (("toggle", self.toggle), ("open", self.open), ("close", self.close),
+                         ("power", self.show_power)):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _p, f=fn: f())
+            self.add_action(action)
+        for name, kind, fn in (("pull", "d", self.pull), ("pull-end", "b", self.pull_end)):
+            action = Gio.SimpleAction.new(name, GLib.VariantType.new(kind))
+            action.connect("activate", lambda _a, p, f=fn: f(p.unpack()))
+            self.add_action(action)
+
+        HOLD_FLAG.unlink(missing_ok=True)
+        self.build_drawer()
+        self.monitor = Gio.AppInfoMonitor.get()
+        self.monitor.connect("changed", lambda _m: self.fill())
+        OPEN_FLAG.unlink(missing_ok=True)
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
+        self.hold()
+        self.warm_up()
+
+    def warm_up(self):
+        """Draw the sheet once, all but invisibly, so the first real swipe does not wait for
+        icons to load and shaders to compile."""
+        self.win.set_opacity(0.01)
+        self.sheet.reveal = 1.0
+        self.win.present()
+        self.win.set_focus(None)
+
+        def done():
+            if not OPEN_FLAG.exists():    # unless it was asked for meanwhile
+                self.win.set_visible(False)
+                self.sheet.reveal = 0.0
+            self.win.set_opacity(1.0)
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add(700, done)
+
+    def do_activate(self):
+        pass
+
+    def do_shutdown(self):
+        OPEN_FLAG.unlink(missing_ok=True)
+        Gtk.Application.do_shutdown(self)
+
+    def build_drawer(self):
+        self.win = layer_window("vegas-drawer", LayerShell.Layer.OVERLAY)
+        self.win.set_application(self)
+        LayerShell.set_keyboard_mode(self.win, LayerShell.KeyboardMode.ON_DEMAND)
+
+        panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        panel.add_css_class("sheet")
+        handle = Gtk.Box(halign=Gtk.Align.CENTER)
+        handle.add_css_class("handle")
+        panel.append(handle)
+
+        top = Gtk.Box(spacing=4, margin_start=16, margin_end=8)
+        self.search = Gtk.SearchEntry(placeholder_text="Type to search", hexpand=True)
+        self.search.set_search_delay(30)
+        self.search.connect("search-changed", lambda _e: self.filter())
+        # The on-screen keyboard keeps the word being typed as "preedit" until a space, so it
+        # is not in get_text() yet: watch it too, or results only appear after each word
+        self.preedit = ""
+        self.search.get_delegate().connect("preedit-changed", self.on_preedit)
+        self.search.connect("activate", lambda _e: self.launch_first())
+        self.search.connect("stop-search", lambda _e: self.close())
+        top.append(self.search)
+        cross = Gtk.Button(label="✕", focusable=False)
+        cross.set_size_request(40, -1)
+        cross.connect("clicked", lambda _b: self.close())
+        top.append(cross)
+        panel.append(top)
+
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                       margin_start=4, margin_end=4, valign=Gtk.Align.START)
+        self.pinned = self.grid()
+        self.pinned.add_css_class("pinned")
+        self.apps = self.grid()
+        self.apps.set_filter_func(lambda child: self.matches(child.get_child()))
+        body.append(self.pinned)
+        body.append(self.apps)
+        self.scroller = Gtk.ScrolledWindow(child=body, vexpand=True,
+                                           hscrollbar_policy=Gtk.PolicyType.NEVER)
+        panel.append(self.scroller)
+
+        root = Gtk.Overlay(child=panel)
+        root.add_css_class("root")
+        self.folder_layer, self.folder_card = dim_layer(self.close_folder, 70)
+        self.folder_name = Gtk.Entry(xalign=0.5, placeholder_text="Folder name")
+        self.folder_name.add_css_class("foldername")
+        self.folder_name.connect("changed", lambda _e: self.rename())
+        self.folder_name.connect("activate", lambda _e: self.win.set_focus(None))
+        focus = Gtk.EventControllerFocus()
+        focus.connect("enter", lambda _c: GLib.timeout_add(
+            200, lambda: self.folder_name.select_region(0, -1) and False))
+        self.folder_name.add_controller(focus)
+        self.folder_card.append(self.folder_name)
+        self.folder_grid = self.grid()
+        self.folder_grid.set_min_children_per_line(3)
+        self.folder_grid.set_max_children_per_line(4)
+        self.folder_card.append(self.folder_grid)
+        self.folder_card.set_size_request(440, -1)
+        self.menu_layer, self.menu_card = dim_layer(self.close_menu, 70)
+        self.menu_card.set_size_request(300, -1)
+        self.ghost_layer = Gtk.Fixed(can_target=False)
+        for widget in (self.folder_layer, self.menu_layer, self.ghost_layer):
+            root.add_overlay(widget)
+        self.sheet = Sheet(root)
+        self.win.set_child(self.sheet)
+        push = Gtk.GestureDrag(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        push.connect("drag-begin", self.push_begin)
+        push.connect("drag-update", self.push_update)
+        push.connect("drag-end", self.push_end)
+        push.connect("cancel", self.push_cancel)
+        self.win.add_controller(push)
+        self.fill()
+
+    def grid(self):
+        return Gtk.FlowBox(homogeneous=True, min_children_per_line=4, max_children_per_line=4,
+                           selection_mode=Gtk.SelectionMode.NONE, row_spacing=6, column_spacing=4)
+
+    def tile(self, picture, name, item):
+        button = app_tile(picture, name)
+        button.item = item
+        return button
+
+    def button(self, info):
+        button = self.tile(app_icon(info, ICON), info.get_display_name(), ("app", info.get_id()))
+        button.info = info
+        button.connect("clicked", lambda b: self.start_app(b.info))
+        return button
+
+    def folder_button(self, folder):
+        icon = Gtk.Box(halign=Gtk.Align.CENTER)
+        icon.add_css_class("folder-icon")
+        mini = Gtk.Grid(row_spacing=4, column_spacing=4, hexpand=True,
+                        halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        apps = [self.by_id[a] for a in folder["apps"] if a in self.by_id]
+        for n, info in enumerate(apps[:4]):
+            mini.attach(app_icon(info, 30), n % 2, n // 2, 1, 1)
+        icon.append(mini)
+        button = self.tile(icon, folder["name"] or "Folder", ("folder", folder))
+        button.info = None
+        button.connect("clicked", lambda b: self.open_folder(folder))
+        return button
+
+    def fill(self):
+        infos = [i for i in Gio.AppInfo.get_all()
+                 if not i.get_nodisplay() and not i.get_is_hidden()
+                 and not i.get_string("OnlyShowIn")]
+        infos.sort(key=lambda i: i.get_display_name().casefold())
+        self.by_id = {i.get_id(): i for i in infos}
+        self.folders = load_folders()
+        self.apps.remove_all()
+        self.pinned.remove_all()
+        folders = {"folder:" + f["id"]: f for f in self.folders
+                   if any(a in self.by_id for a in f["apps"])}
+        foldered = {a for f in self.folders for a in f["apps"]}
+        default = [*folders, *(i.get_id() for i in infos if i.get_id() not in foldered)]
+        known = set(default)
+        saved = [k for k in dict.fromkeys(read_list(ORDER_FILE)) if k in known]
+        self.top = saved + [k for k in default if k not in set(saved)]
+        for key in self.top:
+            self.apps.append(self.folder_button(folders[key]) if key in folders
+                             else self.button(self.by_id[key]))
+        for info in infos:    # only shown by a search
+            if info.get_id() in foldered:
+                self.apps.append(self.button(info))
+        pins = [self.by_id[p] for p in read_pins() if p in self.by_id]
+        for info in pins:
+            self.pinned.append(self.button(info))
+        self.pinned.set_visible(bool(pins) and not self.query())
+        if self.folder is not None:    # refresh the one on screen
+            was = self.folder["id"]
+            again = next((f for f in self.folders if f["id"] == was), None)
+            self.folder = None
+            if again is not None and self.folder_layer.get_visible():
+                self.open_folder(again)
+            else:
+                self.folder_layer.set_visible(False)
+
+    def toggle_pin(self, app_id):
+        pins = read_pins()
+        pins.remove(app_id) if app_id in pins else pins.append(app_id)
+        write_pins(pins)
+        self.fill()
+
+    # ---- folders ---------------------------------------------------------------------
+    def folder_of(self, app_id):
+        return next((f for f in self.folders if app_id in f["apps"]), None)
+
+    def open_folder(self, folder):
+        self.folder = None      # so that setting the text is not taken for a rename
+        self.folder_name.set_text(folder["name"])
+        self.folder = folder
+        self.folder_grid.remove_all()
+        for app_id in folder["apps"]:
+            if app_id in self.by_id:
+                self.folder_grid.append(self.button(self.by_id[app_id]))
+        self.folder_layer.set_visible(True)
+        self.win.set_focus(None)
+
+    def rename(self):
+        if self.folder is not None:
+            self.folder["name"] = self.folder_name.get_text()
+            save_folders(self.folders)
+
+    def close_folder(self):
+        if self.folder is None:
+            return
+        self.win.set_focus(None)
+        if not self.folder["name"].strip():
+            self.folder["name"] = "Folder"
+            save_folders(self.folders)
+        self.folder = None
+        self.folder_layer.set_visible(False)
+        self.fill()
+
+    def move_app(self, app_id, target=None, before=None):
+        """Take an app out of its folder, then put it in target (at the place of before)."""
+        for folder in self.folders:
+            if app_id in folder["apps"]:
+                folder["apps"].remove(app_id)
+        if target is not None:
+            at = target["apps"].index(before) if before in target["apps"] else len(target["apps"])
+            target["apps"].insert(at, app_id)
+        save_folders(self.folders)
+
+    def new_folder(self, apps):
+        for app_id in apps:
+            self.move_app(app_id)
+        folder = {"id": uuid.uuid4().hex[:8], "name": "Folder", "apps": list(apps)}
+        self.folders.append(folder)
+        save_folders(self.folders)
+        return folder
+
+    # ---- the hold menu ---------------------------------------------------------------
+    def show_menu(self, item):
+        kind, key = item
+        entries = []
+        if kind == "app":
+            title = self.by_id[key].get_display_name()
+            slots = read_home()
+            if key in slots:
+                entries.append(("Remove from home screen", lambda: self.home(key)))
+            elif None in slots:
+                entries.append(("Add to home screen", lambda: self.home(key)))
+            else:
+                entries.append(("Home screen is full", lambda: None))
+            entries.append(("Unpin from top" if key in read_pins() else "Pin to top",
+                            lambda: self.toggle_pin(key)))
+            if self.folder_of(key) is not None:
+                entries.append(("Remove from folder", lambda: (self.move_app(key), self.fill())))
+            entries.append(("Move to new folder", lambda: self.create_from(key)))
+        else:
+            title = key["name"]
+            entries.append(("Rename", lambda: self.start_rename(key)))
+            entries.append(("Remove folder, keep apps", lambda: self.remove_folder(key)))
+        fill_menu(self.menu_card, title, entries, self.close_menu)
+        self.menu_layer.set_visible(True)
+
+    def home(self, app_id):
+        adding = app_id not in read_home()
+        toggle_home(app_id)
+        if adding:
+            self.close()    # show where it went
+
+    def close_menu(self):
+        self.menu_layer.set_visible(False)
+
+    def create_from(self, app_id):
+        folder = self.new_folder([app_id])
+        self.folder = None
+        self.folder_layer.set_visible(False)
+        self.fill()
+        self.open_folder(next(f for f in self.folders if f["id"] == folder["id"]))
+
+    def start_rename(self, folder):
+        self.open_folder(folder)
+        self.folder_name.grab_focus()
+
+    def remove_folder(self, folder):
+        self.folders.remove(folder)
+        save_folders(self.folders)
+        self.fill()
+
+    # ---- carrying an app -------------------------------------------------------------
+    def place(self, key, target=None, after=False):
+        """Move a folder or loose app within the drawer."""
+        self.top = moved_next_to(self.top, key, target, after)
+        write_json(ORDER_FILE, self.top)
+
+    def past_the_end(self, x, y):
+        """Is (x, y) in the empty space after the last tile of the drawer?"""
+        last = None
+        i = 0
+        while (child := self.apps.get_child_at_index(i)) is not None:
+            if child.get_child_visible():
+                last = child
+            i += 1
+        ok, b = last.compute_bounds(self.win) if last else (False, None)
+        if not ok or not inside(self.win, self.scroller, x, y):
+            return False
+        bottom = b.get_y() + b.get_height()
+        return y > bottom or (y > b.get_y() and x > b.get_x() + b.get_width())
+
+    def cancel_hold(self):
+        if self.hold_timer:
+            GLib.source_remove(self.hold_timer)
+            self.hold_timer = 0
+
+    def pick_up(self, gesture):
+        self.hold_timer = 0
+        if self.held is None or self.held.get_root() is None:
+            return GLib.SOURCE_REMOVE
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)    # no tap, no scroll
+        self.picked = self.held.item
+        self.from_folder = self.folder if self.folder_layer.get_visible() else None
+        self.from_pinned = self.held.is_ancestor(self.pinned)
+        self.moved = False
+        self.finger = self.start
+        self.held.add_css_class("lifted")
+        kind, key = self.picked
+        if kind == "app":
+            self.ghost = app_icon(self.by_id[key], ICON + 12)
+        else:
+            self.ghost = app_icon(self.by_id[next(a for a in key["apps"] if a in self.by_id)], ICON)
+        self.ghost_layer.put(self.ghost, self.finger[0] - 42, self.finger[1] - 72)
+        self.scroll_tick = self.win.add_tick_callback(self.auto_scroll)
+        return GLib.SOURCE_REMOVE
+
+    def auto_scroll(self, _widget, _clock):
+        ok, bounds = self.scroller.compute_bounds(self.win)
+        if ok and self.moved and not self.folder_layer.get_visible():
+            y, adj = self.finger[1], self.scroller.get_vadjustment()
+            if y < bounds.get_y() + 50:
+                adj.set_value(adj.get_value() - 6)
+            elif y > bounds.get_y() + bounds.get_height() - 50:
+                adj.set_value(adj.get_value() + 6)
+        return GLib.SOURCE_CONTINUE
+
+    def carry(self, dx, dy):
+        x, y = self.finger = (self.start[0] + dx, self.start[1] + dy)
+        self.moved = self.moved or dx * dx + dy * dy > DRAG_SLOP ** 2
+        self.ghost_layer.move(self.ghost, x - 42, y - 72)
+        if not self.moved:
+            return
+        # Dragged out of an open folder: show the drawer behind it
+        if self.from_folder is not None and not inside(self.win, self.folder_card, x, y):
+            self.folder_layer.set_visible(False)
+        target = item_under(self.win, x, y)
+        if target is None or target.item == self.picked:
+            self.hover.set(None)
+            return
+        rel = across(self.win, target, x)
+        zone = "before" if rel < EDGE else "after" if rel > 1 - EDGE else "on"
+        # Only an app dropped on an app or folder outside the pinned row and folders goes "onto"
+        if zone == "on" and (self.picked[0] == "folder" or target.is_ancestor(self.pinned)
+                             or self.folder_layer.get_visible()):
+            zone = "before" if rel < 0.5 else "after"
+        if target.item[0] == "folder" and self.picked[0] == "app":
+            zone = "on" if EDGE / 2 < rel < 1 - EDGE / 2 else zone
+        self.hover.set(target, zone)
+
+    def put_down(self):
+        """End of a hold. Returns (item, moved, tile under the finger, zone, left the folder)."""
+        item, moved = self.picked, self.moved
+        target, zone = self.hover.widget, self.hover.zone
+        left = self.from_folder is not None and not self.folder_layer.get_visible()
+        self.hover.set(None)
+        self.picked = None
+        if self.scroll_tick:
+            self.win.remove_tick_callback(self.scroll_tick)
+            self.scroll_tick = 0
+        self.ghost_layer.remove(self.ghost)
+        if self.held is not None:
+            self.held.remove_css_class("lifted")
+        return item, moved, target, zone, left
+
+    def drop(self):
+        item, moved, target, zone, left = self.put_down()
+        if not moved:
+            self.show_menu(item)
+            return
+        x, y = self.finger
+        kind, value = item
+        other = None if target is None else target.item[1]
+        after = zone == "after"
+        def key_of(tile):
+            return "folder:" + tile.item[1]["id"] if tile.item[0] == "folder" else tile.item[1]
+
+        if self.pinned.get_visible() and inside(self.win, self.pinned, x, y) \
+                and not self.folder_layer.get_visible():
+            if kind == "app":
+                write_pins(moved_next_to(read_pins(), value, other, after))
+        elif kind == "folder":
+            if target is not None:
+                self.place("folder:" + value["id"], key_of(target), after)
+            elif self.past_the_end(x, y):
+                self.place("folder:" + value["id"])
+        else:
+            done = True
+            if self.folder_layer.get_visible():           # rearranging inside the folder
+                apps = self.from_folder["apps"] if self.from_folder else []
+                if other in apps:
+                    order = moved_next_to(apps, value, other, after)
+                    apps[:] = order
+                    save_folders(self.folders)
+                else:
+                    done = False
+            elif target is not None and target.item[0] == "folder" and zone == "on":
+                if other is not self.folder_of(value):
+                    self.move_app(value, other)
+            elif target is not None and zone == "on" and self.folder_of(other) is None:
+                spot = key_of(target)
+                folder = self.new_folder([other, value])   # takes the other app's place
+                self.place("folder:" + folder["id"], spot)
+                self.top.remove(spot)
+                write_json(ORDER_FILE, self.top)
+            elif target is not None:
+                self.move_app(value)
+                self.place(value, key_of(target), after)
+            elif self.past_the_end(x, y) or left:
+                self.move_app(value)
+                self.place(value)
+            else:
+                done = False
+            if done and self.from_pinned:    # dragged down out of the pinned row
+                write_pins([p for p in read_pins() if p != value])
+        if left:
+            self.folder = None
+        self.fill()
+
+    def close_overlays(self):
+        self.close_menu()
+        self.close_folder()
+
+    # ---- search ----------------------------------------------------------------------
+    def query(self):
+        """What the search box shows: committed text plus the word still being typed."""
+        text, at = self.search.get_text(), self.search.get_position()
+        return text[:at] + self.preedit + text[at:]
+
+    def on_preedit(self, _text, preedit):
+        self.preedit = preedit
+        self.filter()
+
+    def matches(self, button):
+        text = self.query().casefold().strip()
+        info = button.info
+        if not text:
+            return info is None or self.folder_of(info.get_id()) is None
+        return info is not None and text in " ".join(
+            (info.get_display_name(), info.get_id(), info.get_description() or "")).casefold()
+
+    def filter(self):
+        self.apps.invalidate_filter()
+        self.pinned.set_visible(bool(read_pins()) and not self.query())
+        self.scroller.get_vadjustment().set_value(0)    # keep the first results in view
+
+    def launch_first(self):
+        i = 0
+        while (child := self.apps.get_child_at_index(i)) is not None:
+            if child.get_child().info is not None and self.matches(child.get_child()):
+                self.start_app(child.get_child().info)
+                return
+            i += 1
+
+    def start_app(self, info):
+        self.close()
+        launch(info)
+
+    # ---- showing and hiding ----------------------------------------------------------
+    def show_sheet(self):
+        self.win.set_opacity(1.0)
+        if not OPEN_FLAG.exists():
+            self.sheet.reveal = 0.0
+            self.scroller.get_vadjustment().set_value(0)
+            OPEN_FLAG.touch()
+            self.win.present()
+            self.win.set_focus(None)    # no on-screen keyboard until the search box is tapped
+
+    def set_reveal(self, value):
+        self.sheet.reveal = clamp(value)
+        self.sheet.queue_draw()
+
+    def stop_anim(self):
+        if self.anim:
+            self.sheet.remove_tick_callback(self.anim)
+            self.anim = 0
+
+    def animate_to(self, target):
+        self.stop_anim()
+        start = [None, self.sheet.reveal]
+
+        def tick(_widget, clock):
+            if os.environ.get("VEGAS_DRAWER_TIMING"):
+                print("frame", round(clock.get_frame_time() / 1000), round(self.sheet.reveal, 2), flush=True)
+            if start[0] is None:
+                start[0] = clock.get_frame_time() - 16000    # move on the very first frame
+            t = min((clock.get_frame_time() - start[0]) / ANIM_US, 1.0)
+            self.set_reveal(start[1] + (target - start[1]) * (1.0 - (1.0 - t) ** 3))
+            if t < 1.0:
+                return GLib.SOURCE_CONTINUE
+            self.anim = 0
+            if target == 0.0:
+                GLib.idle_add(self.finish_close)    # not from inside the frame callback
+            return GLib.SOURCE_REMOVE
+
+        self.anim = self.sheet.add_tick_callback(tick)
+
+    def finish_close(self):
+        if not self.anim and not self.opening and not self.closing and self.sheet.reveal == 0.0:
+            self.win.set_visible(False)
+            self.preedit = ""
+            self.search.set_text("")
+            self.close_overlays()
+            OPEN_FLAG.unlink(missing_ok=True)
+        return GLib.SOURCE_REMOVE
+
+    def open(self):
+        self.show_sheet()
+        self.animate_to(1.0)
+
+    def close(self):
+        if self.win.get_visible():
+            self.animate_to(0.0)
+
+    def toggle(self):
+        if self.win.get_visible() and self.sheet.reveal > 0.5:
+            self.close()
+        else:
+            self.open()
+
+    # ---- pulled out from the desktop (reported by the catcher process) ------------------
+    def pull(self, value):
+        if not self.opening:
+            self.opening = True
+            self.stop_anim()
+            self.show_sheet()
+        self.set_reveal(value)
+
+    def pull_end(self, up):
+        if self.opening:
+            self.opening = False
+            self.animate_to(1.0 if up else 0.0)
+
+    # ---- touches on the sheet: push it away, or hold an app to carry it -------------------
+    def push_begin(self, gesture, x, y):
+        self.closing = False
+        # Further down the list a downward drag scrolls; only from the top does it close
+        self.at_top = self.scroller.get_vadjustment().get_value() <= 1
+        self.track = Tracker()
+        self.cancel_hold()
+        self.start = (x, y)
+        self.held = None
+        if self.sheet.reveal == 1.0 and not self.menu_layer.get_visible():
+            self.held = item_under(self.win, x, y)
+        if self.held is not None:
+            HOLD_FLAG.touch()
+            self.hold_timer = GLib.timeout_add(HOLD_MS, self.pick_up, gesture)
+
+    def push_update(self, gesture, dx, dy):
+        if self.picked is not None:
+            self.carry(dx, dy)
+            return
+        if dx * dx + dy * dy > SLOP ** 2:
+            self.cancel_hold()
+        if not self.closing:
+            if self.folder_layer.get_visible() or self.menu_layer.get_visible():
+                return
+            if not self.at_top or dy < SLOP or dy < abs(dx) * 1.25:
+                return
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)    # no scroll, no launch
+            self.closing = True
+            self.travel = max(1, self.sheet.get_height())
+            self.stop_anim()
+        self.track.add(dy)
+        self.set_reveal(1.0 - (dy - SLOP) / self.travel)
+
+    def push_end(self, _gesture, _dx, _dy):
+        self.cancel_hold()
+        HOLD_FLAG.unlink(missing_ok=True)
+        if self.picked is not None:
+            self.drop()
+        elif self.closing:
+            self.closing = False
+            speed = self.track.speed()
+            down = speed > 0 if abs(speed) >= FLING else self.sheet.reveal < CLOSE_AT
+            self.animate_to(0.0 if down else 1.0)
+
+    def push_cancel(self, _gesture, _sequence):
+        self.cancel_hold()
+        HOLD_FLAG.unlink(missing_ok=True)
+        if self.picked is not None:
+            self.put_down()
+        elif self.closing:
+            self.closing = False
+            self.animate_to(1.0)
+
+
+if __name__ == "__main__":
+    if "--power" in sys.argv:
+        Gtk.init()
+        loop = GLib.MainLoop()
+        window, show = power_window(loop.quit)
+        show()
+        loop.run()
+    elif "--catcher" in sys.argv:
+        catcher = Catcher()
+        GLib.MainLoop().run()
+    else:
+        Drawer().run([])

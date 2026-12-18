@@ -1,0 +1,1 @@
+cmd_$HOME/vegas-arch-linux/src/sleep/btif-delay/Module.symvers := sed 's/\.ko$$/.lto\.o/' $HOME/vegas-arch-linux/src/sleep/btif-delay/modules.order | scripts/mod/modpost -m  -E -o $HOME/vegas-arch-linux/src/sleep/btif-delay/Module.symvers -e -i Module.symvers   -n -T -

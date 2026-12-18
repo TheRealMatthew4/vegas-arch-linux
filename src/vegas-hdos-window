@@ -1,0 +1,69 @@
+#!/usr/bin/python3
+"""vegas-hdos-window: maximize HDOS / HDOS Beta when it launches and again when
+the screen rotates, and tell the keyboard to float over it while it is focused.
+It sleeps until the compositor reports a change; it never polls the window."""
+import importlib.machinery
+import importlib.util
+import os
+import select
+import time
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+FLAG = f"{RUNTIME}/tuxosk-overlap"          # read by tuxosk
+MAXIMIZED, MINIMIZED, ACTIVATED, FULLSCREEN = 0, 1, 2, 3
+LAUNCH_CHECKS = (3.0, 10.0)                 # seconds after the window appears
+ROTATE_DELAY = 1.0
+
+loader = importlib.machinery.SourceFileLoader("bard", "/usr/local/bin/vegas-bard")
+bard = importlib.util.module_from_spec(importlib.util.spec_from_loader("bard", loader))
+loader.exec_module(bard)
+
+
+def is_hdos(h):
+    return (h.get("app_id", "").lower().startswith("hdos")
+            or h.get("title", "").startswith("HDOS"))
+
+
+def set_flag(on):
+    if on and not os.path.exists(FLAG):
+        open(FLAG, "w").close()
+    elif not on and os.path.exists(FLAG):
+        os.unlink(FLAG)
+
+
+def watch(watcher):
+    seen = set()
+    due = []                                # (time, window id)
+    transform = None
+    while True:
+        wait = max(0.0, min(t for t, _ in due) - time.monotonic()) if due else None
+        if select.select([watcher.sock], [], [], wait)[0]:
+            watcher.process()
+        now = time.monotonic()
+        windows = {i: h for i, h in watcher.handles.items() if is_hdos(h)}
+
+        for oid in windows.keys() - seen:
+            due += [(now + delay, oid) for delay in LAUNCH_CHECKS]
+        seen = set(windows)
+
+        if watcher.output_id and watcher.transform != transform:
+            if transform is not None:
+                due += [(now + ROTATE_DELAY, oid) for oid in windows]
+            transform = watcher.transform
+
+        for item in [d for d in due if d[0] <= now]:
+            due.remove(item)
+            h = windows.get(item[1])
+            if h and not h["states"] & {MAXIMIZED, MINIMIZED, FULLSCREEN}:
+                watcher.send_msg(item[1], 0)    # set_maximized
+
+        set_flag(any(ACTIVATED in h["states"] and MINIMIZED not in h["states"]
+                     for h in windows.values()))
+
+
+while True:
+    try:
+        watch(bard.WaylandWatcher(f"{RUNTIME}/wayland-0"))
+    except (OSError, ConnectionError):
+        set_flag(False)
+        time.sleep(5)

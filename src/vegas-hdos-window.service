@@ -1,0 +1,17 @@
+[Unit]
+Description=Maximize HDOS on launch and rotation, keyboard overlaps it
+
+[Service]
+User=alarm
+Environment=XDG_RUNTIME_DIR=/run/user/1000
+ExecStart=/usr/local/bin/vegas-hdos-window
+ExecStopPost=/usr/bin/rm -f /run/user/1000/tuxosk-overlap
+Restart=on-failure
+RestartSec=10
+CPUQuota=10%
+MemoryMax=100M
+TasksMax=4
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

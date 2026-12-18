@@ -1,0 +1,21 @@
+#!/bin/sh
+# swaync runs this for every notification: one buzz, or repeated buzzing while a Clocks alarm/timer rings.
+case "$SWAYNC_APP_NAME $SWAYNC_DESKTOP_ENTRY" in
+*[Cc]lock*)
+    # one ringer at a time; stop when Clocks goes quiet (dismissed or snoozed), or after a minute
+    exec 9>"${XDG_RUNTIME_DIR:-/tmp}/vegas-alarm-buzz.lock"; flock -n 9 || exit 0
+    n=0 heard=0
+    while [ $n -lt 45 ]; do
+        /usr/local/bin/vegas-vibrate 800; sleep 1.3
+        n=$((n + 1))
+        if LC_ALL=C pactl list sink-inputs 2>/dev/null | grep -qi 'application\..*clocks'; then
+            heard=1
+        elif [ $heard = 1 ] || [ $n -ge 6 ]; then
+            break                 # quiet again, or no sound ever started (it can take a few seconds)
+        fi
+    done ;;
+*)
+    # Do Not Disturb keeps the phone still, except for critical notifications
+    [ "$SWAYNC_URGENCY" != Critical ] && [ "$(swaync-client -D 2>/dev/null)" = true ] && exit 0
+    /usr/local/bin/vegas-vibrate 120 ;;
+esac

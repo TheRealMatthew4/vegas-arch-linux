@@ -1,0 +1,84 @@
+/* vegas-fenix: Firefox for Android's layout on desktop Firefox. Colours are Fenix's dark (Material 3) theme.
+   Window is ~1080 css px wide for a 540dp layout, so 1dp = 2px. The button row, tab tray and menu sheet come from vegas-fenix.uc.js. */
+
+:root { --toolbar-bgcolor: #1d1b1f !important; --toolbar-field-background-color: #312f33 !important; --vf-bg: #1d1b1f; --vf-pill: #312f33; --vf-text: #e6e1e5; --vf-dim: #cac4d0; --vf-accent: #ab8afa; }
+
+/* toolbar at the bottom */
+#navigator-toolbox { order: 0 !important; background: var(--vf-bg) !important; border: none !important; box-shadow: none !important; }
+#navigator-toolbox::after { display: none !important; }
+
+/* everything the Android toolbar doesn't have */
+#toolbar-menubar, #TabsToolbar, #PersonalToolbar, #titlebar, #sidebar-button, #unified-extensions-button,
+#downloads-button, #fxa-toolbar-menu-button, #ipprotection-button, #reset-pbm-toolbar-button, #nav-bar-overflow-button,
+#vertical-spacer, #customizableui-special-spring1, #customizableui-special-spring2, #taskbar-tabs-favicon,
+#nav-bar .titlebar-spacer, #smartwindow-ask-button, #ai-window-toggle, #ublock0_raymondhill_net-browser-action,
+#back-button, #forward-button, #stop-reload-button, #PanelUI-button { display: none !important; }
+
+/* two rows: address pill, then the button row (#vf-row) */
+#nav-bar { display: flex !important; flex-wrap: nowrap !important; align-items: center !important; background: var(--vf-bg) !important;
+           background-image: none !important; border: none !important; box-shadow: none !important; padding: 9px 8px 9px 10px !important; margin: 0 !important; }
+#nav-bar-customization-target { display: contents !important; }
+#urlbar-container { order: 0 !important; flex: 1 1 0 !important; margin: 0 !important; padding: 0 !important; min-width: 0 !important;
+                    zoom: 1.75; }
+#urlbar-background { border-radius: 100px !important; background: var(--vf-pill) !important; border: none !important; box-shadow: none !important; outline: none !important; }
+#urlbar[focused] #urlbar-background, #urlbar[open] #urlbar-background { background: var(--vf-pill) !important; outline: 2px solid var(--vf-accent) !important; }
+#urlbar #urlbar-input, #urlbar .urlbar-input { color: var(--vf-text) !important; }
+#urlbar-input::placeholder { color: var(--vf-dim) !important; }
+#urlbar .urlbar-icon { width: 12px !important; height: 12px !important; padding: 8px !important; }
+
+#navigator-toolbox, #nav-bar, #nav-bar-customization-target { background-color: #1d1b1f !important; background-image: none !important; }
+#urlbar-input-container { padding-inline: 6px !important; }
+#urlbar-go-button, #star-button-box, #pageActionButton { display: none !important; }
+#page-action-buttons > :not(#reader-mode-button) { display: none !important; }
+#urlbar { --urlbar-box-bgcolor: #312f33 !important; --urlbar-box-hover-bgcolor: #312f33 !important; --urlbar-box-active-bgcolor: #312f33 !important;
+          --urlbar-box-focus-bgcolor: #312f33 !important; --toolbar-field-focus-background-color: #312f33 !important; }
+#urlbar-background { background-color: #312f33 !important; }
+/* Firefox pins the address text size, so scale the input itself to Fenix's ~15sp */
+
+
+#searchmode-switcher, #urlbar-searchmode-switcher { display: none !important; }
+#urlbar { --focus-outline-color: #ab8afa !important; }
+#urlbar[focused]:not([suppress-focus-border]) > #urlbar-background, #urlbar[focused] > #urlbar-background { outline: 2px solid #ab8afa !important; outline-offset: 0 !important; }
+/* Firefox paints the pill black-30% on loaded pages with a more specific rule; beat it */
+#urlbar:not(#x):not(#y) > #urlbar-background, #urlbar[pageproxystate]:not(#x) > #urlbar-background,
+#urlbar:not([focused]):not(#x) > #urlbar-background { background: #312f33 !important; background-color: #312f33 !important; }
+#urlbar .urlbar-icon { width: 10px !important; height: 10px !important; }
+#urlbar-input-container { padding-inline: 4px !important; }
+
+:root[vf-home] #navigator-toolbox, :root[vf-home] #nav-bar, :root[vf-home] #nav-bar-customization-target { background-color: #0c1c3e !important; }
+
+/* ===== suggestions panel: Fenix-style full-width list ===== */
+#urlbar[breakout][breakout-extend] { position: relative !important; inset: auto !important; width: 100% !important; margin: 0 !important; top: auto !important; left: auto !important; }
+#urlbar[breakout][breakout-extend] > .urlbar-input-container { padding: 0 !important; height: auto !important; }
+.urlbarView { position: fixed !important; left: -10px !important; right: auto !important; top: 7px !important; bottom: auto !important; width: 560px !important; height: 1250px !important; max-height: none !important; margin: 0 !important;
+              background: #1d1b1f !important; border: none !important; box-shadow: none !important; zoom: 0.5714; overflow-y: auto !important; z-index: 2147483000 !important; }
+.urlbarView-body-outer, .urlbarView-body-inner, .urlbarView-results { padding: 0 !important; margin: 0 !important; width: 100% !important; max-width: none !important; }
+.urlbarView-row { min-height: 54px !important; padding: 0 !important; margin: 0 !important; border-radius: 0 !important; background: transparent !important; }
+.urlbarView-row[selected], .urlbarView-row:hover { background: #2b292d !important; }
+.urlbarView-row-inner { padding: 0 18px !important; min-height: 54px !important; align-items: center !important; }
+.urlbarView-title, .urlbarView-url, .urlbarView-title-separator { font-size: 16px !important; font-weight: 400 !important; color: #e6e1e5 !important; }
+.urlbarView-title strong, .urlbarView-title b { font-weight: 400 !important; }
+.urlbarView-favicon { width: 24px !important; height: 24px !important; margin-inline-end: 18px !important; }
+.urlbarView-row[type="tabtosearch"], .urlbarView-row[label="Press tab to select:"], .urlbarView-tip, .urlbarView-button-help { display: none !important; }
+.urlbarView-row[label]::before { font-size: 14px !important; font-weight: 400 !important; color: #cac4d0 !important; padding: 14px 18px 6px !important; }
+.urlbarView-action, .urlbarView-type-icon { font-size: 14px !important; color: #cac4d0 !important; }
+
+#urlbar, #urlbar-container, #nav-bar, #navigator-toolbox, #nav-bar-customization-target { contain: none !important; transform: none !important; filter: none !important; will-change: auto !important; }
+.urlbarView-background, .urlbarView-row-buttons { display: none !important; }
+.urlbarView-body-outer, .urlbarView-body-inner, .urlbarView-results, .urlbarView-row, .urlbarView-row-inner { background: transparent !important; }
+.urlbarView-row:has(.urlbarView-press-tab-label), .urlbarView-title-separator, .urlbarView-action, .urlbarView-row-body-bottom { display: none !important; }
+#urlbar > .urlbar-background, #urlbar[focused] > .urlbar-background, #urlbar[open] > .urlbar-background { outline: none !important; box-shadow: none !important; border: none !important; }
+#urlbar-input-container, #urlbar-input-container:focus-within { outline: none !important; border: none !important; box-shadow: none !important; }
+#urlbar { --focus-outline: none !important; --focus-outline-color: transparent !important; }
+#urlbar *, #urlbar { outline: none !important; }
+.urlbarView-row[label] { margin-top: 30px !important; }
+.urlbarView-row[label]::before { margin-top: -30px !important; }
+#urlbar > .urlbar-background, #urlbar[open] > .urlbar-background, #urlbar[focused] > .urlbar-background { border-radius: 100px !important; }
+#urlbar[breakout][breakout-extend] > .urlbar-background { inset: 0 !important; }
+#statuspanel, #statuspanel-label { display: none !important; }
+
+/* Fenix reader-view icon (the desktop one is an outline we can't recolour) */
+#reader-mode-button { list-style-image: none !important; background-color: #e6e1e5 !important; background-clip: content-box !important;
+  mask-image: url("data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2024%2024%22%20width%3D%2224%22%20height%3D%2224%22%3E%3Cpath%20fill%3D%22%23000%22%20d%3D%22M6%203h12a2%202%200%200%201%202%202v14a2%202%200%200%201-2%202H6a2%202%200%200%201-2-2V5a2%202%200%200%201%202-2zm0%202v14h12V5H6zm2%203h8v1.6H8V8zm0%203.2h8v1.6H8v-1.6zm0%203.2h5v1.6H8v-1.6z%22/%3E%3C/svg%3E") !important; mask-repeat: no-repeat !important; mask-position: center !important; mask-size: 60% !important; }
+#reader-mode-button[readeractive] { background-color: #ab8afa !important; }
+#reader-mode-button > * { display: none !important; }

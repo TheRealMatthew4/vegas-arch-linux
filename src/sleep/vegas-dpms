@@ -1,0 +1,78 @@
+#!/usr/bin/python3
+"""vegas-dpms on|off: power the panel on or off through wlr-output-power-management, keeping the
+output (and so every window and bar) in place. Speaks the Wayland wire protocol directly."""
+import os
+import socket
+import struct
+import sys
+
+mode = {"off": 0, "on": 1}[sys.argv[1]]
+path = os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ.get("WAYLAND_DISPLAY", "wayland-0"))
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(10)
+s.connect(path)
+buf = b""
+
+
+def send(obj, opcode, payload=b""):
+    s.sendall(struct.pack("<II", obj, (8 + len(payload)) << 16 | opcode) + payload)
+
+
+def string(text):
+    raw = text.encode() + b"\0"
+    return struct.pack("<I", len(raw)) + raw + b"\0" * (-len(raw) % 4)
+
+
+def events():
+    global buf
+    while True:
+        while len(buf) >= 8:
+            obj, word = struct.unpack_from("<II", buf)
+            size = word >> 16
+            if len(buf) < size:
+                break
+            body, buf = buf[8:size], buf[size:]
+            yield obj, word & 0xFFFF, body
+        data = s.recv(65536)
+        if not data:
+            raise SystemExit("compositor closed the connection")
+        buf += data
+
+
+def roundtrip(callback):
+    send(1, 0, struct.pack("<I", callback))          # wl_display.sync
+    for obj, op, body in events():
+        if obj == 1 and op == 0:
+            raise SystemExit("wayland error: %r" % body)
+        if obj == callback:
+            return
+        yield obj, op, body
+
+
+send(1, 1, struct.pack("<I", 2))                     # wl_display.get_registry -> 2
+found = {}
+outputs = []
+for obj, op, body in roundtrip(3):
+    if obj == 2 and op == 0:
+        name, length = struct.unpack_from("<II", body)
+        iface = body[8:8 + length - 1].decode()
+        if iface == "wl_output":
+            outputs.append(name)
+        found[iface] = name
+if "zwlr_output_power_manager_v1" not in found or not outputs:
+    raise SystemExit("no output power management")
+
+
+def bind(name, iface, version, new):
+    send(2, 0, struct.pack("<I", name) + string(iface) + struct.pack("<II", version, new))
+
+
+bind(found["zwlr_output_power_manager_v1"], "zwlr_output_power_manager_v1", 1, 4)
+next_id = 5                                          # ids must be handed out without gaps
+for name in outputs:
+    bind(name, "wl_output", 1, next_id)
+    send(4, 0, struct.pack("<II", next_id + 1, next_id))   # get_output_power
+    send(next_id + 1, 0, struct.pack("<I", mode))          # set_mode
+    next_id += 2
+for _ in roundtrip(next_id):
+    pass

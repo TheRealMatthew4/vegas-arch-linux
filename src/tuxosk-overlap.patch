@@ -1,0 +1,57 @@
+--- src/main.cpp.bak-20261214-overlap	2026-12-14 17:36:42.549823216 -0500
++++ src/main.cpp	2026-12-14 17:36:42.733822880 -0500
+@@ -310,6 +310,16 @@
+         }
+     }
+ 
++    // Zone 0 = float over the window underneath instead of shrinking it (flag kept by vegas-hdos-window).
++    static std::string overlapFlag() { return std::string(g_get_user_runtime_dir()) + "/tuxosk-overlap"; }
++    static int zoneFor(int h) { return g_file_test(overlapFlag().c_str(), G_FILE_TEST_EXISTS) ? 0 : h; }
++    void applyZone() {
++        if (!surf || !ls) return;
++        zwlr_layer_surface_v1_set_exclusive_zone(ls, zoneFor(reqH));
++        wl_surface_commit(surf);
++        wl_display_flush(dpy);
++    }
++
+     void show() {
+         if (surf) return;
+         LOG("show");
+@@ -335,7 +345,7 @@
+         const int guess = (int)std::ceil(Layout::heightFor((float)outW / outScale));
+         reqH = guess;
+         zwlr_layer_surface_v1_set_size(ls, 0, reqH);
+-        zwlr_layer_surface_v1_set_exclusive_zone(ls, reqH);
++        zwlr_layer_surface_v1_set_exclusive_zone(ls, zoneFor(reqH));
+         wl_surface_set_buffer_scale(surf, outScale);
+         wl_surface_commit(surf);
+         wl_display_flush(dpy);
+@@ -370,7 +380,7 @@
+         if (need != reqH && s) {
+             reqH = need;
+             zwlr_layer_surface_v1_set_size(s, 0, need);
+-            zwlr_layer_surface_v1_set_exclusive_zone(s, need);
++            zwlr_layer_surface_v1_set_exclusive_zone(s, zoneFor(need));
+             wl_surface_commit(surf);
+             return;
+         }
+@@ -545,7 +555,7 @@
+         const int need = (int)std::ceil(Layout::heightFor((float)std::max(curW, 1)));
+         reqH = need;
+         zwlr_layer_surface_v1_set_size(ls, 0, need);
+-        zwlr_layer_surface_v1_set_exclusive_zone(ls, need);
++        zwlr_layer_surface_v1_set_exclusive_zone(ls, zoneFor(need));
+         wl_surface_commit(surf);
+         curW = 0; configured = false;
+     }
+@@ -984,6 +994,10 @@
+     g_timeout_add(2500, [](gpointer) -> gboolean { connectIm(); return G_SOURCE_REMOVE; }, nullptr);
+     app.sync();
+     LOG("running, dict %s, %zu words", dictPath.c_str(), app.lex.words().size());
++    GFile *flag = g_file_new_for_path(App::overlapFlag().c_str());
++    GFileMonitor *mon = g_file_monitor_file(flag, G_FILE_MONITOR_NONE, nullptr, nullptr);
++    if (mon)
++        g_signal_connect(mon, "changed", G_CALLBACK(+[](GFileMonitor *, GFile *, GFile *, GFileMonitorEvent, gpointer) { gApp->applyZone(); }), nullptr);
+     g_main_loop_run(gLoop);
+     app.saveDict();
+     app.hide();

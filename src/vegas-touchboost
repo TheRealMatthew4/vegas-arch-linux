@@ -1,0 +1,137 @@
+#!/usr/bin/python3 -I
+"""Raise the GPU's minimum clock while the screen is being touched, so scrolling and drags stay smooth.
+
+The GPU governor otherwise sits at its lowest step and frames miss vsync. The boost lasts until
+HOLD seconds after the last touch. It also stays up while a game (HDOS) is running with the screen on,
+since games need it without any touching. Stays out of the way while Performance mode is on."""
+import glob, os, select, signal, sys, time
+
+HAL = "/sys/kernel/ged/hal/"
+FLOOR, CEIL, CUR = HAL + "custom_boost_gpu_freq", HAL + "custom_upbound_gpu_freq", HAL + "current_freqency"
+BOOST_STEP, LOWEST_STEP = "8", "42"      # 0 is the fastest step
+HOLD = 1.5                               # covers flings and closing animations
+GAME_STEP = "0"
+GAMES = (b"hdos.Main",)                  # command-line arguments that identify a running game
+GAME_CHECK = 3.0
+COOL_DOWN = 30.0                         # no game boost for this long after getting too hot
+TOO_HOT = 75                             # degrees C, same limit as Performance mode
+PERF_STATE = "/run/vegas-perf.state"
+
+# Panfrost (Mesa) has no GED: the GPU clock is devfreq, and raising min_freq is the floor. The kernel
+# clocks down by itself, so there is no cap/settle step. Selected when the Arm driver (/dev/mali0) is absent.
+PF = "/sys/class/devfreq/13000000.mali/"
+PANFROST = not os.path.exists("/dev/mali0") and os.path.exists(PF + "min_freq")
+if PANFROST:
+    _f = sorted(int(x) for x in open(PF + "available_frequencies").read().split())
+    PF_LOW, PF_BOOST, PF_MAX = str(_f[0]), str(_f[-4]), str(_f[-1])
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(value + "\n")
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def too_hot():
+    for zone in glob.glob("/sys/class/thermal/thermal_zone*"):
+        try:
+            if read(zone + "/type") == "gpu1":
+                return int(read(zone + "/temp")) >= TOO_HOT * 1000
+        except OSError:
+            pass
+    return True                          # no sensor: do not boost
+
+
+def touch_device():
+    for name in glob.glob("/sys/class/input/event*/device/name"):
+        if read(name) == "fts_ts":
+            return "/dev/input/" + name.split("/")[4]
+    sys.exit("vegas-touchboost: touchscreen not found")
+
+
+def game_running():
+    try:
+        if read("/run/vegas-screen/state") == "off":
+            return False
+    except OSError:
+        pass
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(path, "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            continue
+        if any(g in args for g in GAMES):
+            return True
+    return False
+
+
+def main():
+    fd = os.open(touch_device(), os.O_RDONLY | os.O_NONBLOCK)
+    boosted = settling = False
+    last = 0.0
+    game = False
+    next_check = cool_until = 0.0
+
+    def release():
+        # The driver does not clock down by itself: cap it at the lowest step until it gets there
+        nonlocal boosted, settling
+        if PANFROST:
+            if boosted and not os.path.exists(PERF_STATE):
+                write(PF + "min_freq", PF_LOW)
+            boosted = False
+            return
+        if boosted and not os.path.exists(PERF_STATE):
+            write(FLOOR, LOWEST_STEP)
+            write(CEIL, LOWEST_STEP)
+            settling = True
+        boosted = False
+
+    def set_floor(game_boost):
+        if PANFROST:
+            write(PF + "min_freq", PF_MAX if game_boost else PF_BOOST)
+        else:
+            write(CEIL, "0")
+            write(FLOOR, GAME_STEP if game_boost else BOOST_STEP)
+
+    def stop(*_):
+        release()
+        if settling and not PANFROST:
+            time.sleep(1)
+            write(CEIL, "0")
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    while True:
+        timeout = 0.2 if boosted or settling else GAME_CHECK
+        if select.select([fd], [], [], timeout)[0]:
+            os.read(fd, 24 * 256)
+            last = time.monotonic()
+            if not boosted and not os.path.exists(PERF_STATE) and not too_hot():
+                set_floor(game)
+                boosted, settling = True, False
+        now = time.monotonic()
+        if now >= next_check:
+            next_check = now + GAME_CHECK
+            was, game = game, now >= cool_until and game_running()
+            if game and too_hot():
+                game, cool_until = False, now + COOL_DOWN
+            if game and not os.path.exists(PERF_STATE):
+                set_floor(True)
+                boosted, settling = True, False
+            elif was:
+                release()
+        if boosted and ((not game and now - last > HOLD) or too_hot()):
+            release()
+        elif settling and read(CUR).split()[0] == LOWEST_STEP:   # only drops once the GPU draws again
+            write(CEIL, "0")
+            settling = False
+
+
+if __name__ == "__main__":
+    main()

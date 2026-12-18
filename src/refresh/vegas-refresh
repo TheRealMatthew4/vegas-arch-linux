@@ -1,0 +1,9 @@
+#!/bin/sh
+# vegas-refresh 30|60|90|120: change the screen's refresh rate (run as the desktop user).
+# The panel only takes some rates reliably when coming from 120 Hz (90 or 30 to 60 stayed at
+# 120), so go there first.
+case "$1" in 30|60|90|120) ;; *) echo "usage: vegas-refresh 30|60|90|120" >&2; exit 2 ;; esac
+wlr-randr --output DSI-1 --mode 1080x2388@120 || exit 1
+[ "$1" = 120 ] && exit 0
+sleep 0.7    # let a frame reach the panel at 120 first
+exec wlr-randr --output DSI-1 --mode 1080x2388@"$1"

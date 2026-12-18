@@ -1,0 +1,1 @@
+cmd_$HOME/vegas-arch-linux/src/sleep/btif-delay/vegas_btif_delay.lto.o := ld.lld -EL  -maarch64elf -z norelro -mllvm -import-instr-limit=5 -z noexecstack   -r -o $HOME/vegas-arch-linux/src/sleep/btif-delay/vegas_btif_delay.lto.o  --whole-archive $HOME/vegas-arch-linux/src/sleep/btif-delay/vegas_btif_delay.o

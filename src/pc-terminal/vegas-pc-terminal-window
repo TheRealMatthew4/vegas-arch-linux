@@ -1,0 +1,52 @@
+#!/usr/bin/python3
+"""Full-screen terminal for PC Terminal: a finger swipe scrolls (sends mouse-wheel events)."""
+import os
+import sys
+
+os.environ["LANG"] = os.environ["LC_CTYPE"] = "C.UTF-8"
+
+import gi
+gi.require_version("Gtk", "3.0")
+gi.require_version("Gdk", "3.0")
+gi.require_version("Vte", "2.91")
+from gi.repository import Gdk, GLib, Gtk, Vte
+
+CMD = sys.argv[1:] or ["/usr/local/bin/vegas-pc-terminal"]
+last_y = {}
+
+
+def on_touch(term, ev):
+    seq = str(ev.touch.sequence)
+    kind = ev.type
+    _, x, y = ev.get_coords()
+    if kind == Gdk.EventType.TOUCH_BEGIN:
+        last_y[seq] = y
+        term.grab_focus()
+    elif kind == Gdk.EventType.TOUCH_UPDATE and seq in last_y:
+        step = max(term.get_char_height() * 1.5, 1)
+        col = max(int(x // term.get_char_width()) + 1, 1)
+        row = max(int(y // term.get_char_height()) + 1, 1)
+        while abs(y - last_y[seq]) >= step:
+            down = y > last_y[seq]          # finger moving down shows earlier text
+            term.feed_child(b"\x1b[<%d;%d;%dM" % (64 if down else 65, col, row))
+            last_y[seq] += step if down else -step
+    else:
+        last_y.pop(seq, None)
+    return True
+
+
+win = Gtk.Window(title="PC Terminal")
+win.set_default_icon_name("utilities-terminal")
+GLib.set_prgname("vegas-pc-terminal")
+term = Vte.Terminal()
+term.add_events(Gdk.EventMask.TOUCH_MASK)
+term.connect("touch-event", on_touch)
+term.connect("child-exited", lambda *a: Gtk.main_quit())
+win.connect("destroy", Gtk.main_quit)
+win.add(term)
+win.maximize()
+win.show_all()
+term.grab_focus()
+term.spawn_async(Vte.PtyFlags.DEFAULT, None, CMD, None, GLib.SpawnFlags.DEFAULT,
+                 None, None, -1, None, None)
+Gtk.main()

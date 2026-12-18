@@ -1,0 +1,880 @@
+#!/usr/bin/python3
+"""vegas-switcher: Android-style app switcher.
+
+The button in the middle of the bottom bar shows how many windows are open. Press it for a row
+of cards, one per window, newest on the right. Swipe left and right to move through them, tap a
+card to open it, swipe a card up to close that window, tap between cards to go back.
+
+Control: gapplication action org.archvegas.Switcher toggle|open|close
+--count prints {"text": N} whenever the number of windows changes (for waybar's custom module).
+Started by vegas-switcher-start, which provides the GPU setup and gtk4-layer-shell.
+"""
+import math
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+import traceback
+
+sys.path.insert(0, "/usr/local/lib/vegas-switcher")
+import wlwin
+
+APP_ID = "org.archvegas.Switcher"
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+BLANK = "/usr/local/share/vegas-switcher/blank.png"    # an invisible icon: keeps the button centred
+BAR_SIGNALS = (8, 9)    # waybar image#recent1 / image#recent2 refresh on SIGRTMIN+these
+
+
+def count_stream():
+    """Tiny process for the bar: no GTK, wakes only when the compositor says something."""
+    last = [None]
+
+    def report():
+        n = len(win.windows())
+        if n != last[0]:
+            last[0] = n
+            print('{"text": "%d", "class": "%s", "tooltip": false}'
+                  % (n, "none" if n == 0 else "some"), flush=True)
+
+    win = wlwin.Windows(report)
+    report()
+    while True:
+        select.select([win.sock], [], [])
+        if not win.process():
+            return 1
+
+
+if "--count" in sys.argv:
+    # A restarting compositor closes the socket: exit, and waybar restarts nothing; the
+    # starter loop in vegas-switcher-start brings us back.
+    sys.exit(count_stream())
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_version("GLibUnix", "2.0")
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Graphene, Gsk, Gtk, Pango
+from gi.repository import Gtk4LayerShell as LayerShell
+
+# ---- feel ---------------------------------------------------------------------------
+CARD_FRACTION = 0.66     # card width as a share of the screen width
+GAP = 22                 # between cards (logical px)
+HEAD = 46                # app name row above each card
+SLOP = 10                # travel before a touch counts as a swipe
+FLING_GAIN = 0.22        # seconds of fling carried past the finger's release
+DISMISS_AT = 0.28        # share of the card height a card must be pushed up to close
+DISMISS_FLING = 900.0    # px/s upward that closes a card regardless
+OPEN_MS = 260
+PICK_MS = 280
+SIDE_SCALE = 0.86        # cards off to the sides are drawn a little smaller and dimmer
+RUBBER = 0.35
+PILL_H = 46               # the "Clear all" button
+PILL_GAP = 26
+CLEAR_STAGGER = 0.045    # seconds between cards leaving when everything is cleared
+
+CSS = """
+.vegas-switcher { background: transparent; }
+.card { border-radius: 26px; background: #1b2230; }
+.card picture { border-radius: 26px; }
+.cardhead { color: #eef2f8; font-weight: 600; font-size: 15px; }
+.pill { color: #eef2f8; font-weight: 600; font-size: 16px; padding: 0 28px;
+         min-height: 46px; border-radius: 23px; background: rgba(255,255,255,0.16); }
+.empty { color: rgba(238,242,248,0.75); font-size: 20px; font-weight: 600; }
+"""
+
+
+def clamp(v, lo=0.0, hi=1.0):
+    return max(lo, min(hi, v))
+
+
+def ease_out(t):
+    return 1.0 - (1.0 - t) ** 3
+
+
+def desktop_info(name):
+    """The desktop file called `name`, or None. PyGObject raises TypeError when there is none."""
+    try:
+        return Gio.DesktopAppInfo.new(name)
+    except TypeError:
+        return None
+
+
+def app_info_for(app_id):
+    """Icon and nice name for a window, from the desktop file that matches its app id."""
+    if not app_id:
+        return None
+    for cand in (app_id, app_id.lower()):
+        info = desktop_info(cand + ".desktop")
+        if info:
+            return info
+    try:
+        for info in Gio.AppInfo.get_all():      # apps that name their window in the launcher
+            if isinstance(info, Gio.DesktopAppInfo) and info.get_startup_wm_class() == app_id:
+                return info
+        for guess in Gio.DesktopAppInfo.search(app_id):
+            if guess:
+                return desktop_info(guess[0])
+    except Exception:
+        pass
+    return None
+
+
+class Card:
+    """One window: a header (icon and name) over a screenshot, drawn with its own transform so
+    moving it never redraws what is inside."""
+
+    def __init__(self, oid, scene):
+        self.oid = oid
+        self.scene = scene
+        self.slot = None        # where it sits in the row, eased toward `index`
+        self.index = 0
+        self.dismiss = 0.0      # 0 .. 1+ : pushed up and fading out
+        self.dying = False
+        self.delay = 0.0        # waits this long before leaving (Clear all)
+        self.texture = None
+        self.shot_time = 0.0
+
+        self.head = Gtk.Box(spacing=8, halign=Gtk.Align.START)
+        self.head.add_css_class("cardhead")
+        self.icon = Gtk.Image(pixel_size=26)
+        self.title = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.END, hexpand=True)
+        self.head.append(self.icon)
+        self.head.append(self.title)
+        self.pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True,
+                               overflow=Gtk.Overflow.HIDDEN)
+        self.pic.add_css_class("card")
+        self.fallback = Gtk.Image(pixel_size=96)
+        self.shot = Gtk.Overlay(child=self.pic, overflow=Gtk.Overflow.HIDDEN)
+        self.shot.add_css_class("card")
+        self.fallback.set_halign(Gtk.Align.CENTER)
+        self.fallback.set_valign(Gtk.Align.CENTER)
+        self.shot.add_overlay(self.fallback)
+        scene.fixed.put(self.head, 0, 0)
+        scene.fixed.put(self.shot, 0, 0)
+
+    def destroy(self):
+        self.scene.fixed.remove(self.head)
+        self.scene.fixed.remove(self.shot)
+
+    def set_info(self, h):
+        info = app_info_for(h["app_id"])
+        name = (info.get_display_name() if info else None) or h["app_id"] or h["title"]
+        self.title.set_text(name if not h["title"] or h["title"] == name else name)
+        if info and info.get_icon():
+            self.icon.set_from_gicon(info.get_icon())
+            self.fallback.set_from_gicon(info.get_icon())
+        else:
+            self.icon.set_from_icon_name("application-x-executable")
+            self.fallback.set_from_icon_name("application-x-executable")
+
+    def set_texture(self, texture):
+        self.texture = texture
+        self.pic.set_paintable(texture)
+        self.fallback.set_visible(texture is None)
+
+
+class Scene(Gtk.Widget):
+    """The whole switcher: lays the cards out, moves them every frame and does hit-testing."""
+
+    def __init__(self, app):
+        super().__init__(hexpand=True, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
+        self.app = app
+        self.fixed = Gtk.Fixed()
+        self.fixed.set_parent(self)
+        self.cards = {}         # window id -> Card
+        self.order = []         # window ids, oldest first
+        self.pos = 0.0          # row position in cards, eased toward `target`
+        self.target = 0.0
+        self.vel = 0.0          # cards per second while flinging
+        self.reveal = 0.0       # 0 hidden .. 1 shown
+        self.reveal_to = 0.0
+        self.picked = None      # id of the card being opened
+        self.pick = 0.0
+        self.dragging = None    # None, "pan" or ("card", id)
+        self.clearing = False   # Clear all was pressed: close the switcher when the cards are gone
+        self.tick_id = 0
+        self.last = None
+        self.pill = Gtk.Label(label="Clear all")
+        self.pill.add_css_class("pill")
+        self.fixed.put(self.pill, 0, 0)
+        self.empty = Gtk.Label(label="No open apps")
+        self.empty.add_css_class("empty")
+        self.empty.set_parent(self)
+        self.empty.set_halign(Gtk.Align.CENTER)
+        self.empty.set_valign(Gtk.Align.CENTER)
+
+    # ---- geometry -------------------------------------------------------------------
+    def metrics(self):
+        w, h = self.get_width(), self.get_height()
+        aspect = self.app.aspect()
+        cw = w * CARD_FRACTION
+        ch = cw / aspect
+        room = h - HEAD - 40 - PILL_GAP - PILL_H
+        if ch > room:
+            ch, cw = room, room * aspect
+        top = (h - (ch + HEAD + PILL_GAP + PILL_H)) / 2
+        return w, h, cw, ch, top
+
+    def card_state(self, card, m):
+        """(x, y, scale, opacity) of a card's screenshot right now."""
+        w, h, cw, ch, top = m
+        slot = card.slot if card.slot is not None else card.index
+        d = slot - self.pos
+        near = clamp(1.0 - abs(d))
+        scale = SIDE_SCALE + (1.0 - SIDE_SCALE) * near
+        pitch = cw + GAP
+        # cards beyond the centre are drawn tucked toward it a little, as the scale shrinks them
+        cx = w / 2 + d * pitch * 0.9
+        shown = ease_out(self.reveal)
+        scale *= 0.9 + 0.1 * shown
+        opacity = shown * (0.55 + 0.45 * near)
+        y = top + HEAD + (1.0 - shown) * 50 - card.dismiss * (ch + HEAD + 60)
+        opacity *= clamp(1.0 - card.dismiss * 1.1)
+        if self.picked is not None:
+            t = ease_out(self.pick)
+            if card.oid == self.picked:
+                opacity = 1.0
+            else:
+                opacity *= 1.0 - t
+        return cx, y, scale, opacity
+
+    def apply(self):
+        m = self.metrics()
+        w, h, cw, ch, top = m
+        if w < 10:
+            return
+        t_pick = ease_out(self.pick)
+        for card in self.cards.values():
+            cx, y, scale, opacity = self.card_state(card, m)
+            card.shot.set_size_request(int(cw), int(ch))
+            card.head.set_size_request(int(cw * 0.96), -1)
+            sx = sy = scale
+            ox, oy = cx - cw * scale / 2, y
+            hx, hy = cx - cw * scale / 2 + 6 * scale, y - HEAD * scale + 4
+            if card.oid == self.picked:
+                # grow until the screenshot is the size of the screen: the real window is
+                # raised underneath while this happens
+                sx = scale + (w / cw - scale) * t_pick
+                sy = scale + (h / ch - scale) * t_pick
+                ox = (cx - cw * sx / 2) * (1 - t_pick)
+                oy = y + (0 - y) * t_pick
+            tr = Gsk.Transform().translate(Graphene.Point().init(ox, oy))
+            tr = tr.scale(sx, sy)
+            self.fixed.set_child_transform(card.shot, tr)
+            card.shot.set_opacity(opacity)
+            ht = Gsk.Transform().translate(Graphene.Point().init(hx, hy))
+            ht = ht.scale(scale, scale)
+            self.fixed.set_child_transform(card.head, ht)
+            card.head.set_opacity(opacity * (1.0 - t_pick if self.picked is not None else 1.0))
+        live = any(not c.dying for c in self.cards.values())
+        shown = ease_out(self.reveal)
+        pw = self.pill.get_preferred_size()[1].width
+        px, py = self.pill_origin(m, pw)
+        self.fixed.set_child_transform(
+            self.pill, Gsk.Transform().translate(Graphene.Point().init(px, py + (1 - shown) * 50)))
+        self.pill.set_opacity(shown * (1.0 - ease_out(self.pick)) if live else 0.0)
+        self.empty.set_opacity(ease_out(self.reveal) if not self.cards else 0.0)
+        self.empty.set_visible(not self.cards)
+        self.queue_draw()
+
+    def pill_origin(self, m, pw):
+        w, h, cw, ch, top = m
+        return (w - pw) / 2, top + HEAD + ch + PILL_GAP
+
+    def pill_hit(self, x, y):
+        if not any(not c.dying for c in self.cards.values()) or self.picked is not None:
+            return False
+        m = self.metrics()
+        pw = self.pill.get_preferred_size()[1].width
+        px, py = self.pill_origin(m, pw)
+        return px - 10 <= x <= px + pw + 10 and py - 10 <= y <= py + PILL_H + 10
+
+    def card_rect(self, card):
+        m = self.metrics()
+        w, h, cw, ch, top = m
+        cx, y, scale, _o = self.card_state(card, m)
+        return cx - cw * scale / 2, y, cw * scale, ch * scale
+
+    def card_at(self, x, y):
+        best = None
+        for card in self.cards.values():
+            if card.dying:
+                continue
+            rx, ry, rw, rh = self.card_rect(card)
+            if rx <= x <= rx + rw and ry - HEAD * 0.8 <= y <= ry + rh:
+                if best is None or abs(card.index - self.pos) < abs(best.index - self.pos):
+                    best = card
+        return best
+
+    # ---- drawing --------------------------------------------------------------------
+    def do_measure(self, orientation, for_size):
+        return 0, 0, -1, -1
+
+    def do_size_allocate(self, width, height, baseline):
+        self.fixed.allocate(width, height, baseline, None)
+        self.empty.allocate(width, height, baseline, None)
+        self.apply()
+
+    def do_snapshot(self, snapshot):
+        # Dim what is behind. It also guarantees every frame changes something: with nothing
+        # damaged the compositor sends no frame callback and an animation stalls
+        dim = Gdk.RGBA()
+        dim.red, dim.green, dim.blue = 0.03, 0.04, 0.07
+        shown = ease_out(self.reveal)
+        dim.alpha = 0.01 + 0.88 * shown * (1.0 - (ease_out(self.pick) if self.picked else 0.0))
+        snapshot.append_color(dim, Graphene.Rect().init(0, 0, self.get_width(), self.get_height()))
+        self.snapshot_child(self.fixed, snapshot)
+        self.snapshot_child(self.empty, snapshot)
+
+    # ---- animation ------------------------------------------------------------------
+    def wake(self):
+        if not self.tick_id:
+            self.last = None
+            self.tick_id = self.add_tick_callback(self.tick)
+
+    def tick(self, _w, clock):
+        now = clock.get_frame_time() / 1e6
+        dt = 0.016 if self.last is None else clamp(now - self.last, 0.001, 0.05)
+        self.last = now
+        busy = False
+
+        # open / close
+        if self.reveal != self.reveal_to:
+            speed = dt / (OPEN_MS / 1000.0)
+            if self.reveal < self.reveal_to:
+                self.reveal = min(self.reveal_to, self.reveal + speed)
+            else:
+                self.reveal = max(self.reveal_to, self.reveal - speed * 1.2)
+            busy = True
+
+        # picking a card
+        if self.picked is not None:
+            self.pick = min(1.0, self.pick + dt / (PICK_MS / 1000.0))
+            busy = True
+            if self.pick >= 1.0:
+                GLib.idle_add(self.app.finish_pick)
+
+        # row position
+        if self.dragging != "pan":
+            if abs(self.vel) > 0.02:
+                self.pos += self.vel * dt
+                self.vel *= math.exp(-dt * 5.5)
+                lo, hi = 0.0, max(0.0, len(self.order) - 1.0)
+                if self.pos < lo or self.pos > hi:      # fling hit the end: spring back
+                    self.vel *= math.exp(-dt * 18)
+                busy = True
+                if abs(self.vel) < 1.2:
+                    self.target = self.snap(self.pos + self.vel * 0.2)
+                    self.vel = 0.0
+            diff = self.target - self.pos
+            if abs(self.vel) <= 0.02:
+                if abs(diff) > 0.0005:
+                    self.pos += diff * (1.0 - math.exp(-dt * 12.0))
+                    busy = True
+                else:
+                    self.pos = self.target
+
+        # cards sliding into place after one closes, and ones pushed out
+        for card in list(self.cards.values()):
+            if card.slot is None:
+                card.slot = float(card.index)
+            diff = card.index - card.slot
+            if abs(diff) > 0.0005:
+                card.slot += diff * (1.0 - math.exp(-dt * 12.0))
+                busy = True
+            else:
+                card.slot = float(card.index)
+            if card.dying:
+                busy = True
+                if card.delay > 0:
+                    card.delay = max(0.0, card.delay - dt)
+                else:
+                    card.dismiss = min(1.4, card.dismiss + dt / 0.22)
+                    if card.dismiss >= 1.0:
+                        self.drop_card(card)
+            elif self.dragging != ("card", card.oid) and card.dismiss > 0:
+                card.dismiss = max(0.0, card.dismiss - dt / 0.18)   # not far enough: back down
+                busy = True
+
+        if self.clearing and not any(not c.dying for c in self.cards.values()):
+            self.clearing = False
+            GLib.idle_add(self.app.close_after_clear)
+        self.apply()
+        if not busy and self.dragging is None:
+            self.tick_id = 0
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def snap(self, value):
+        if not self.order:      # nothing left to land on (Clear all): stay where we are
+            return value
+        return clamp(round(value), 0.0, max(0.0, len(self.order) - 1.0))
+
+    def drop_card(self, card):
+        self.cards.pop(card.oid, None)
+        if card.oid in self.order:
+            self.order.remove(card.oid)
+        card.destroy()
+        self.reindex()
+        self.target = self.snap(self.target)
+
+    def retire(self, card):
+        """Take a card out of the row (it is still drawn while it leaves). The centred card stays
+        centred: if the card went from the left of it, the row's position moves down with it."""
+        removed = card.index
+        card.dying = True
+        if card.oid in self.order:
+            self.order.remove(card.oid)
+        self.reindex()
+        if removed < round(self.target):
+            self.target -= 1
+            self.pos -= 0.0     # eases there at the same rate the cards close up
+        self.target = self.snap(self.target)
+
+    def reindex(self):
+        for n, oid in enumerate(self.order):
+            if oid in self.cards:
+                self.cards[oid].index = n
+
+
+# ---- the application ----------------------------------------------------------------
+class Switcher(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.win = None
+        self.scene = None
+        self.wl = None
+        self.shots = {}         # window id -> Gdk.Texture, kept after the window is hidden
+        self.grabbing = set()
+        self.screen = (540, 1100)
+        self.start = None       # (x, y, t) where the finger went down
+        self.moved = False
+        self.axis = None
+        self.trail = []
+        self.cancelled_open = False
+        self.was_active = set()     # windows that were focused at the last change
+        self.known = set()
+        self.icons = {}         # app id -> icon file
+        self.recent_icons = [None, None]
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        for name, fn in (("toggle", self.toggle), ("open", self.open), ("close", self.close),
+                         ("clear", self.clear_all),
+                         ("recent1", lambda: self.quick(0)), ("recent2", lambda: self.quick(1))):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _p, f=fn: f())
+            self.add_action(action)
+        self.wl = wlwin.Windows(self.windows_changed)
+        GLib.io_add_watch(self.wl.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_HUP,
+                          self.wl_ready)
+        self.build()
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
+        self.hold()
+        self.warm_up()
+
+    def do_activate(self):
+        pass
+
+    def wl_ready(self, _fd, cond):
+        if not self.wl.process() or cond & GLib.IO_HUP:
+            self.quit()
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def aspect(self):
+        """Width over height of the space a window gets (the screen between the bars)."""
+        w, h = self.scene.get_width(), self.scene.get_height()
+        return (w / h) if w > 10 and h > 10 else 0.5
+
+    def build(self):
+        self.win = Gtk.Window()
+        self.win.add_css_class("vegas-switcher")
+        self.win.remove_css_class("background")
+        LayerShell.init_for_window(self.win)
+        LayerShell.set_namespace(self.win, "vegas-switcher")
+        LayerShell.set_layer(self.win, LayerShell.Layer.OVERLAY)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(self.win, edge, True)
+        self.win.set_application(self)
+        self.scene = Scene(self)
+        self.win.set_child(self.scene)
+
+        drag = Gtk.GestureDrag(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        drag.connect("drag-begin", self.drag_begin)
+        drag.connect("drag-update", self.drag_update)
+        drag.connect("drag-end", self.drag_end)
+        drag.connect("cancel", self.drag_cancel)
+        self.win.add_controller(drag)
+
+    def warm_up(self):
+        """Draw once, all but invisibly, so the first real press does not wait for shaders."""
+        self.win.set_opacity(0.01)
+        self.win.present()
+
+        def done():
+            if not self.scene.reveal_to:
+                self.win.set_visible(False)
+            self.win.set_opacity(1.0)
+            self.update_recents()       # the bar's two quick buttons, even with no windows
+            return GLib.SOURCE_REMOVE
+
+        GLib.timeout_add(700, done)
+
+    # ---- the window list ------------------------------------------------------------
+    def windows_changed(self):
+        scene = self.scene
+        wins = dict(self.wl.windows())
+        for oid, h in wins.items():
+            if oid not in scene.cards:
+                card = Card(oid, scene)
+                card.texture = self.shots.get(oid)
+                card.set_texture(card.texture)
+                scene.cards[oid] = card
+                scene.order.append(oid)
+            try:
+                scene.cards[oid].set_info(h)
+            except Exception:           # one odd window must not stop the switcher opening
+                traceback.print_exc()
+        for oid in list(scene.cards):
+            if oid not in wins and not scene.cards[oid].dying:
+                scene.retire(scene.cards[oid])      # gone already: slide it away
+        # least recently used first, so the one you were just in is on the right
+        scene.order = [oid for oid, _h in self.wl.windows() if oid in scene.cards
+                       and not scene.cards[oid].dying]
+        scene.reindex()
+        for card in scene.cards.values():
+            if card.dying:
+                card.index = max(0, card.index)
+        self.pre_grab(wins)
+        self.update_recents()
+        if not self.scene.dragging:
+            scene.target = scene.snap(scene.target)
+        if self.win.get_visible():
+            scene.wake()
+
+    def pre_grab(self, wins):
+        """Take a screenshot of a window when you leave it, and shortly after it first appears,
+        so its card already has a picture the moment the switcher opens. (A minimized window can
+        still be captured; it keeps showing its last frame.)"""
+        active = {oid for oid, h in wins.items() if wlwin.ACTIVATED in h["states"]}
+        for oid in self.was_active - active:
+            if oid in wins:
+                self.grab(oid)
+        for oid in wins.keys() - self.known:
+            GLib.timeout_add(1800, lambda o=oid: (self.grab(o), GLib.SOURCE_REMOVE)[1])
+        self.was_active = active
+        self.known = set(wins)
+        self.shots = {o: t for o, t in self.shots.items() if o in wins}
+
+    # ---- the two quick buttons beside the switcher button -----------------------------
+    def icon_file(self, app_id):
+        """Path of an icon file for an app (waybar's image module wants a file)."""
+        if app_id in self.icons:
+            return self.icons[app_id]
+        theme = Gtk.IconTheme.get_for_display(Gdk.Display.get_default())
+        info = app_info_for(app_id)
+        gicon = info.get_icon() if info else None
+        names = []
+        path = None
+        if isinstance(gicon, Gio.FileIcon):
+            path = gicon.get_file().get_path()
+        elif gicon is not None and hasattr(gicon, "get_names"):
+            names = list(gicon.get_names())
+        names += [app_id, app_id.lower(), "application-x-executable"]
+        for name in names if path is None else []:
+            if os.path.isabs(name) and os.path.exists(name):
+                path = name
+            elif theme.has_icon(name):
+                found = theme.lookup_icon(name, None, 64, 1, Gtk.TextDirection.NONE, 0).get_file()
+                path = found.get_path() if found else None
+            if path:
+                break
+        self.icons[app_id] = path or BLANK
+        return self.icons[app_id]
+
+    def update_recents(self):
+        """Write the icons of the two most recent apps where the bar reads them, and tell the
+        bar. With fewer than two apps the spare slot gets an invisible icon (the bar's image
+        module cannot hide itself without moving the switcher button)."""
+        recent = self.wl.recents(2)
+        for slot in range(2):
+            path = self.icon_file(recent[slot][1]["app_id"]) if slot < len(recent) else BLANK
+            if path == self.recent_icons[slot]:
+                continue
+            self.recent_icons[slot] = path
+            target = os.path.join(RUNTIME, f"vegas-recent-{slot + 1}")
+            with open(target + ".tmp", "w") as f:
+                f.write(path)
+            os.replace(target + ".tmp", target)
+            self.poke_bar(BAR_SIGNALS[slot])
+
+    @staticmethod
+    def poke_bar(sig):
+        """SIGRTMIN+sig to the bottom bar only, and only once it has installed its handler
+        (an unhandled real-time signal would kill it)."""
+        num = signal.SIGRTMIN + sig
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{entry.name}/cmdline", "rb") as f:
+                    cmd = f.read()
+                if b"waybar" not in cmd or b"waybar-bottom" not in cmd:
+                    continue
+                with open(f"/proc/{entry.name}/status") as f:
+                    caught = next(int(line.split()[1], 16) for line in f if line.startswith("SigCgt"))
+                if caught >> (num - 1) & 1:
+                    os.kill(int(entry.name), num)
+            except (OSError, StopIteration, ValueError):
+                continue
+
+    def quick(self, slot):
+        """A quick button: show that app, or put it away if it is the one on screen."""
+        recent = self.wl.recents(2)
+        if slot >= len(recent):
+            return
+        oid = recent[slot][0]
+        if self.win.get_visible():                      # the switcher itself is open
+            self.scene.picked = None
+            self.scene.reveal = self.scene.reveal_to = 0.0
+            self.win.set_visible(False)
+        if os.path.exists(os.path.join(RUNTIME, "vegas-drawer-open")):
+            subprocess.Popen(["gapplication", "action", "org.archvegas.Drawer", "close"])
+        if self.wl.is_showing(oid):
+            self.wl.minimize(oid)
+        else:
+            self.wl.activate(oid)
+
+    # ---- screenshots ----------------------------------------------------------------
+    def grab(self, oid):
+        ident = self.wl.identifier(oid)
+        if not ident or oid in self.grabbing:
+            return
+        self.grabbing.add(oid)
+        try:
+            proc = Gio.Subprocess.new(["grim", "-T", ident, "-t", "ppm", "-s", "0.6", "-"],
+                                      Gio.SubprocessFlags.STDOUT_PIPE
+                                      | Gio.SubprocessFlags.STDERR_SILENCE)
+        except GLib.Error:
+            self.grabbing.discard(oid)
+            return
+
+        def done(p, res):
+            self.grabbing.discard(oid)
+            try:
+                ok, out, _err = p.communicate_finish(res)
+            except GLib.Error:
+                return
+            tex = ppm_texture(out.get_data()) if ok and p.get_exit_status() == 0 else None
+            card = self.scene.cards.get(oid)
+            if tex is not None:
+                self.shots[oid] = tex
+                if card:
+                    card.set_texture(tex)
+        proc.communicate_async(None, None, done)
+
+    # ---- showing and hiding ---------------------------------------------------------
+    def show(self):
+        scene = self.scene
+        scene.picked, scene.pick = None, 0.0
+        scene.vel = 0.0
+        self.windows_changed()
+        for card in scene.cards.values():
+            card.dismiss = 0.0
+        scene.pos = scene.target = float(max(0, len(scene.order) - 1))
+        scene.reveal = 0.0
+        scene.reveal_to = 1.0
+        self.win.set_opacity(1.0)
+        self.win.present()
+        scene.apply()
+        scene.wake()
+        for oid in list(scene.cards):
+            self.grab(oid)
+
+    def open(self):
+        if not self.win.get_visible() or self.scene.reveal_to == 0.0:
+            self.show()
+
+    def close(self):
+        if self.win.get_visible() and self.scene.picked is None:
+            self.scene.reveal_to = 0.0
+            self.scene.wake()
+            GLib.timeout_add(int(OPEN_MS * 1.3), self.hide_if_closed)
+
+    def hide_if_closed(self):
+        if self.scene.reveal_to == 0.0 and self.scene.reveal == 0.0:
+            self.win.set_visible(False)
+        elif self.scene.reveal_to == 0.0:
+            return GLib.SOURCE_CONTINUE
+        return GLib.SOURCE_REMOVE
+
+    def toggle(self):
+        if self.win.get_visible() and self.scene.reveal_to > 0.5 and self.scene.picked is None:
+            self.close()
+        else:
+            self.open()
+
+    def pick(self, card):
+        scene = self.scene
+        if scene.picked is not None:
+            return
+        scene.picked = card.oid
+        scene.target = float(card.index)
+        self.wl.activate(card.oid)
+        scene.wake()
+
+    def finish_pick(self):
+        self.win.set_visible(False)
+        self.scene.reveal = self.scene.reveal_to = 0.0
+        self.scene.picked, self.scene.pick = None, 0.0
+        return GLib.SOURCE_REMOVE
+
+    # ---- touch ----------------------------------------------------------------------
+    def drag_begin(self, gesture, x, y):
+        scene = self.scene
+        self.start = (x, y)
+        self.moved = False
+        self.axis = None
+        self.trail = [(time.monotonic(), x, y)]
+        scene.vel = 0.0
+        scene.dragging = None
+        scene.wake()
+        self.grab_card = scene.card_at(x, y)
+        self.pan_from = scene.pos
+
+    def drag_update(self, gesture, dx, dy):
+        scene = self.scene
+        if scene.picked is not None:
+            return
+        now = time.monotonic()
+        sx, sy = self.start
+        self.trail = [t for t in self.trail if now - t[0] <= 0.1] + [(now, sx + dx, sy + dy)]
+        if self.axis is None:
+            if dx * dx + dy * dy < SLOP * SLOP:
+                return
+            self.moved = True
+            if abs(dy) > abs(dx) * 1.2 and dy < 0 and self.grab_card is not None:
+                self.axis = "card"
+                scene.dragging = ("card", self.grab_card.oid)
+            else:
+                self.axis = "pan"
+                scene.dragging = "pan"
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        m = scene.metrics()
+        pitch = m[2] + GAP
+        if self.axis == "pan":
+            last = max(0.0, len(scene.order) - 1.0)
+            raw = self.pan_from - dx / pitch
+            if raw < 0:
+                raw *= RUBBER      # resists past the ends
+            elif raw > last:
+                raw = last + (raw - last) * RUBBER
+            scene.pos = raw
+            scene.target = raw
+        else:
+            card = self.grab_card
+            card.dismiss = clamp(-dy / (m[3] + HEAD), 0.0, 1.2)
+
+    def drag_end(self, gesture, dx, dy):
+        scene = self.scene
+        if scene.picked is not None:
+            return
+        scene.dragging = None
+        if not self.moved:
+            card = scene.card_at(*self.start)
+            if scene.pill_hit(*self.start):
+                self.clear_all()
+            elif card is not None:
+                self.pick(card)
+            else:
+                self.close()
+            return
+        speed_x = speed_y = 0.0
+        if len(self.trail) >= 2 and time.monotonic() - self.trail[-1][0] < 0.1:
+            (t0, x0, y0), (t1, x1, y1) = self.trail[0], self.trail[-1]
+            if t1 - t0 > 0.01:
+                speed_x, speed_y = (x1 - x0) / (t1 - t0), (y1 - y0) / (t1 - t0)
+        m = scene.metrics()
+        if self.axis == "card":
+            card = self.grab_card
+            if card.dismiss > DISMISS_AT or speed_y < -DISMISS_FLING:
+                self.dismiss(card)
+            scene.wake()
+        else:
+            pitch = m[2] + GAP
+            scene.vel = clamp(-speed_x / pitch, -9.0, 9.0)
+            if abs(scene.vel) * pitch < 250:       # slow release: just settle on the nearest
+                scene.vel = 0.0
+                scene.target = scene.snap(scene.pos)
+            else:
+                scene.target = scene.snap(scene.pos + scene.vel * FLING_GAIN)
+                scene.vel = 0.0
+            scene.wake()
+
+    def drag_cancel(self, _gesture, _sequence):
+        scene = self.scene
+        scene.dragging = None
+        scene.target = scene.snap(scene.pos)
+        scene.wake()
+
+    def clear_all(self):
+        """Every card slides up and away one after another, and every window is asked to close."""
+        scene = self.scene
+        live = [scene.cards[o] for o in scene.order if o in scene.cards]
+        for n, card in enumerate(reversed(live)):       # the one in front leaves first
+            card.dying = True
+            card.delay = n * CLEAR_STAGGER
+        scene.order = []
+        scene.clearing = True
+        scene.wake()
+        for card in live:
+            self.wl.close(card.oid)
+
+    def close_after_clear(self):
+        self.shots.clear()
+        self.close()
+        return GLib.SOURCE_REMOVE
+
+    def dismiss(self, card):
+        self.scene.retire(card)
+        self.wl.close(card.oid)
+
+
+def ppm_texture(data):
+    """A binary PPM (what `grim -t ppm` prints) as a texture, without decoding anything."""
+    if not data or not data.startswith(b"P6"):
+        return None
+    fields, i = [], 2
+    while len(fields) < 3:
+        while data[i:i + 1].isspace():
+            i += 1
+        if data[i:i + 1] == b"#":
+            i = data.index(b"\n", i)
+            continue
+        j = i
+        while not data[j:j + 1].isspace():
+            j += 1
+        fields.append(int(data[i:j]))
+        i = j
+    i += 1      # the single whitespace after maxval
+    w, h, _maxval = fields
+    if len(data) - i < w * h * 3:
+        return None
+    return Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8,
+                                 GLib.Bytes.new(data[i:i + w * h * 3]), w * 3)
+
+
+if __name__ == "__main__":
+    Switcher().run([])

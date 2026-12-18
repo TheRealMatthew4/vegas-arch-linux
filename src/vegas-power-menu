@@ -1,0 +1,14 @@
+#!/bin/sh
+# Show the power menu (run as the desktop user; vegas-screend calls this when power is held).
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+if [ -e "$XDG_RUNTIME_DIR/vegas-locked" ]; then
+  # only the lock screen can draw over itself
+  exec systemctl --user kill --kill-whom=main -s SIGHUP vegas-lock.service
+fi
+if pgrep -u "$(id -u)" -fx "/usr/bin/python3 /usr/local/bin/vegas-drawer" >/dev/null; then
+  exec gapplication action org.archvegas.Drawer power
+fi
+# Desktop mode: no drawer is running, so start a menu just for this
+LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=cairo exec /usr/local/bin/vegas-drawer --power

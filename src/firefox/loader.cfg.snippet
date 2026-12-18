@@ -1,0 +1,19 @@
+
+defaultPref("browser.dom.window.dump.enabled", true);
+// vegas-fenix loader: in every browser window, run <profile>/chrome/vegas-fenix.uc.js if that file exists (privileged chrome script).
+try {
+  const { interfaces: Ci, utils: Cu } = Components;
+  Services.obs.addObserver({
+    observe(subject) {
+      try {
+        const dir = Services.dirsvc.get("UChrm", Ci.nsIFile);
+        const f = dir.clone(); f.append("vegas-fenix.uc.js");
+        if (!f.exists()) return;
+        const rph = Services.io.getProtocolHandler("resource").QueryInterface(Ci.nsIResProtocolHandler);
+        rph.setSubstitution("vegas-fenix", Services.io.newFileURI(dir));
+        Services.scriptloader.loadSubScript("resource://vegas-fenix/vegas-fenix.uc.js", subject);
+        dump("vegas-fenix: script ran\n");
+      } catch (e) { dump("vegas-fenix loader error: " + e + "\n" + e.stack + "\n"); }
+    }
+  }, "browser-delayed-startup-finished");
+} catch (e) { dump("vegas-fenix setup error: " + e + "\n"); }

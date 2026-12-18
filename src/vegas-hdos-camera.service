@@ -1,0 +1,12 @@
+[Unit]
+Description=Finger camera controls for HDOS (switched by the Quick Settings toggle)
+
+[Service]
+ExecStart=/usr/local/bin/vegas-hdos-camera
+# whatever happens, the compositor gets the real touchscreen back
+ExecStopPost=/usr/local/bin/vegas-hdos-camera --restore
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

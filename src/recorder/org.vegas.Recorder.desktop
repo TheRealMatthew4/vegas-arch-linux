@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Recorder
+Comment=Voice recorder for touch screens
+Exec=/usr/local/bin/vegas-gpu recorder /usr/local/bin/vegas-recorder
+Icon=/home/alarm/.local/share/icons/hicolor/scalable/apps/org.vegas.Recorder.svg
+Terminal=false
+Categories=AudioVideo;Audio;Recorder;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

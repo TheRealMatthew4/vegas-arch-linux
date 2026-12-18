@@ -1,0 +1,37 @@
+#!/bin/bash
+# vegas-battest [video-only-seconds]: log battery drain with the screen off, on the home screen
+# and playing a video. Run as root, phone unplugged. Log: /var/log/vegas-battest/<gpu>.csv
+D=/var/lib/vegas-battest
+B=/sys/class/power_supply/battery
+BL=/sys/class/backlight/aw99703-bl/brightness
+BRIGHT=655
+mode=$(cat /etc/vegas-gpu-mode 2>/dev/null || echo arm)
+out=/var/log/vegas-battest/$mode.csv
+mkdir -p /var/log/vegas-battest
+[ -e "$out" ] && mv "$out" "$out.$(date +%s)"
+echo "time,phase,sec,status,current_uA,voltage_uV,charge_uAh,capacity,temp_dC,screen,brightness,locked,cell,videodec" > "$out"
+
+as_user() { runuser -u alarm -- env HOME=/home/alarm XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 \
+    DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus "$@"; }
+screen() { echo "$1" > /run/vegas-screen/ctl; sleep 2; [ "$1" = on ] && echo $BRIGHT > $BL; }
+
+sample() {  # phase, total seconds
+    local end=$((SECONDS + $2)) start=$SECONDS
+    while [ $SECONDS -lt $end ]; do
+        locked=0; [ -e /run/user/1000/vegas-locked ] && locked=1
+        dec=0; ls -l /proc/[0-9]*/fd 2>/dev/null | grep -q '/dev/video1$' && dec=1
+        [ "$1" = video ] || dec=-
+        echo "$(date +%T),$1,$((SECONDS - start)),$(cat $B/status),$(cat $B/current_now),$(cat $B/voltage_now),$(cat $B/charge_counter),$(cat $B/capacity),$(cat $B/temp),$(cat /run/vegas-screen/state),$(cat $BL),$locked,$(systemctl is-active vegas-cell),$dec" >> "$out"
+        sleep 5
+    done
+}
+
+screen off; sample screen_off ${OFF:-1800}
+screen on; as_user vegas-lock --unlock; sleep 3; sample home ${HOME_S:-900}
+as_user setsid firefox-gpu --no-remote --profile $D/profile --kiosk "file://$D/video.html" >/dev/null 2>&1 &
+ff=$!
+sample video ${VIDEO:-900}
+# close only the browser this script started
+for p in $(ps -eo pid,args | awk -v d="$D/profile" 'index($0, d) && !/awk/ {print $1}'); do kill $p 2>/dev/null; done
+screen off
+echo "DONE $(date)" >> "$out"
