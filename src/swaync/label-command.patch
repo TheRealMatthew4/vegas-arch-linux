@@ -1,0 +1,75 @@
+--- a/src/controlCenter/widgets/shared/toggleButton.vala
++++ b/src/controlCenter/widgets/shared/toggleButton.vala
+@@ -2,11 +2,18 @@
+     class ToggleButton : Gtk.ToggleButton {
+         private string command;
+         private string update_command;
++        // vegas: optional command that prints the button's label (multi-state buttons)
++        private string label_command;
+         private ulong handler_id;
+ 
+-        public ToggleButton (string label, string command, string update_command, bool active) {
++        public ToggleButton (string label, string command, string update_command, bool active,
++                             string label_command = "") {
+             this.command = command;
+             this.update_command = update_command;
++            this.label_command = label_command;
++            if (label_command != "") {
++                this.add_css_class ("cycle");
++            }
+             this.label = label;
+ 
+             this.set_has_frame (true);
+@@ -22,9 +29,20 @@
+             string msg = "";
+             string[] env_additions = { "SWAYNC_TOGGLE_STATE=" + this.active.to_string () };
+             yield Functions.execute_command (this.command, env_additions, out msg);
++            // vegas: a multi-state button's look comes from its state, not from the click
++            if (label_command != "") {
++                yield on_update ();
++            }
+         }
+ 
+         public async void on_update () {
++            if (label_command != "") {
++                string lmsg = "";
++                yield Functions.execute_command (label_command, {}, out lmsg);
++                if (lmsg.strip () != "") {
++                    this.label = lmsg.strip ();
++                }
++            }
+             if (update_command == "") {
+                 return;
+             }
+--- a/src/controlCenter/widgets/buttonsGrid/buttonsGrid.vala
++++ b/src/controlCenter/widgets/buttonsGrid/buttonsGrid.vala
+@@ -17,6 +17,8 @@
+         List<string> split_labels;
+         // per action: the "split" object from the config, or null
+         Json.Object?[] splits;
++        // vegas: per action, the optional "label-command"
++        string[] label_commands;
+ 
+         public ButtonsGrid (string suffix) {
+             base (suffix);
+@@ -27,8 +29,10 @@
+                 if (a != null) {
+                     actions = parse_actions (a);
+                     splits = new Json.Object?[a.get_length ()];
++                    label_commands = new string[a.get_length ()];
+                     for (uint i = 0; i < a.get_length (); i++) {
+                         Json.Object o = a.get_object_element (i);
++                        label_commands[i] = o.get_string_member_with_default ("label-command", "");
+                         if (o.has_member ("split")) {
+                             splits[i] = o.get_object_member ("split");
+                         }
+@@ -55,7 +59,8 @@
+                 switch (act.type) {
+                     case ButtonType.TOGGLE :
+                         ToggleButton tb = new ToggleButton (act.label, act.command,
+-                                                            act.update_command, act.active);
++                                                            act.update_command, act.active,
++                                                            label_commands[index]);
+                         widget = tb;
+                         toggle_buttons.append (tb);
+                         break;
