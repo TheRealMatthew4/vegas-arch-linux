@@ -1,0 +1,6 @@
+dir /dev 755 0 0
+nod /dev/console 600 0 0 c 5 1
+dir /archbin 755 0 0
+file /archbin/busybox $HOME/vegas-arch-linux/initramfs/busybox 755 0 0
+file /archbin/reboot-bootloader $HOME/vegas-arch-linux/initramfs/reboot-bootloader 755 0 0
+file /archinit $HOME/vegas-arch-linux/initramfs/archinit 755 0 0

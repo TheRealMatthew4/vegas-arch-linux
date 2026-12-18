@@ -1,0 +1,62 @@
+#!/bin/bash
+# vegas-sleep [alarm-seconds]: suspend the phone once (s2idle). Root only. The screen must be off.
+# Every step here works around something that stopped the suspend on 2026-12-16.
+CHK=/sys/bus/platform/drivers/pd-chk-mt6835
+WL="runuser -u alarm -- env XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0"
+BL=/sys/class/backlight/aw99703-bl/brightness
+
+# after a wake the display pipeline can stop sending frames (old picture, stuck clock); only a modeset restarts it
+reset_display() {
+    local t n off on
+    frames() { timeout 4 $WL grim -s 0.1 /dev/null >/dev/null 2>&1; }
+    t=$($WL timeout 5 wlr-randr | awk '/Transform:/{print $2; exit}')
+    for n in 1 2 3 4; do
+        sleep $(((n - 1) * 2))
+        timeout 10 $WL wlr-randr --output DSI-1 --off; off=$?
+        sleep 0.3
+        timeout 10 $WL wlr-randr --output DSI-1 --on --transform "${t:-normal}" --scale "$(cat /home/alarm/.vegas-scale 2>/dev/null || echo 2.0)"; on=$?
+        sleep 0.3
+        [ "$(cat /run/vegas-screen/state)" = off ] && echo 0 > $BL
+        frames && { echo "display reset ok, try $n off=$off on=$on"; return; }
+        echo "display still frozen, try $n off=$off on=$on"
+    done
+}
+[ "$(cat /run/vegas-screen/state)" = off ] || { echo "screen is on, not sleeping"; exit 2; }
+async=$(cat /sys/power/pm_async)
+bt=0
+
+restore() {
+    udevadm control --start-exec-queue
+    rmmod vegas_btif_delay 2>/dev/null
+    echo "$async" > /sys/power/pm_async
+    [ -e $CHK/pd-chk-mt6835 ] || echo pd-chk-mt6835 > $CHK/bind
+    [ $bt = 1 ] && systemctl start --no-block vegas-bt
+}
+trap restore EXIT
+trap 'exit 1' INT TERM
+
+# pd-chk: MediaTek diagnostic that fails the suspend because mm_infra stays on
+[ -e $CHK/pd-chk-mt6835 ] && echo pd-chk-mt6835 > $CHK/unbind
+# the Bluetooth bridge keeps the chip link (btif) busy
+systemctl is-active -q vegas-bt && bt=1 && systemctl stop vegas-bt && sleep 3
+# the radio's "screen off" message has to drain before the chip link sleeps
+grep -q '^vegas_btif_delay ' /proc/modules || insmod /usr/local/lib/vegas-sleep/vegas_btif_delay.ko || exit 1
+# going to sleep makes udev run v4l_id on the video devices, which then cannot be frozen
+udevadm settle --timeout=10
+udevadm control --stop-exec-queue
+echo 0 > /sys/power/pm_async
+
+# the power button may have been pressed while we were getting ready
+[ "$(cat /run/vegas-screen/state)" = off ] || { echo "screen turned on, not sleeping"; exit 2; }
+echo 0 > /sys/class/rtc/rtc0/wakealarm
+[ -n "$1" ] && echo "+$1" > /sys/class/rtc/rtc0/wakealarm
+sync
+echo mem > /sys/power/state
+rc=$?
+# undo the pre-sleep changes first: with them still in place the display reset had no effect
+trap - EXIT INT TERM
+restore
+reset_display
+# the reset closes the app switcher's surfaces: USR1 makes its start script run a new one
+for p in $(ps -eo pid=,args= | awk 'NF==3 && $3=="/usr/local/bin/vegas-switcher"{print $1}'); do kill -USR1 "$p"; done
+exit $rc

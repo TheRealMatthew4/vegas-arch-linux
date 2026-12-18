@@ -1,0 +1,128 @@
+diff -ru ../osk.orig/src/main.cpp src/main.cpp
+--- ../osk.orig/src/main.cpp	2026-12-16 13:33:59.585901885 -0500
++++ src/main.cpp	2026-12-16 14:06:50.553321948 -0500
+@@ -49,6 +49,19 @@
+     return (uint32_t)(ts.tv_sec * 1000 + ts.tv_nsec / 1000000);
+ }
+ 
++// A very short pulse on the vibration motor (Linux LED interface); silently does nothing without one.
++static void keyBuzz(int ms) {
++    auto put = [](const char *path, const char *v) {
++        const int fd = open(path, O_WRONLY | O_CLOEXEC);
++        if (fd < 0) return;
++        const ssize_t n = write(fd, v, strlen(v));
++        (void)n;
++        close(fd);
++    };
++    put("/sys/class/leds/vibrator/duration", std::to_string(ms).c_str());
++    put("/sys/class/leds/vibrator/activate", "1");
++}
++
+ struct App;
+ App *gApp = nullptr;
+ GMainLoop *gLoop = nullptr;
+@@ -908,6 +921,7 @@
+     app.eng = new Engine(app.lex, app.dec, app);
+     app.ui = new Ui(*app.eng, app.lex, app.dec, app.timers);
+     app.ui->setSettings(&app.cfg);
++    app.ui->onKeyFeedback = [](int ms) { keyBuzz(ms); };
+     app.ui->onSettingChanged = [](const std::string &id) { gApp->settingChanged(id); };
+     app.ui->onBlockWord = [](const std::string &w) { gApp->blockWord(w); };
+     app.ui->onHide = [] {
+diff -ru ../osk.orig/src/settings.h src/settings.h
+--- ../osk.orig/src/settings.h	2026-12-16 13:33:27.284055211 -0500
++++ src/settings.h	2026-12-16 14:06:50.551015272 -0500
+@@ -3,6 +3,8 @@
+ #include <fstream>
+ #include <map>
+ #include <string>
++#include <algorithm>
++#include <cstdlib>
+ 
+ struct Settings {
+     // word filters: name -> enabled. "slurs" ships with the keyboard; others are lists in ~/.config/tuxosk/filters/<name>.txt
+@@ -13,6 +15,8 @@
+     bool light = false;          // light theme
+     bool tall = false;           // taller keys
+     bool reduceMotion = false;   // no animations
++    bool haptic = true;          // short buzz on each key
++    int hapticMs = 30;           // its length; config file only
+     std::string lang = "en";
+ 
+     void load(const std::string &path) {
+@@ -30,6 +34,8 @@
+             else if (k == "light_theme") light = on(v);
+             else if (k == "tall_keys") tall = on(v);
+             else if (k == "reduce_motion") reduceMotion = on(v);
++            else if (k == "haptic") haptic = on(v);
++            else if (k == "haptic_ms") hapticMs = std::max(5, std::min(200, std::atoi(v.c_str())));
+             else if (k == "language" && !v.empty()) lang = v;
+         }
+     }
+@@ -40,6 +46,6 @@
+         for (auto &[n, e] : filters) o << "filter." << n << "=" << b(e) << "\n";
+         o << "autocorrect=" << b(autocorrect)
+           << "\nautocap=" << b(autocap) << "\nkey_preview=" << b(preview) << "\nlight_theme=" << b(light)
+-          << "\ntall_keys=" << b(tall) << "\nreduce_motion=" << b(reduceMotion) << "\n";
++          << "\ntall_keys=" << b(tall) << "\nreduce_motion=" << b(reduceMotion) << "\nhaptic=" << b(haptic) << "\nhaptic_ms=" << hapticMs << "\n";
+     }
+ };
+diff -ru ../osk.orig/src/ui.cpp src/ui.cpp
+--- ../osk.orig/src/ui.cpp	2026-12-16 13:33:25.521008999 -0500
++++ src/ui.cpp	2026-12-16 14:06:50.551583172 -0500
+@@ -84,8 +84,9 @@
+ constexpr int kTermN = 8;
+ struct PrefRow { const char *id, *label; };
+ const PrefRow kPrefs[] = {{"filters", "Filters"}, {"autocorrect", "Auto-correction"}, {"autocap", "Auto-capitalisation"},
+-                          {"key_preview", "Key preview"}, {"tall_keys", "Taller keys"}, {"light_theme", "Light theme"}, {"reduce_motion", "Reduce motion"}};
+-constexpr int kPrefN = 7;
++                          {"key_preview", "Key preview"}, {"tall_keys", "Taller keys"}, {"light_theme", "Light theme"}, {"reduce_motion", "Reduce motion"},
++                          {"haptic", "Vibrate on keypress"}};
++constexpr int kPrefN = 8;
+ 
+ }  // namespace
+ 
+@@ -359,14 +360,14 @@
+ bool Ui::getFlag(int i) const {
+     if (!set_) return false;
+     switch (i) { case 1: return set_->autocorrect; case 2: return set_->autocap;
+-                 case 3: return set_->preview; case 4: return set_->tall; case 5: return set_->light; default: return set_->reduceMotion; }
++                 case 3: return set_->preview; case 4: return set_->tall; case 5: return set_->light; case 7: return set_->haptic; default: return set_->reduceMotion; }
+ }
+ 
+ void Ui::setFlag(int i) {
+     if (!set_) return;
+     switch (i) { case 1: set_->autocorrect = !set_->autocorrect; break;
+                  case 2: set_->autocap = !set_->autocap; break; case 3: set_->preview = !set_->preview; break;
+-                 case 4: set_->tall = !set_->tall; break; case 5: set_->light = !set_->light; break; default: set_->reduceMotion = !set_->reduceMotion; break; }
++                 case 4: set_->tall = !set_->tall; break; case 5: set_->light = !set_->light; break; case 7: set_->haptic = !set_->haptic; break; default: set_->reduceMotion = !set_->reduceMotion; break; }
+     if (onSettingChanged) onSettingChanged(kPrefs[i].id);
+ }
+ 
+@@ -726,6 +727,7 @@
+     Touch t;
+     t.id = id; t.x0 = t.x = x; t.y0 = t.y = y; t.cursorX = x;
+     if (y < Layout::kStrip) {
++        if (onKeyFeedback && (!set_ || set_->haptic)) onKeyFeedback(set_ ? set_->hapticMs : 30);
+         t.slot = x >= w_ - kHide ? 100 : term_ ? std::min(kTermN - 1, std::max(0, (int)(x / ((w_ - kHide) / kTermN)))) : std::min(2, std::max(0, (int)(x / ((w_ - kHide) / 3))));
+         touches_[id] = t;
+         return;
+@@ -733,6 +735,7 @@
+     t.key = lay_.keyAt(x, y);
+     if (t.key < 0) { touches_[id] = t; return; }
+     const Key &k = lay_.keys()[t.key];
++    if (onKeyFeedback && (!set_ || set_->haptic)) onKeyFeedback(set_ ? set_->hapticMs : 30);
+     touches_[id] = t;
+     Touch &tt = touches_[id];
+     if (k.type == KeyType::Char && page_ == Page::Letters && k.letter >= 0) {
+diff -ru ../osk.orig/src/ui.h src/ui.h
+--- ../osk.orig/src/ui.h	2026-12-16 13:33:59.587901938 -0500
++++ src/ui.h	2026-12-16 14:06:50.551164476 -0500
+@@ -58,6 +58,7 @@
+     void setFilters(std::vector<Filter> f) { filters_ = std::move(f); }
+     std::function<void(const std::string &)> onBlockWord;   // word typed in "Block a word" mode
+     std::function<void(const std::string &)> onSettingChanged;
++    std::function<void(int)> onKeyFeedback;                 // a key or suggestion was touched; buzz length in ms
+     void openLangs() { openModal(Modal::Langs); }
+     void openSettings() { openModal(Modal::Prefs); }
+     void openFilters() { openModal(Modal::Filters); }

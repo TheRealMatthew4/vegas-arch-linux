@@ -1,0 +1,8 @@
+#!/bin/sh
+# Lock screen on the GPU. If it ever crashes, later starts in this boot draw in software instead,
+# so a GPU problem cannot leave a locked phone without a PIN pad.
+export LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+if [ -e "$XDG_RUNTIME_DIR/vegas-lock.software" ]; then
+  GSK_RENDERER=cairo exec /usr/local/bin/vegas-lock
+fi
+GSK_RENDERER=gl exec /usr/local/bin/hybris-run /usr/local/bin/vegas-lock

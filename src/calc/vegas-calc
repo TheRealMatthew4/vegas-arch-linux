@@ -1,0 +1,189 @@
+#!/usr/bin/python3
+"""vegas-calc: a phone calculator in the colours of the top and bottom bars.
+
+Big keys, the expression big and the live answer under it. The chevron above the keys opens
+a second set (brackets, roots, powers, constants). Typing and maths live in calcengine.py.
+"""
+import sys
+
+sys.path.insert(0, "/usr/local/lib/vegas-calc")
+from calcengine import Calc
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+APP_ID = "org.vegas.Calculator"
+
+CSS = """
+window.vegas-calc { background-color: #0d1119; color: #eef2f8; }
+window.vegas-calc headerbar { background: #0d1119; color: #eef2f8; min-height: 36px;
+                              border: none; }
+window.vegas-calc headerbar:backdrop { background: #0d1119; }
+.display { padding: 6px 22px 10px 22px; }
+.big { font-weight: 300; color: #ffffff; }
+.big-xl { font-size: 76px; } .big-l { font-size: 60px; } .big-m { font-size: 46px; }
+.big-s { font-size: 36px; } .big-xs { font-size: 28px; }
+.small { font-size: 24px; font-weight: 500; color: rgba(238, 242, 248, 0.55); min-height: 34px; }
+.small.error { color: #ff9a9a; }
+
+.key { font-size: 28px; font-weight: 500; border-radius: 24px; border: none;
+       background: rgba(255, 255, 255, 0.08); color: #f0f4fc; padding: 0; min-height: 0; }
+.key:active { background: rgba(255, 255, 255, 0.22); }
+.key.func { background: rgba(255, 255, 255, 0.14); color: #dbe4f3; }
+.key.op { background: rgba(88, 166, 255, 0.22); color: #93c9ff; font-size: 32px; }
+.key.op:active { background: rgba(88, 166, 255, 0.42); }
+.key.del { background: rgba(255, 100, 100, 0.18); color: #ff9a9a; }
+.key.del:active { background: rgba(255, 100, 100, 0.38); }
+.key.equals { background: #3c7fd6; color: #ffffff; font-size: 34px; }
+.key.equals:active { background: #5b97e6; }
+.key.sci { font-size: 22px; min-height: 0; border-radius: 18px; }
+.more { background: transparent; color: rgba(238, 242, 248, 0.6); border: none; min-height: 0;
+        padding: 0; border-radius: 14px; font-size: 20px; }
+.more:active { background: rgba(255, 255, 255, 0.1); }
+"""
+
+MAIN = [
+    [("C", "func"), ("⌫", "del"), ("%", "func"), ("÷", "op")],
+    [("7", ""), ("8", ""), ("9", ""), ("×", "op")],
+    [("4", ""), ("5", ""), ("6", ""), ("−", "op")],
+    [("1", ""), ("2", ""), ("3", ""), ("+", "op")],
+    [("±", "func"), ("0", ""), (".", ""), ("=", "equals")],
+]
+SCI = [
+    [("(", "func"), (")", "func"), ("√", "func"), ("²", "func")],
+    [("π", "func"), ("e", "func"), ("^", "func"), ("1/x", "func")],
+]
+SHOWN = {"²": "x²", "^": "xʸ"}      # what a key says, when it differs from what it types
+KEYBOARD = {"+": "+", "-": "−", "*": "×", "/": "÷", "x": "×", "^": "^", "(": "(", ")": ")",
+            "%": "%", ".": ".", ",": ".", "=": "=", "c": "C", "C": "C"}
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Calculator")
+        self.add_css_class("vegas-calc")
+        self.set_default_size(540, 1000)
+        self.calc = Calc()
+
+        header = Gtk.HeaderBar()
+        self.set_titlebar(header)
+
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_child(root)
+
+        shown = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, vexpand=True, valign=Gtk.Align.END)
+        shown.add_css_class("display")
+        self.big = Gtk.Label(xalign=1, ellipsize=Pango.EllipsizeMode.START, hexpand=True)
+        self.big.add_css_class("big")
+        self.small = Gtk.Label(xalign=1, ellipsize=Pango.EllipsizeMode.START, hexpand=True)
+        self.small.add_css_class("small")
+        shown.append(self.big)
+        shown.append(self.small)
+        root.append(shown)
+
+        self.more = Gtk.Button(label="⌃", focusable=False, halign=Gtk.Align.CENTER)
+        self.more.add_css_class("more")
+        self.more.set_size_request(120, 30)
+        self.more.connect("clicked", lambda _b: self.toggle_sci())
+        root.append(self.more)
+
+        self.sci = Gtk.Revealer(transition_type=Gtk.RevealerTransitionType.SLIDE_UP,
+                                transition_duration=200)
+        self.sci.set_child(self.keys(SCI, sci=True))
+        root.append(self.sci)
+        root.append(self.keys(MAIN))
+
+        typing = Gtk.EventControllerKey()
+        typing.connect("key-pressed", self.on_key)
+        self.add_controller(typing)
+        self.refresh()
+
+    def keys(self, rows, sci=False):
+        grid = Gtk.Grid(row_homogeneous=True, column_homogeneous=True, row_spacing=10,
+                        column_spacing=10, margin_start=14, margin_end=14, margin_top=6,
+                        margin_bottom=14 if not sci else 4, vexpand=not sci)
+        for r, row in enumerate(rows):
+            for c, (label, kind) in enumerate(row):
+                button = Gtk.Button(label=SHOWN.get(label, label), focusable=False,
+                                    hexpand=True, vexpand=True)
+                button.add_css_class("key")
+                if kind:
+                    button.add_css_class(kind)
+                if sci:
+                    button.add_css_class("sci")
+                button.set_size_request(-1, 56 if sci else 74)
+                button.connect("clicked", lambda _b, k=label: self.press(k))
+                grid.attach(button, c, r, 1, 1)
+        return grid
+
+    def toggle_sci(self):
+        on = not self.sci.get_reveal_child()
+        self.sci.set_reveal_child(on)
+        self.more.set_label("⌄" if on else "⌃")
+
+    def press(self, key):
+        self.calc.key(key)
+        self.refresh()
+
+    def on_key(self, _ctl, keyval, _code, _state):
+        name = Gdk.keyval_name(keyval) or ""
+        ch = chr(Gdk.keyval_to_unicode(keyval)) if Gdk.keyval_to_unicode(keyval) else ""
+        if ch.isdigit():
+            self.press(ch)
+        elif ch in KEYBOARD:
+            self.press(KEYBOARD[ch])
+        elif name in ("Return", "KP_Enter"):
+            self.press("=")
+        elif name == "BackSpace":
+            self.press("⌫")
+        elif name == "Escape":
+            self.press("C")
+        else:
+            return False
+        return True
+
+    def refresh(self):
+        text = self.calc.big()
+        n = len(text)
+        for cls in ("big-xl", "big-l", "big-m", "big-s", "big-xs"):
+            self.big.remove_css_class(cls)
+        self.big.add_css_class("big-xl" if n <= 7 else "big-l" if n <= 9 else "big-m" if n <= 12
+                               else "big-s" if n <= 16 else "big-xs")
+        self.big.set_text(text)
+        small = self.calc.small()
+        self.small.set_text(small)
+        if self.calc.error:
+            self.small.add_css_class("error")
+        else:
+            self.small.remove_css_class("error")
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+        # Scriptable: gapplication action org.vegas.Calculator press "'7'" | sci
+        press = Gio.SimpleAction.new("press", GLib.VariantType.new("s"))
+        press.connect("activate", lambda _a, p: self.props.active_window.press(p.get_string()))
+        self.add_action(press)
+        sci = Gio.SimpleAction.new("sci", None)
+        sci.connect("activate", lambda *_: self.props.active_window.toggle_sci())
+        self.add_action(sci)
+
+    def do_activate(self):
+        win = self.props.active_window or Window(self)
+        win.present()
+
+
+if __name__ == "__main__":
+    App().run(sys.argv[:1])

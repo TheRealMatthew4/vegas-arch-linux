@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+# Adds only the pad display backend to a pristine wlroots 0.20.2 tree (no hybris renderer/allocator).
+import os, shutil, sys
+T = sys.argv[1]; HERE = os.path.dirname(os.path.abspath(__file__))
+for src, dst in (("pad.c", "backend/pad/pad.c"), ("pad.h", "include/backend/pad.h")):
+    os.makedirs(os.path.dirname(os.path.join(T, dst)), exist_ok=True)
+    shutil.copy(os.path.join(HERE, src), os.path.join(T, dst))
+def edit(path, old, new):
+    p = os.path.join(T, path); s = open(p).read()
+    if s.count(old) != 1:
+        sys.exit("%s: expected one %r" % (path, old))
+    open(p, "w").write(s.replace(old, new))
+edit("backend/meson.build", "subdir('headless')\n", "subdir('headless')\nwlr_files += files('pad/pad.c') # archpad\n")
+edit("backend/backend.c", '#include <wlr/util/log.h>\n', '#include <wlr/util/log.h>\n#include "backend/pad.h"\n')
+edit("backend/backend.c", '\tif (strcmp(name, "wayland") == 0) {\n',
+     '\tif (strcmp(name, "pad") == 0) {\n\t\tbackend = wlr_pad_backend_create(loop);\n\t} else if (strcmp(name, "wayland") == 0) {\n')
+edit("backend/pad/pad.c", '#include "backend/pad.h"\n', '#include "backend/pad.h"\n#include "types/wlr_output.h"\n')
+# A tiled buffer would be scanned out as linear; refuse it and say so.
+edit("backend/pad/pad.c", "\tuint32_t format = dmabuf.format;\n",
+     "\tif (dmabuf.modifier != DRM_FORMAT_MOD_LINEAR && dmabuf.modifier != DRM_FORMAT_MOD_INVALID) {\n"
+     "\t\twlr_log(WLR_ERROR, \"pad: non-linear buffer, modifier 0x%llx\", (unsigned long long)dmabuf.modifier);\n"
+     "\t\treturn 0;\n\t}\n\tuint32_t format = dmabuf.format;\n")
+# wlroots marks a frame pending after every commit. A commit without a buffer causes no flip, so
+# without this no frame event ever arrives and the output stops drawing.
+edit("backend/pad/pad.c", "\tif (!(state->committed & WLR_OUTPUT_STATE_BUFFER)) {\n\t\treturn true;\n\t}\n",
+     "\tif (!(state->committed & WLR_OUTPUT_STATE_BUFFER)) {\n\t\tif (!po->flip_pending) {\n"
+     "\t\t\twl_event_source_timer_update(po->frame_timer, 8);\n\t\t}\n\t\treturn true;\n\t}\n")
+# The vendor display driver may not wait for implicit (dma-buf) fences, so a flip could show a frame the GPU
+# has not finished. Wait for the GPU's write to the buffer before handing it to the display.
+edit("backend/pad/pad.c", "#include <assert.h>\n", "#include <assert.h>\n#include <poll.h>\n#include <unistd.h>\n")
+edit("backend/pad/pad.c", "\tuint32_t fb = buffer_fb(pb, state->buffer);\n\tif (!fb) {\n\t\treturn false;\n\t}\n",
+     "\t{\n\t\tstruct wlr_dmabuf_attributes d;\n\t\tif (access(\"/tmp/pf/nofence\", F_OK) != 0 && wlr_buffer_get_dmabuf(state->buffer, &d)) {\n"
+     "\t\t\tstruct pollfd p = { .fd = d.fd[0], .events = POLLIN };\n"
+     "\t\t\tif (poll(&p, 1, 200) == 0) {\n\t\t\t\twlr_log(WLR_ERROR, \"pad: GPU did not finish the frame in 200 ms\");\n\t\t\t}\n"
+     "\t\t}\n\t}\n\tuint32_t fb = buffer_fb(pb, state->buffer);\n\tif (!fb) {\n\t\treturn false;\n\t}\n")

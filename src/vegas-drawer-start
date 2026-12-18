@@ -1,0 +1,27 @@
+#!/bin/sh
+# Run the app drawer on the GPU, restarting it if it dies. After a crash it draws in software until
+# reboot, so a GPU problem cannot leave the phone without an app drawer.
+# Apps started from the drawer get this environment, not the GPU setup below.
+env -0 > "$XDG_RUNTIME_DIR/vegas-drawer.env"
+flag="$XDG_RUNTIME_DIR/vegas-drawer.software"
+# The swipe catcher on the wallpaper draws in software, always
+while :; do
+  LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=cairo /usr/local/bin/vegas-drawer --catcher
+  case $? in 0|129|130|137|143) break ;; esac
+  [ -S "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0}" ] || break
+  sleep 1
+done &
+while :; do
+  if [ -e "$flag" ]; then
+    LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=cairo /usr/local/bin/vegas-drawer
+  else
+    LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=gl \
+      /usr/local/bin/hybris-run /usr/local/bin/vegas-drawer
+  fi
+  rc=$?
+  # 0: asked to quit. 129-143: killed on purpose (HUP, INT, TERM)
+  case $rc in 0|129|130|137|143) exit 0 ;; esac
+  [ -S "$XDG_RUNTIME_DIR/${WAYLAND_DISPLAY:-wayland-0}" ] || exit 0
+  touch "$flag"
+  sleep 1
+done

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=PC Touchpad
+Comment=Use the phone as a touchpad for the PC
+Exec=env GSK_RENDERER=cairo /usr/local/bin/vegas-touchpad
+Icon=input-touchpad
+Terminal=false
+Categories=Utility;

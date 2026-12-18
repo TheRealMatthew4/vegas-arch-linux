@@ -1,0 +1,301 @@
+#!/usr/bin/python3
+"""vegas-longpress: touch press-and-hold -> right-click for labwc/Wayland.
+
+Passively watches the touchscreen evdev node (never grabs it, so normal taps, scrolls and
+drags are delivered to apps exactly as before).  When ONE finger stays within SLOP of where it
+touched down for HOLD seconds, a right-button click is injected at that spot through
+labwc's zwlr_virtual_pointer_manager_v1.
+
+Position mapping: the virtual pointer uses motion_absolute with the raw touch coordinates and
+the touch axis maximums as the extents.  That is the same normalised mapping labwc applies to
+the touchscreen itself, so the click lands under the finger in any output rotation.
+
+Tunables (environment): VEGAS_LONGPRESS_SEC (0.5), VEGAS_LONGPRESS_SLOP (70 raw units ~ 17 px),
+VEGAS_LONGPRESS_HAPTIC_MS (20, 0 disables the confirmation buzz).
+Test mode: --dry-run --device FILE_OR_FIFO prints actions instead of talking to Wayland.
+"""
+import argparse
+import fcntl
+import glob
+import os
+import select
+import signal
+import socket
+import struct
+import sys
+import time
+
+HOLD_SEC = float(os.environ.get("VEGAS_LONGPRESS_SEC", "0.5"))
+SLOP = float(os.environ.get("VEGAS_LONGPRESS_SLOP", "70"))
+HAPTIC_MS = int(os.environ.get("VEGAS_LONGPRESS_HAPTIC_MS", "20"))
+
+EV_SYN, EV_ABS = 0x00, 0x03
+SYN_REPORT = 0x00
+ABS_MT_SLOT, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2F, 0x35, 0x36, 0x39
+BTN_RIGHT = 0x111
+
+running = True
+
+
+def log(msg):
+    print(f"vegas-longpress: {msg}", flush=True)
+
+
+def stop(_s, _f):
+    global running
+    running = False
+
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+
+
+def find_touch_device():
+    for p in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            if open(p).read().strip() == "fts_ts":
+                return "/dev/input/" + p.split("/")[4]
+        except OSError:
+            pass
+    return "/dev/input/event3"
+
+
+def abs_max(fd, code, default):
+    req = (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + code)
+    buf = bytearray(24)
+    try:
+        fcntl.ioctl(fd, req, buf)
+        mx = struct.unpack("6i", buf)[2]
+        return float(mx) if mx > 0 else default
+    except OSError:
+        return default
+
+
+class HoldDetector:
+    """Single-finger stationary-hold detector over MT type-B evdev events."""
+
+    def __init__(self):
+        self.slot = 0
+        self.fingers = {}      # slot -> {"x":, "y":}
+        self.poisoned = False  # a 2nd finger touched: ignore until all fingers lift
+        self.cand = None       # {"t0","x0","y0","dead","fired"}
+
+    def feed(self, data, now):
+        for off in range(0, len(data) - 23, 24):
+            _s, _u, etype, code, value = struct.unpack_from("<qqHHi", data, off)
+            if etype == EV_ABS:
+                if code == ABS_MT_SLOT:
+                    self.slot = value
+                elif code == ABS_MT_TRACKING_ID:
+                    if value == -1:
+                        self.fingers.pop(self.slot, None)
+                        if not self.fingers:
+                            self.cand = None
+                            self.poisoned = False
+                    else:
+                        self.fingers[self.slot] = {"x": None, "y": None}
+                        if len(self.fingers) > 1:
+                            self.poisoned = True
+                            self.cand = None
+                elif code in (ABS_MT_POSITION_X, ABS_MT_POSITION_Y):
+                    f = self.fingers.setdefault(self.slot, {"x": None, "y": None})
+                    f["x" if code == ABS_MT_POSITION_X else "y"] = value
+            elif etype == EV_SYN and code == SYN_REPORT:
+                self._sync(now)
+
+    def _sync(self, now):
+        if self.poisoned or len(self.fingers) != 1:
+            return
+        f = next(iter(self.fingers.values()))
+        if f["x"] is None or f["y"] is None:
+            return
+        if self.cand is None:
+            self.cand = {"t0": now, "x0": f["x"], "y0": f["y"], "dead": False, "fired": False}
+        elif not self.cand["dead"] and not self.cand["fired"]:
+            dx, dy = f["x"] - self.cand["x0"], f["y"] - self.cand["y0"]
+            if (dx * dx + dy * dy) ** 0.5 > SLOP:
+                self.cand["dead"] = True   # finger moved: it's a drag/scroll, never a hold
+
+    def pending_wait(self, now):
+        c = self.cand
+        if c and not c["dead"] and not c["fired"]:
+            return max(0.0, c["t0"] + HOLD_SEC - now)
+        return None
+
+    def poll_fire(self, now):
+        """Return (x, y) raw coords once when the hold time elapses, else None."""
+        c = self.cand
+        if not c or c["dead"] or c["fired"] or self.poisoned or len(self.fingers) != 1:
+            return None
+        if now - c["t0"] < HOLD_SEC:
+            return None
+        f = next(iter(self.fingers.values()))
+        if f["x"] is None or f["y"] is None:
+            return None
+        c["fired"] = True
+        return f["x"], f["y"]
+
+
+class VirtualPointer:
+    """Minimal raw-protocol Wayland client for zwlr_virtual_pointer_v1."""
+
+    def __init__(self, path):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(path)
+        self.sock.setblocking(False)
+        self.buf = b""
+        self.next_id = 2
+        self.globals = {}
+        self.seat_id = self.mgr_id = self.ptr_id = None
+        self.stage = 0
+        reg = self._new_id()
+        self._send(1, 1, struct.pack("<I", reg))                 # wl_display.get_registry
+        self.reg = reg
+        self.cb = self._new_id()
+        self._send(1, 0, struct.pack("<I", self.cb))             # wl_display.sync
+        t0 = time.time()
+        while self.ptr_id is None and time.time() - t0 < 5:
+            self.pump(0.2)
+        if self.ptr_id is None:
+            raise RuntimeError("could not create virtual pointer (zwlr_virtual_pointer_manager_v1 missing?)")
+        log("virtual pointer ready")
+
+    def _new_id(self):
+        i = self.next_id
+        self.next_id += 1
+        return i
+
+    def _send(self, oid, op, payload=b""):
+        self.sock.sendall(struct.pack("<II", oid, ((8 + len(payload)) << 16) | op) + payload)
+
+    @staticmethod
+    def _s(st):
+        b = st.encode() + b"\0"
+        return struct.pack("<I", len(b)) + b + b"\0" * ((-len(b)) & 3)
+
+    def _bind(self, iface, ver):
+        name, gver = self.globals[iface]
+        nid = self._new_id()
+        self._send(self.reg, 0, struct.pack("<I", name) + self._s(iface) + struct.pack("<II", min(ver, gver), nid))
+        return nid
+
+    def fileno(self):
+        return self.sock.fileno()
+
+    def pump(self, timeout=0.0):
+        r, _, _ = select.select([self.sock], [], [], timeout)
+        if not r:
+            return
+        chunk = self.sock.recv(65536)
+        if not chunk:
+            raise ConnectionResetError("Wayland socket closed")
+        self.buf += chunk
+        while len(self.buf) >= 8:
+            oid, so = struct.unpack_from("<II", self.buf, 0)
+            size, op = so >> 16, so & 0xFFFF
+            if size < 8 or len(self.buf) < size:
+                break
+            body, self.buf = self.buf[8:size], self.buf[size:]
+            if oid == 1 and op == 0:   # wl_display.error
+                _o, code = struct.unpack_from("<II", body, 0)
+                ln = struct.unpack_from("<I", body, 8)[0]
+                raise RuntimeError(f"wayland protocol error code={code}: {body[12:12 + ln - 1].decode(errors='replace')}")
+            if oid == self.reg and op == 0:
+                name, ln = struct.unpack_from("<II", body, 0)
+                iface = body[8:8 + ln - 1].decode()
+                ver = struct.unpack_from("<I", body, 8 + ((ln + 3) & ~3))[0]
+                self.globals.setdefault(iface, (name, ver))
+            elif oid == self.cb and op == 0 and self.stage == 0:
+                self.stage = 1
+                if "wl_seat" in self.globals and "zwlr_virtual_pointer_manager_v1" in self.globals:
+                    self.seat_id = self._bind("wl_seat", 1)
+                    self.mgr_id = self._bind("zwlr_virtual_pointer_manager_v1", 1)
+                    self.ptr_id = self._new_id()
+                    self._send(self.mgr_id, 0, struct.pack("<II", self.seat_id, self.ptr_id))  # create_virtual_pointer
+                    self.cb = self._new_id()
+                    self._send(1, 0, struct.pack("<I", self.cb))
+                else:
+                    raise RuntimeError("compositor lacks wl_seat / zwlr_virtual_pointer_manager_v1")
+
+    @staticmethod
+    def _ms():
+        return int(time.monotonic() * 1000) & 0xFFFFFFFF
+
+    def right_click(self, x, y, xmax, ymax):
+        x = int(max(0, min(xmax, x)))
+        y = int(max(0, min(ymax, y)))
+        t = self._ms()
+        self._send(self.ptr_id, 1, struct.pack("<IIIII", t, x, y, int(xmax), int(ymax)))  # motion_absolute
+        self._send(self.ptr_id, 4)                                                          # frame
+        self._send(self.ptr_id, 2, struct.pack("<III", t + 1, BTN_RIGHT, 1))                # button pressed
+        self._send(self.ptr_id, 4)
+        self._send(self.ptr_id, 2, struct.pack("<III", t + 40, BTN_RIGHT, 0))               # button released
+        self._send(self.ptr_id, 4)
+
+
+def buzz():
+    if HAPTIC_MS <= 0:
+        return
+    try:
+        with open("/sys/class/leds/vibrator/duration", "w") as f:
+            f.write(str(HAPTIC_MS))
+        with open("/sys/class/leds/vibrator/activate", "w") as f:
+            f.write("1")
+    except OSError:
+        pass
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--device")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args()
+
+    vp = None
+    if not a.dry_run:
+        rd = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+        path = os.path.join(rd, os.environ.get("WAYLAND_DISPLAY", "wayland-0"))
+        for _ in range(600):
+            if os.path.exists(path):
+                break
+            time.sleep(0.1)
+        vp = VirtualPointer(path)
+
+    dev = a.device or find_touch_device()
+    fd = os.open(dev, os.O_RDONLY | os.O_NONBLOCK)
+    xmax = abs_max(fd, ABS_MT_POSITION_X, 4320.0)
+    ymax = abs_max(fd, ABS_MT_POSITION_Y, 9552.0)
+    log(f"watching {dev} (axis max {xmax:.0f}x{ymax:.0f}), hold={HOLD_SEC}s slop={SLOP}")
+    det = HoldDetector()
+
+    while running:
+        now = time.monotonic()
+        wait = det.pending_wait(now)
+        rl = [fd] + ([vp] if vp else [])
+        r, _, _ = select.select(rl, [], [], 1.0 if wait is None else wait + 0.005)
+        now = time.monotonic()
+        if vp and vp in r:
+            vp.pump(0)
+        if fd in r:
+            try:
+                data = os.read(fd, 24 * 64)
+            except BlockingIOError:
+                data = b""
+            if data:
+                det.feed(data, now)
+        hit = det.poll_fire(time.monotonic())
+        if hit:
+            if a.dry_run:
+                log(f"FIRE right-click at raw ({hit[0]},{hit[1]})")
+            else:
+                vp.right_click(hit[0], hit[1], xmax, ymax)
+                log(f"right-click at raw ({hit[0]},{hit[1]})")
+            buzz() if not a.dry_run else None
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:  # systemd restarts us
+        log(f"fatal: {e}")
+        sys.exit(1)

@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+# Run over SSH by the PC: copy the touchpad app's socket to stdout.
+# Waits for the app to open; exits when the SSH session goes away (stdin EOF).
+import os, pwd, select, socket, sys
+
+path = f"/run/user/{pwd.getpwnam('alarm').pw_uid}/vegas-touchpad.sock"
+print("ready", flush=True)
+while True:
+    s = socket.socket(socket.AF_UNIX)
+    try:
+        s.connect(path)
+    except OSError:
+        s.close()
+        if select.select([0], [], [], 1)[0] and not os.read(0, 64):
+            sys.exit()
+        continue
+    while True:
+        r = select.select([s, 0], [], [])[0]
+        if 0 in r and not os.read(0, 64):
+            sys.exit()
+        if s in r:
+            data = s.recv(4096)
+            if not data:
+                break
+            os.write(1, data)
+    s.close()
+    print("reset", flush=True)
+    select.select([], [], [], 0.5)

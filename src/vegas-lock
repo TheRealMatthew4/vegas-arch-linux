@@ -1,0 +1,465 @@
+#!/usr/bin/python3
+"""vegas-lock: phone lock screen (ext-session-lock-v1, via gtk4-layer-shell).
+
+  vegas-lock            resident service: locks at start and whenever the screen turns off
+  vegas-lock --lock     lock now
+  vegas-lock --unlock   unlock without the PIN (for recovery over SSH)
+  vegas-lock --setup    set, change or remove the PIN
+
+The service needs LD_PRELOAD=libgtk4-layer-shell.so (see vegas-lock.service).
+"""
+import functools
+import glob
+import hashlib
+import hmac
+import json
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gtk4SessionLock", "1.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Gtk4SessionLock
+
+HOME = Path.home()
+PIN_FILE = HOME / ".config/vegas-lock.json"
+RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
+LOCKED_FLAG = RUNTIME / "vegas-locked"    # read by vegas-bard; survives a crash
+STARTED_FLAG = RUNTIME / "vegas-lock.started"
+SCREEN_STATE = "/run/vegas-screen/state"
+MIN_PIN, MAX_PIN = 4, 12
+FREE_TRIES, WAIT_SECONDS = 5, 30
+IDLE_SECONDS = 30                         # screen off again if the lock screen is left alone
+PANEL = (1080, 2388)                      # native pixels
+DIM = 0.55
+
+CSS = """
+window.lock { background: #0b1020; color: #f2f5fb; }
+.clock { font-size: 76px; font-weight: 300; font-feature-settings: "tnum"; }
+.date { font-size: 17px; }
+.hint { font-size: 14px; opacity: 0.75; }
+.prompt { font-size: 18px; }
+.dots { font-size: 26px; min-height: 38px; letter-spacing: 6px; }
+.key { min-width: 76px; min-height: 64px; border-radius: 32px; font-size: 26px;
+       background: rgba(255, 255, 255, 0.11); color: #f2f5fb; }
+.key:active { background: rgba(88, 166, 255, 0.45); }
+.key.ok { background: #2f81f7; }
+.textkey { background: transparent; color: #f2f5fb; }
+"""
+
+
+def load_pin():
+    try:
+        return json.loads(PIN_FILE.read_text())
+    except (OSError, ValueError):
+        return {}
+
+
+def save_pin_data(data):
+    PIN_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = PIN_FILE.with_suffix(".tmp")
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, PIN_FILE)
+
+
+def digest(pin, salt):
+    return hashlib.scrypt(pin.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1).hex()
+
+
+def has_pin():
+    return "hash" in load_pin()
+
+
+def set_pin(pin):
+    salt = os.urandom(16).hex()
+    save_pin_data({"salt": salt, "hash": digest(pin, salt), "fails": 0, "until": 0})
+
+
+def check_pin(pin):
+    """Returns (ok, message). Wrong guesses are counted on disk, so a restart keeps the delay."""
+    data = load_pin()
+    wait = int(data.get("until", 0) - time.time()) + 1
+    if data.get("until", 0) > time.time():
+        return False, f"Try again in {wait} s"
+    if hmac.compare_digest(digest(pin, data["salt"]), data["hash"]):
+        data.update(fails=0, until=0)
+        save_pin_data(data)
+        return True, ""
+    data["fails"] = data.get("fails", 0) + 1
+    message = "Wrong PIN"
+    if data["fails"] >= FREE_TRIES:
+        data["until"] = time.time() + WAIT_SECONDS
+        message = f"Wrong PIN. Try again in {WAIT_SECONDS} s"
+    save_pin_data(data)
+    return False, message
+
+
+def label(text="", css=None):
+    w = Gtk.Label(label=text, wrap=True, justify=Gtk.Justification.CENTER)
+    if css:
+        w.add_css_class(css)
+    return w
+
+
+class PinPad(Gtk.Box):
+    """Prompt, dots and a number pad. on_submit(pin) is called for the OK key."""
+
+    def __init__(self, prompt, on_submit, on_cancel=None, on_activity=None):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                         halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.pin = ""
+        self.on_submit = on_submit
+        self.on_activity = on_activity
+        self.prompt = label(prompt, "prompt")
+        self.dots = label("", "dots")
+        self.append(self.prompt)
+        self.append(self.dots)
+        grid = Gtk.Grid(row_spacing=10, column_spacing=18, halign=Gtk.Align.CENTER)
+        for i, key in enumerate(["1", "2", "3", "4", "5", "6", "7", "8", "9", "⌫", "0", "✓"]):
+            b = Gtk.Button(label=key, focusable=False)
+            b.add_css_class("key")
+            if key == "✓":
+                b.add_css_class("ok")
+            b.connect("clicked", self.press, key)
+            grid.attach(b, i % 3, i // 3, 1, 1)
+        self.append(grid)
+        if on_cancel:
+            cancel = Gtk.Button(label="Cancel", focusable=False)
+            cancel.add_css_class("textkey")
+            cancel.connect("clicked", lambda *_: on_cancel())
+            self.append(cancel)
+
+    def press(self, _button, key):
+        if self.on_activity:
+            self.on_activity()
+        if key == "⌫":
+            self.pin = self.pin[:-1]
+        elif key == "✓":
+            if self.pin:
+                pin, self.pin = self.pin, ""
+                self.on_submit(pin)
+        elif len(self.pin) < MAX_PIN:
+            self.pin += key
+        self.dots.set_label("●" * len(self.pin))
+
+    def reset(self, prompt):
+        self.pin = ""
+        self.dots.set_label("")
+        self.prompt.set_label(prompt)
+
+
+def wallpaper():
+    for pattern in (f"{HOME}/.config/vegas-wallpaper.*", "/usr/local/share/backgrounds/vegas-wallpaper.*"):
+        for path in sorted(glob.glob(pattern)):
+            return path
+    return None
+
+
+@functools.lru_cache(maxsize=1)
+def background():
+    """The wallpaper, scaled to the panel and dimmed once, so animating over it stays cheap."""
+    path = wallpaper()
+    if not path:
+        return None
+    pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+    width, height = PANEL
+    k = max(width / pixbuf.get_width(), height / pixbuf.get_height())
+    surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+    ctx = cairo.Context(surface)
+    ctx.translate((width - pixbuf.get_width() * k) / 2, (height - pixbuf.get_height() * k) / 2)
+    ctx.scale(k, k)
+    Gdk.cairo_set_source_pixbuf(ctx, pixbuf, 0, 0)
+    ctx.paint()
+    ctx.set_source_rgba(0, 0, 0, DIM)
+    ctx.paint()
+    surface.flush()
+    return Gdk.MemoryTexture.new(width, height, Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+                                 GLib.Bytes.new(bytes(surface.get_data())), surface.get_stride())
+
+
+def load_css():
+    provider = Gtk.CssProvider()
+    provider.load_from_string(CSS)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+
+
+def framed(child):
+    """A lock-styled window: dimmed wallpaper behind the content."""
+    win = Gtk.Window()
+    win.add_css_class("lock")
+    overlay = Gtk.Overlay()
+    texture = background()
+    if texture:
+        overlay.set_child(Gtk.Picture(paintable=texture, content_fit=Gtk.ContentFit.COVER,
+                                      can_shrink=True))
+    overlay.add_overlay(child)
+    win.set_child(overlay)
+    return win
+
+
+def power_menu(on_close):
+    """The hold-the-power-button menu. A fault in it must never stop the lock screen."""
+    try:
+        sys.path.append("/usr/local/lib/vegas-power")
+        from powermenu import PowerMenu
+        return PowerMenu(on_close)
+    except Exception as e:
+        print(f"vegas-lock: no power menu: {e}", flush=True)
+        return None
+
+
+class LockScreen:
+    """The content shown on one monitor while locked: clock page, swipe up to the PIN pad."""
+
+    def __init__(self, service):
+        self.service = service
+        # On the clock page a swipe up slides to the PIN pad, following the finger
+        self.carousel = Adw.Carousel(orientation=Gtk.Orientation.VERTICAL, hexpand=True,
+                                     vexpand=True, allow_scroll_wheel=True)
+        cover = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4, hexpand=True, vexpand=True)
+        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.START, margin_top=72,
+                      vexpand=True)
+        self.clock, self.date, self.battery = label(css="clock"), label(css="date"), label(css="hint")
+        for w in (self.clock, self.date, self.battery):
+            top.append(w)
+        cover.append(top)
+        hint = label("Swipe up to unlock", "hint")
+        hint.set_margin_bottom(36)
+        cover.append(hint)
+        self.pad = PinPad("Enter PIN", self.submit, on_activity=service.touch)
+        page = Gtk.Box(hexpand=True, vexpand=True)
+        self.pad.set_hexpand(True)
+        page.append(self.pad)
+        self.cover = cover
+        self.carousel.append(cover)
+        self.carousel.append(page)
+        self.carousel.connect("page-changed", self.page_changed)
+        self.window = framed(self.carousel)
+        self.power = power_menu(service.touch)
+        if self.power is not None:
+            self.window.get_child().add_overlay(self.power)
+        self.window.set_cursor_from_name("none")  # a phone has no pointer to show
+        touch = Gtk.GestureClick(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        touch.connect("pressed", lambda *_: service.touch())
+        self.window.add_controller(touch)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.key)
+        self.window.add_controller(keys)
+        self.tick()
+
+    def key(self, _c, keyval, _code, _state):
+        char = chr(Gdk.keyval_to_unicode(keyval) or 0)
+        if char.isdigit():
+            self.pad.press(None, char)
+        elif keyval in (Gdk.KEY_Return, Gdk.KEY_KP_Enter):
+            self.pad.press(None, "✓")
+        elif keyval == Gdk.KEY_BackSpace:
+            self.pad.press(None, "⌫")
+        else:
+            return False
+        self.carousel.scroll_to(self.carousel.get_nth_page(1), True)
+        return True
+
+    def page_changed(self, _carousel, index):
+        if index == 1 and not has_pin():
+            self.service.unlock()
+
+    def submit(self, pin):
+        ok, message = check_pin(pin)
+        if ok:
+            self.service.unlock()
+        else:
+            self.pad.reset(message)
+
+    def rest(self):
+        self.pad.reset("Enter PIN")
+        self.carousel.scroll_to(self.cover, False)
+
+    def tick(self):
+        self.clock.set_label(time.strftime("%-I:%M"))
+        self.date.set_label(time.strftime("%A, %B %-d"))
+        try:
+            self.battery.set_label(
+                "Battery " + Path("/sys/class/power_supply/battery/capacity").read_text().strip() + "%")
+        except OSError:
+            self.battery.set_label("")
+
+
+class Service:
+    def __init__(self):
+        self.screens = []
+        self.lock = None
+        self.last_touch = time.monotonic()
+        self.screen_on = self.read_screen()
+        load_css()
+        self.watch = Gio.File.new_for_path(SCREEN_STATE).monitor_file(Gio.FileMonitorFlags.NONE, None)
+        self.watch.connect("changed", lambda *_: self.screen_changed())
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self.on_signal, self.unlock)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR2, self.on_signal, self.engage)
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGHUP, self.on_signal, self.show_power)
+        GLib.timeout_add_seconds(1, self.tick)
+        # Lock after a boot or login, and again if we crashed while locked
+        if LOCKED_FLAG.exists() or (has_pin() and not STARTED_FLAG.exists()):
+            self.engage()
+        STARTED_FLAG.touch()
+
+    @staticmethod
+    def on_signal(action):
+        action()
+        return GLib.SOURCE_CONTINUE
+
+    @staticmethod
+    def read_screen():
+        try:
+            return Path(SCREEN_STATE).read_text().strip() != "off"
+        except OSError:
+            return True
+
+    def touch(self):
+        self.last_touch = time.monotonic()
+
+    def show_power(self):
+        self.touch()
+        for s in self.screens:
+            if s.power is not None:
+                s.power.show_menu()
+
+    def screen_changed(self):
+        on = self.read_screen()
+        if on == self.screen_on:
+            return
+        self.screen_on = on
+        self.touch()
+        if not on:
+            subprocess.Popen(["swaync-client", "-cp", "-sw"])
+            self.engage()
+        for s in self.screens:
+            s.tick()
+
+    def engage(self):
+        if self.lock is not None:
+            for s in self.screens:
+                s.rest()
+            return
+        lock = Gtk4SessionLock.Instance.new()
+        lock.connect("monitor", self.add_monitor)
+        lock.connect("failed", self.failed)
+        self.lock = lock
+        self.touch()
+        LOCKED_FLAG.touch()
+        if not lock.lock():
+            self.failed(lock)
+
+    def add_monitor(self, lock, monitor):
+        screen = LockScreen(self)
+        self.screens.append(screen)
+        lock.assign_window_to_monitor(screen.window, monitor)
+        monitor.connect("invalidate", lambda *_: self.screens.remove(screen) if screen in self.screens else None)
+
+    def failed(self, _lock):
+        print("vegas-lock: the compositor refused the lock", file=sys.stderr, flush=True)
+        self.lock, self.screens = None, []
+        LOCKED_FLAG.unlink(missing_ok=True)
+
+    def unlock(self):
+        if self.lock is None:
+            return
+        self.lock.unlock()
+        Gdk.Display.get_default().sync()
+        self.lock, self.screens = None, []
+        LOCKED_FLAG.unlink(missing_ok=True)
+
+    def tick(self):
+        if self.lock is not None:
+            for s in self.screens:
+                s.tick()
+            if self.screen_on and time.monotonic() - self.last_touch > IDLE_SECONDS:
+                self.touch()
+                subprocess.Popen(["/usr/local/bin/vegas-screen", "off"])
+        return GLib.SOURCE_CONTINUE
+
+
+def setup():
+    """PIN setup window: current PIN (if any), then the new one twice."""
+    app = Adw.Application(application_id="org.vegas.LockSetup")
+
+    def activate(_app):
+        load_css()
+        state = {"step": "current" if has_pin() else "new", "first": None}
+        prompts = {"current": "Current PIN", "new": f"New PIN ({MIN_PIN} to {MAX_PIN} digits)",
+                   "again": "Enter it again", "choose": "Current PIN accepted.\nEnter a new PIN"}
+
+        def submit(pin):
+            step = state["step"]
+            if step == "current":
+                ok, message = check_pin(pin)
+                if not ok:
+                    return pad.reset(message)
+                state["step"] = "new"
+                remove.set_visible(True)
+                return pad.reset(prompts["choose"])
+            if step == "new":
+                if len(pin) < MIN_PIN:
+                    return pad.reset(f"Use at least {MIN_PIN} digits")
+                state.update(step="again", first=pin)
+                remove.set_visible(False)
+                return pad.reset(prompts["again"])
+            if pin != state["first"]:
+                state["step"] = "new"
+                return pad.reset("PINs did not match.\nEnter a new PIN")
+            set_pin(pin)
+            done("PIN saved")
+
+        def done(message):
+            pad.reset(message)
+            pad.set_sensitive(False)
+            GLib.timeout_add(1200, app.quit)
+
+        pad = PinPad(prompts[state["step"]], submit, on_cancel=app.quit)
+        remove = Gtk.Button(label="Remove PIN", visible=False, focusable=False)
+        remove.add_css_class("textkey")
+        remove.connect("clicked", lambda b: (PIN_FILE.unlink(missing_ok=True), b.set_visible(False),
+                                             done("PIN removed")))
+        pad.append(remove)
+        scroller = Gtk.ScrolledWindow(child=pad, hexpand=True, vexpand=True)
+        win = framed(scroller)
+        win.set_title("Screen Lock PIN")
+        win.set_application(app)
+        win.maximize()
+        win.present()
+
+    app.connect("activate", activate)
+    app.run([])
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else ""
+    if arg == "--setup":
+        setup()
+    elif arg in ("--lock", "--unlock"):
+        sig = "SIGUSR2" if arg == "--lock" else "SIGUSR1"
+        sys.exit(subprocess.call(["systemctl", "--user", "kill", "--kill-whom=main", "-s", sig,
+                                  "vegas-lock.service"]))
+    elif arg:
+        sys.exit(__doc__)
+    else:
+        if not Gtk.init_check() or not Gtk4SessionLock.is_supported():
+            sys.exit("vegas-lock: session lock is not supported here")
+        Adw.init()
+        background()  # prepare now, not at the moment of locking
+        service = Service()  # noqa: F841 (kept alive by the loop)
+        GLib.MainLoop().run()
+
+
+if __name__ == "__main__":
+    main()

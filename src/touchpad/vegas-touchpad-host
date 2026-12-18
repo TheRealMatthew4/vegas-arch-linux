@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+"""PC side: read touchpad events from the phone over SSH into a virtual mouse."""
+import fcntl, os, struct, subprocess, time
+
+KEY = os.path.expanduser("~/vegas-arch-linux/out/archvegas_ed25519")
+HOSTS = ["10.55.0.1", "192.168.4.198", "100.97.13.15"]   # USB, Wi-Fi, Tailscale
+
+EV_SYN, EV_KEY, EV_REL = 0, 1, 2
+REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI, REL_HWHEEL_HI = 0, 1, 6, 8, 11, 12
+BUTTONS = {"left": 0x110, "right": 0x111, "middle": 0x112}
+
+
+class Mouse:
+    def __init__(self):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY)
+        for ev in (EV_KEY, EV_REL):
+            fcntl.ioctl(self.fd, 0x40045564, ev)        # UI_SET_EVBIT
+        for code in BUTTONS.values():
+            fcntl.ioctl(self.fd, 0x40045565, code)      # UI_SET_KEYBIT
+        for code in (REL_X, REL_Y, REL_HWHEEL, REL_WHEEL, REL_WHEEL_HI, REL_HWHEEL_HI):
+            fcntl.ioctl(self.fd, 0x40045566, code)      # UI_SET_RELBIT
+        setup = struct.pack("HHHH80sI", 0x06, 0x1d6b, 0x0104, 1, b"Phone Touchpad", 0)
+        fcntl.ioctl(self.fd, 0x405C5503, setup)         # UI_DEV_SETUP
+        fcntl.ioctl(self.fd, 0x5501)                    # UI_DEV_CREATE
+        self.held = set()
+        self.wheel = [0, 0]
+
+    def write(self, *events):
+        for type_, code, value in (*events, (EV_SYN, 0, 0)):
+            os.write(self.fd, struct.pack("llHHi", 0, 0, type_, code, value))
+
+    def button(self, name, down):
+        code = BUTTONS[name]
+        (self.held.add if down else self.held.discard)(code)
+        self.write((EV_KEY, code, int(down)))
+
+    def move(self, dx, dy):
+        self.write((EV_REL, REL_X, dx), (EV_REL, REL_Y, dy))
+
+    def scroll(self, dx, dy):
+        for i, value, hi, notch in ((0, dx, REL_HWHEEL_HI, REL_HWHEEL),
+                                    (1, dy, REL_WHEEL_HI, REL_WHEEL)):
+            if not value:
+                continue
+            self.wheel[i] += value
+            steps = int(self.wheel[i] / 120)
+            self.wheel[i] -= steps * 120
+            events = [(EV_REL, hi, value)]
+            if steps:
+                events.append((EV_REL, notch, steps))
+            self.write(*events)
+
+    def release(self):
+        for code in list(self.held):
+            self.write((EV_KEY, code, 0))
+        self.held.clear()
+
+    def handle(self, line):
+        p = line.split()
+        try:
+            if p[0] == "m":
+                self.move(int(p[1]), int(p[2]))
+            elif p[0] == "s":
+                self.scroll(int(p[1]), int(p[2]))
+            elif p[0] == "b":
+                self.button(p[1], p[2] == "1")
+            elif p[0] == "reset":
+                self.release()
+        except (IndexError, KeyError, ValueError):
+            pass
+
+
+def session(mouse, host):
+    cmd = ["ssh", "-i", KEY, "-o", "BatchMode=yes", "-o", "ConnectTimeout=3",
+           "-o", "ServerAliveInterval=2", "-o", "ServerAliveCountMax=3",
+           "-o", "HostKeyAlias=10.55.0.1", f"root@{host}", "/usr/local/bin/vegas-touchpad-pipe"]
+    with subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+        ok = False
+        for line in p.stdout:
+            if line.strip() == "ready":
+                ok = True
+                print(f"linked to phone at {host}", flush=True)
+            else:
+                mouse.handle(line)
+    mouse.release()
+    return ok
+
+
+def main():
+    mouse = Mouse()
+    while True:
+        for host in HOSTS:
+            if session(mouse, host):
+                break
+        time.sleep(3)
+
+
+main()

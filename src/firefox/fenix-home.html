@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>New Tab</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html,body{margin:0;height:100%;}
+  body{background:linear-gradient(#0c1c3e,#273362);background-attachment:fixed;color:#fbfbfe;font-family:"Roboto","Noto Sans",sans-serif;overflow-x:hidden;-webkit-user-select:none;user-select:none}
+  .top{display:flex;justify-content:space-between;padding:24px 20px 0;height:48px;box-sizing:border-box}
+  .top .ic{width:24px;height:24px;background:#e6e1e5;-webkit-mask:var(--m) center/contain no-repeat;mask:var(--m) center/contain no-repeat}
+  .logo{display:flex;align-items:center;justify-content:center;gap:10px;margin-top:14px;font-size:26px;font-weight:600;letter-spacing:.2px}
+  .logo svg{width:46px;height:46px}
+  .grid{display:grid;grid-template-columns:repeat(5,1fr);row-gap:37px;padding:49px 6px 0}
+  .tile{display:flex;flex-direction:column;align-items:center;text-align:center;font-size:14px;font-weight:500;line-height:1.2;padding:0 2px}
+  .tile .c{width:68px;height:68px;border-radius:50%;background:#312f33;display:flex;align-items:center;justify-content:center;margin-bottom:9px;overflow:hidden}
+  .tile .c img{width:40px;height:40px;border-radius:8px;object-fit:contain}
+  .tile .c b{font-size:28px;font-weight:600;color:#fff}
+  .tile .c.plus{font-size:34px;font-weight:300;color:#cac4d0}
+  .tile span{display:block;max-width:88px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+  .chip{display:flex;justify-content:center;margin-top:18px}
+  .chip div{display:flex;align-items:center;gap:10px;background:#312f33;border-radius:100px;padding:9px 18px 9px 14px;font-size:15px}
+  .chip i{width:20px;height:20px;background:#ab8afa;-webkit-mask:var(--m) center/contain no-repeat;mask:var(--m) center/contain no-repeat}
+  h2{font-size:17px;font-weight:500;margin:50px 18px 20px}
+  .card{display:flex;margin:0 18px;background:#312f33;border-radius:8px;overflow:hidden;height:100px;align-items:center}
+  .card .im{width:122px;height:100px;background:#4a4850 center/cover;flex:none}
+  .card .tx{padding:0 12px;min-width:0}
+  .card .t{font-size:16px;font-weight:500;margin-bottom:9px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .card .u{display:flex;gap:8px;align-items:center;font-size:13px;color:#cac4d0}
+  .card .u img{width:20px;height:20px;border-radius:4px;background:#fff}
+  .card .u s{text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+  #scrim{position:fixed;inset:0;background:rgba(0,0,0,.5);display:none}
+  #sheet{position:fixed;left:0;right:0;bottom:0;background:#1d1b1f;border-radius:28px 28px 0 0;transform:translateY(100%);transition:transform .25s;padding-bottom:20px}
+  #sheet.on{transform:none} #sheet.on ~ #scrim{display:block}
+  #sheet .handle{width:32px;height:4px;border-radius:2px;background:#817f84;margin:12px auto 0}
+  #sheet .hero{text-align:center;padding:22px 0 22px;background:linear-gradient(135deg,#2a1c4d,#5c2a1c);border-radius:28px 28px 0 0;margin-top:-16px;padding-top:34px}
+  #sheet .big{font-size:48px;font-weight:700;margin-top:8px} #sheet .sub{color:#cac4d0;font-size:16px}
+  #sh-rows{margin:18px 18px 0;border-radius:20px;overflow:hidden} #sh-rows .row{background:#2b292d;padding:15px 18px;font-size:16px;margin-bottom:2px}
+  #sh-rows .bar{height:8px;border-radius:4px;background:#3a3840;margin-top:10px} #sh-rows .bar div{height:100%;border-radius:4px;background:#7542e5}
+  #sh-since{padding:22px 36px 4px;font-size:14px}
+</style></head><body>
+<div class="top"><div class="ic" style="--m:url(data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2024%2024%22%20width%3D%2224%22%20height%3D%2224%22%3E%3Cpath%20fill%3D%22%23e6e1e5%22%20d%3D%22M6%203h12a2%202%200%200%201%202%202v14a2%202%200%200%201-2%202H6a2%202%200%200%201-2-2V5a2%202%200%200%201%202-2zm0%202v14h12V5H6zm2%203h8v1.6H8V8zm0%203.2h8v1.6H8v-1.6zm0%203.2h5v1.6H8v-1.6z%22/%3E%3C/svg%3E%0A)"></div><div class="ic" style="--m:url(data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2024%2024%22%20width%3D%2224%22%20height%3D%2224%22%3E%3Cpath%20d%3D%22M7.097%2C13.045C8.469%2C12.816%2010.288%2C13.353%2010.73%2C14.773C9.471%2C15.922%206.876%2C15.13%206.259%2C13.602V13.599C6.231%2C13.307%206.867%2C13.082%207.097%2C13.045Z%22/%3E%3Cpath%20d%3D%22M13.265%2C14.77C13.71%2C13.352%2015.526%2C12.817%2016.897%2C13.045C17.128%2C13.082%2017.764%2C13.307%2017.736%2C13.599C17.116%2C15.127%2014.525%2C15.921%2013.265%2C14.77Z%22/%3E%3Cpath%20d%3D%22M14.078%2C5.353C14.94%2C4.657%2015.916%2C4.459%2016.878%2C4.657L16.879%2C4.656C17.568%2C4.798%2018.058%2C5.184%2018.364%2C5.501C18.673%2C5.82%2018.898%2C6.175%2019.056%2C6.461C19.355%2C6.998%2019.604%2C7.661%2019.671%2C7.82C20.15%2C8.953%2020.587%2C10.16%2020.853%2C11.467H20.855L21.045%2C11.561C22.257%2C11.917%2022.935%2C13.264%2022.485%2C14.468L22.486%2C14.469C22.426%2C14.632%2022.35%2C14.78%2022.269%2C14.918C22.303%2C15.781%2021.802%2C16.339%2021.627%2C16.516C21.397%2C16.748%2021.151%2C16.902%2021.007%2C16.987C20.75%2C17.138%2020.341%2C17.32%2020.41%2C17.287L20.404%2C17.29C20.091%2C17.441%2019.766%2C17.63%2019.369%2C17.867C18.995%2C18.09%2018.541%2C18.365%2018.071%2C18.605C17.116%2C19.093%2015.861%2C19.565%2014.362%2C19.372H14.36C13.565%2C19.268%2012.942%2C18.942%2012.514%2C18.684C12.326%2C18.571%2012.135%2C18.443%2011.999%2C18.354C11.863%2C18.443%2011.671%2C18.571%2011.483%2C18.684C11.056%2C18.942%2010.433%2C19.268%209.638%2C19.372H9.636C8.136%2C19.565%206.882%2C19.093%205.927%2C18.605C5.457%2C18.365%205.003%2C18.09%204.63%2C17.867C4.239%2C17.634%203.918%2C17.446%203.609%2C17.296C3.575%2C17.282%203.242%2C17.136%202.99%2C16.988C2.845%2C16.903%202.598%2C16.746%202.367%2C16.512C2.192%2C16.335%201.695%2C15.777%201.729%2C14.918C1.649%2C14.78%201.574%2C14.632%201.513%2C14.47C1.055%2C13.245%201.775%2C11.783%203.131%2C11.513C3.397%2C10.186%203.838%2C8.968%204.322%2C7.823L4.323%2C7.819C4.388%2C7.666%204.639%2C7.001%204.936%2C6.465C5.095%2C6.18%205.319%2C5.824%205.628%2C5.504C5.933%2C5.189%206.423%2C4.802%207.112%2C4.66C8.072%2C4.462%209.05%2C4.656%209.915%2C5.354C10.647%2C5.945%2011.217%2C6.833%2011.725%2C7.856C11.82%2C8.045%2011.908%2C8.229%2011.995%2C8.404C12.082%2C8.229%2012.173%2C8.045%2012.267%2C7.855L12.268%2C7.852C12.778%2C6.831%2013.347%2C5.944%2014.078%2C5.353ZM16.493%2C6.53C15.662%2C6.358%2014.927%2C6.806%2013.979%2C8.707L12.673%2C11.368V11.377C12.222%2C11.373%2011.771%2C11.376%2011.32%2C11.38V11.37C11.315%2C11.359%2011.184%2C11.087%2010.96%2C10.627L10.014%2C8.71C9.068%2C6.807%208.331%2C6.36%207.5%2C6.532L7.367%2C6.574C6.715%2C6.844%206.311%2C8.033%206.084%2C8.567C5.614%2C9.678%205.217%2C10.79%204.989%2C11.971C4.831%2C12.784%204.413%2C13.38%203.585%2C13.383C3.373%2C13.384%203.231%2C13.604%203.305%2C13.799C3.481%2C14.272%204.025%2C14.573%204.478%2C14.748C4.274%2C14.801%203.667%2C14.678%203.639%2C14.983C3.618%2C15.232%204.252%2C15.485%204.424%2C15.566C5.974%2C16.312%207.405%2C17.633%209.215%2C17.493L9.39%2C17.474C10.213%2C17.367%2010.814%2C16.787%2011.488%2C16.427C11.806%2C16.258%2012.193%2C16.258%2012.511%2C16.427C13.184%2C16.787%2013.785%2C17.367%2014.607%2C17.474C16.382%2C17.703%2017.788%2C16.503%2019.275%2C15.717L19.574%2C15.566C19.746%2C15.483%2020.378%2C15.232%2020.36%2C14.983C20.335%2C14.681%2019.728%2C14.801%2019.52%2C14.748C19.974%2C14.573%2020.517%2C14.272%2020.693%2C13.799C20.767%2C13.604%2020.623%2C13.387%2020.414%2C13.383L20.409%2C13.38C19.583%2C13.38%2019.161%2C12.782%2019.004%2C11.968C18.775%2C10.79%2018.379%2C9.675%2017.909%2C8.564C17.682%2C8.028%2017.278%2C6.841%2016.627%2C6.571L16.493%2C6.53Z%22/%3E%3C/svg%3E)"></div></div>
+<div class="logo"><img src="icons/firefox-logo.png" width="46" height="46">Firefox</div>
+<div class="grid" id="grid"></div>
+<div class="chip" id="chip" style="display:none"><div><i style="--m:url(data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A//www.w3.org/2000/svg%22%20viewBox%3D%220%200%2024%2024%22%20width%3D%2224%22%20height%3D%2224%22%3E%3Cpath%20fill%3D%22%23e6e1e5%22%20d%3D%22M12%202.2%2020%205v6.2c0%204.8-3.2%208.4-8%2010.6-4.8-2.200-8-5.800-8-10.600V5l8-2.800zm0%202.100L6%206.400v4.800c0%203.700%202.300%206.500%206%208.400%203.700-1.900%206-4.700%206-8.400V6.400l-6-2.100zm-1.200%2010.300-2.700-2.700%201.200-1.200%201.500%201.500%203.700-3.700%201.200%201.200-4.900%204.900z%22/%3E%3C/svg%3E%0A)"></i><span id="blocked"></span></div></div>
+<div id="cont"></div>
+<div id="sheet"><div class="handle"></div><div class="hero"><img src="icons/firefox-logo.png" width="52" height="52"><div id="sh-total" class="big">0</div><div class="sub">Trackers blocked this week</div></div><div id="sh-rows"></div><div id="sh-since"></div></div>
+<div id="scrim"></div>
+<script src="home-data.js"></script>
+<script>
+  const $ = id => document.getElementById(id);
+  const hostOf = u => { try { return new URL(u).hostname.replace(/^www\./,""); } catch(e) { return u; } };
+  const load = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) || d; } catch(e) { return d; } };
+  const save = (k, v) => localStorage.setItem(k, JSON.stringify(v));
+  const mk = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+  function tile(url, title, icon, pinned) {
+    const a = mk("a", "tile"); a.href = url; a.style.cssText = "color:inherit;text-decoration:none";
+    const c = mk("div", "c");
+    if (icon) { const i = mk("img"); i.src = icon; c.append(i); } else { const b = mk("b"); b.textContent = (title || hostOf(url))[0].toUpperCase(); c.append(b); }
+    const t = mk("span"); t.textContent = (title || hostOf(url)).split(/ [-–|:·] /)[0];
+    a.append(c, t);
+    if (pinned) { // long-press removes a shortcut you added
+      let timer; a.addEventListener("touchstart", () => { timer = setTimeout(() => { timer = null; if (confirm("Remove shortcut " + t.textContent + "?")) { save("pins", load("pins", []).filter(p => p.url !== url)); render(); } }, 650); }, {passive:true});
+      a.addEventListener("touchend", e => { if (!timer) e.preventDefault(); clearTimeout(timer); });
+      a.addEventListener("touchmove", () => clearTimeout(timer), {passive:true});
+    }
+    return a;
+  }
+  function render() {
+    const D = window.VF_HOME || {sites:[], recent:null, blocked:null};
+    const grid = $("grid"); grid.textContent = "";
+    const pins = load("pins", []);
+    const seen = new Set();
+    const all = [...pins.map(p => ({...p, pinned:true})), ...D.sites];
+    for (const s of all) { const host = hostOf(s.url); if (seen.has(host)) continue; seen.add(host); grid.append(tile(s.url, s.title, s.icon, s.pinned)); if (seen.size >= 9) break; }
+    const add = mk("a", "tile", '<div class="c plus">+</div><span>Add shortcut</span>'); add.href = "#"; add.style.cssText = "color:inherit;text-decoration:none";
+    add.onclick = e => { e.preventDefault(); let u = prompt("Shortcut address"); if (!u) return; u = /^[a-z]+:/i.test(u) ? u : "https://" + u; const t = prompt("Name (optional)", hostOf(u)) || hostOf(u); const p = load("pins", []); p.unshift({url:u, title:t}); save("pins", p); render(); };
+    grid.append(add);
+    const B = D.blocked;
+    $("chip").style.display = B && B.total ? "flex" : "none";
+    if (B) { $("blocked").textContent = B.total + " trackers blocked"; fillSheet(B); }
+    const cont = $("cont"); cont.textContent = "";
+    if (D.recent) {
+      const r = D.recent;
+      cont.append(mk("h2", "", "Continue"));
+      const c = mk("a", "card", '<div class="im"></div><div class="tx"><div class="t"></div><div class="u"><img><s></s></div></div>'); c.href = r.url; c.style.cssText = "color:inherit;text-decoration:none";
+      if (r.thumb) c.querySelector(".im").style.backgroundImage = "url(" + r.thumb + ")";
+      c.querySelector(".t").textContent = r.title; c.querySelector("s").textContent = r.url;
+      if (r.icon) c.querySelector("img").src = r.icon; else c.querySelector("img").remove();
+      cont.append(c);
+    }
+  }
+  function fillSheet(B) {
+    $("sh-total").textContent = B.total;
+    const rows = [["cookies","cross-site tracking cookies"],["social","social media trackers"],["fingerprint","fingerprinters"],["content","tracking content"]];
+    $("sh-rows").textContent = "";
+    for (const [k, label] of rows) { const r = mk("div", "row", "<span></span><i></i>"); r.querySelector("span").textContent = B[k] + " " + label; r.dataset.k = k; $("sh-rows").append(r); }
+    $("sh-rows").firstChild.insertAdjacentHTML("beforeend", '<div class="bar"><div style="width:' + (B.total ? Math.round(100 * B.cookies / B.total) : 0) + '%"></div></div>');
+    $("sh-since").textContent = B.total + " trackers blocked since " + B.since;
+  }
+  $("chip").onclick = () => { $("sheet").classList.add("on"); };
+  $("scrim").onclick = () => { $("sheet").classList.remove("on"); };
+  render();
+  setInterval(() => { const s = document.createElement("script"); s.src = "home-data.js?" + Date.now(); s.onload = () => { render(); s.remove(); }; document.head.append(s); }, 4000);
+</script></body></html>

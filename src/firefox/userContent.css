@@ -1,0 +1,9 @@
+/* Reader view: Fenix hides the desktop toolbar (the menu's "Customize Reader View" replaces it) */
+@-moz-document url-prefix("about:reader") {
+  .toolbar-container, .toolbar, #reader-toolbar { display: none !important; }
+  body.dark { background-color: #1d1b1f !important; }
+  body, body.loaded { padding: 0 !important; margin: 0 !important; }
+  body .container { padding: 0 23px !important; max-width: none !important; width: auto !important; margin: 0 !important; }
+  body.dark a, body.dark a:visited { color: #45a1ff !important; }
+  .domain { margin-top: 24px !important; }
+}

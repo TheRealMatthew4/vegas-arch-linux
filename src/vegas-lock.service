@@ -1,0 +1,10 @@
+[Unit]
+Description=Vegas lock screen
+# Restart quickly and forever: while this is down, a locked screen stays locked
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/vegas-lock-start
+ExecStopPost=/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || touch "$$XDG_RUNTIME_DIR/vegas-lock.software"'
+Restart=always
+RestartSec=1

@@ -1,0 +1,63 @@
+#!/bin/bash
+# vegas-sleeptest [seconds]: suspend once (s2idle) with an RTC alarm to wake, and log the result.
+# Run as root:  systemd-run --unit=vegas-sleeptest --collect /usr/local/sbin/vegas-sleeptest 30
+SECS=${1:-30}
+D=/var/log/vegas-sleeptest
+mkdir -p $D; log=$D/$(date +%Y%m%d-%H%M%S).log
+susp() { python3 -c "import time;print(round(time.clock_gettime(time.CLOCK_BOOTTIME)-time.clock_gettime(time.CLOCK_MONOTONIC),1))"; }
+exec > "$log" 2>&1
+echo "start $(date) secs=$SECS suspended_before=$(susp) charger=$(cat /sys/class/power_supply/battery/status)"
+dmesg | tail -1
+mark="vegas-sleeptest-$$"; echo "$mark" > /dev/kmsg
+echo 0 > /sys/class/rtc/rtc0/wakealarm
+echo +$SECS > /sys/class/rtc/rtc0/wakealarm || { echo "no wake alarm, not suspending"; exit 1; }
+echo "alarm=$(cat /sys/class/rtc/rtc0/wakealarm) now=$(cat /sys/class/rtc/rtc0/since_epoch)"
+# trace which tasks the freezer is still waiting for (offsets: task_struct pid, comm, flags)
+T=/sys/kernel/tracing
+echo 'p:vegas/freeze freeze_task tid=+1496($arg1):s32 comm=+1960($arg1):string fl=+60($arg1):x32' >> $T/kprobe_events
+echo 4096 > $T/buffer_size_kb; echo > $T/trace; echo 1 > $T/events/vegas/freeze/enable
+# hold udev events: going to sleep makes it run v4l_id on the video devices, which then sits
+# in the vendor driver and cannot be frozen (seen 2026-12-16)
+udevadm settle --timeout=10
+udevadm control --stop-exec-queue
+# pd-chk is MediaTek's diagnostic that fails the suspend when a power domain is still on
+# (mm_infra here); detach it for the test
+CHK=/sys/bus/platform/drivers/pd-chk-mt6835
+[ -e $CHK/pd-chk-mt6835 ] && echo pd-chk-mt6835 > $CHK/unbind && echo "pd-chk detached"
+trap 'udevadm control --start-exec-queue; rmmod vegas_btif_delay 2>/dev/null; [ -n "$async" ] && echo $async > /sys/power/pm_async; [ -e $CHK/pd-chk-mt6835 ] || echo pd-chk-mt6835 > $CHK/bind' EXIT
+# the Bluetooth bridge keeps the chip link (btif) busy, which then refuses to suspend
+bt=0; systemctl is-active -q vegas-bt && bt=1 && systemctl stop vegas-bt && echo "vegas-bt stopped" && sleep 3
+trap 'udevadm control --start-exec-queue; rmmod vegas_btif_delay 2>/dev/null; [ -n "$async" ] && echo $async > /sys/power/pm_async; [ -e $CHK/pd-chk-mt6835 ] || echo pd-chk-mt6835 > $CHK/bind; [ $bt = 1 ] && systemctl start vegas-bt' EXIT
+# one device at a time: in parallel, the chip link (btif) suspends while the display-off
+# message to the radio is still in flight
+async=$(cat /sys/power/pm_async); echo 0 > /sys/power/pm_async
+# let the radio's "screen off" message drain before the chip link sleeps
+grep -q '^vegas_btif_delay ' /proc/modules || insmod /usr/local/lib/vegas-sleep/vegas_btif_delay.ko && echo "btif delay loaded"
+# sleep with the screen off: screend also sees the press that wakes the phone and toggles on it
+echo off > /run/vegas-screen/ctl; sleep 1
+echo "power key irqs before: $(awk '/mtk-pmic-keys/{t=0; for(i=2;i<=NF && $i ~ /^[0-9]+$/;i++) t+=$i; printf "%s%d ", $1, t}' /proc/interrupts)"
+sync
+t0=$(date +%s)
+echo mem > /sys/power/state; rc=$?
+udevadm control --start-exec-queue
+echo "power key irqs after: $(awk '/mtk-pmic-keys/{t=0; for(i=2;i<=NF && $i ~ /^[0-9]+$/;i++) t+=$i; printf "%s%d ", $1, t}' /proc/interrupts)"
+echo 0 > $T/events/vegas/freeze/enable
+echo "--- not frozen at the last pass (kernel and already-frozen tasks left out)"
+python3 - <<'PY'
+import re
+last = {}
+for line in open("/sys/kernel/tracing/trace", errors="replace"):
+    m = re.search(r' ([\d.]+): freeze: .*tid=(\d+) comm="(.*)" fl=0x([0-9a-f]+)', line)
+    if m:
+        last[int(m[2])] = (float(m[1]), m[3], int(m[4], 16))
+end = max((v[0] for v in last.values()), default=0)
+# PF_FROZEN, PF_NOFREEZE, PF_KTHREAD, PF_FREEZER_SKIP
+for tid, (t, comm, fl) in last.items():
+    if end - t < 0.05 and not fl & (0x10000 | 0x8000 | 0x200000 | 0x40000000):
+        print(tid, comm, hex(fl))
+PY
+echo '-:vegas/freeze' >> $T/kprobe_events; echo 1408 > $T/buffer_size_kb
+echo "end $(date) write_rc=$rc wall=$(( $(date +%s) - t0 ))s suspended_after=$(susp)"
+grep . /sys/power/suspend_stats/{success,fail,last_failed_dev,last_failed_errno,last_failed_step}
+echo "--- kernel log"; dmesg | sed -n "/$mark/,\$p" | grep -iE "PM:|suspend|resume|wake|fail|error|timeout|panfrost|drm|disp|wlan" | grep -vE "\[wlan\]|msdc_cmd|WMT" | tail -150
+sync

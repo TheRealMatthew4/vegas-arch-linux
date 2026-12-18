@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Phone screen as a laptop-style touchpad for the PC.
+
+Finger events are written as text lines to a unix socket; the PC reads them
+over SSH (vegas-touchpad-pipe) and feeds a virtual mouse.
+"""
+import os, socket, time
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gtk, Gdk, GLib
+
+SOCK = os.path.join(GLib.get_user_runtime_dir(), "vegas-touchpad.sock")
+CONF = os.path.join(GLib.get_user_config_dir(), "vegas-touchpad-speed")
+TAP_TIME, TAP_SLOP, DRAG_GAP = 0.25, 10, 0.3
+SCROLL = 4.0   # wheel units (120 = one notch) per pixel of finger travel
+
+CSS = b"""
+window { background: #111318; color: #e6e6e6; }
+.pad { background: #1d2028; border-radius: 18px; }
+.key { background: #2a2f3a; border-radius: 14px; font-size: 20px; }
+.key.down { background: #4a6fb5; }
+.dim { color: #8a8f99; }
+"""
+
+
+class Link:
+    def __init__(self, status):
+        self.status, self.client = status, None
+        try:
+            os.unlink(SOCK)
+        except FileNotFoundError:
+            pass
+        self.server = socket.socket(socket.AF_UNIX)
+        self.server.bind(SOCK)
+        os.chmod(SOCK, 0o600)
+        self.server.listen(1)
+        GLib.io_add_watch(self.server.fileno(), GLib.IO_IN, self.accept)
+
+    def accept(self, *_):
+        conn, _addr = self.server.accept()
+        conn.setblocking(False)
+        self.drop()
+        self.client = conn
+        self.status.set_label("Connected to PC")
+        GLib.io_add_watch(conn.fileno(), GLib.IO_IN | GLib.IO_HUP, self.closed, conn)
+        return True
+
+    def closed(self, _fd, _cond, conn):
+        if conn is self.client:
+            self.drop()
+        return False
+
+    def drop(self):
+        if self.client:
+            self.client.close()
+            self.client = None
+        self.status.set_label("Waiting for PC…")
+
+    def send(self, line):
+        if self.client:
+            try:
+                self.client.sendall((line + "\n").encode())
+            except OSError:
+                self.drop()
+
+
+def touches(widget, handler):
+    """Call handler(phase, sequence, x, y) for every finger on widget."""
+    phases = {Gdk.EventType.TOUCH_BEGIN: "begin", Gdk.EventType.TOUCH_UPDATE: "update",
+              Gdk.EventType.TOUCH_END: "end", Gdk.EventType.TOUCH_CANCEL: "cancel"}
+
+    def on_event(c, _event):
+        # PyGObject passes None as the signal argument for GdkEvent; ask for it instead.
+        event = c.get_current_event()
+        phase = phases.get(event.get_event_type())
+        if not phase:
+            return False
+        _ok, x, y = event.get_position()
+        handler(phase, event.get_event_sequence(), x, y)
+        return True
+
+    ctl = Gtk.EventControllerLegacy()
+    ctl.connect("event", on_event)
+    widget.add_controller(ctl)
+
+
+class Pad:
+    def __init__(self, link, speed):
+        self.link, self.speed = link, speed
+        self.fingers = {}          # sequence -> [x, y, start x, start y]
+        self.most = 0
+        self.moved = self.dragging = False
+        self.t0 = self.last_tap = 0.0
+        self.rest = [0.0, 0.0, 0.0, 0.0]   # fractions not yet sent
+
+    def emit(self, kind, i, dx, dy):
+        self.rest[i] += dx
+        self.rest[i + 1] += dy
+        ix, iy = int(self.rest[i]), int(self.rest[i + 1])
+        self.rest[i] -= ix
+        self.rest[i + 1] -= iy
+        if ix or iy:
+            self.link.send(f"{kind} {ix} {iy}")
+
+    def end_drag(self):
+        if self.dragging:
+            self.dragging = False
+            self.link.send("b left 0")
+
+    def __call__(self, phase, seq, x, y):
+        now = time.monotonic()
+        if phase == "begin":
+            if not self.fingers:
+                self.most, self.moved, self.t0 = 0, False, now
+                if now - self.last_tap < DRAG_GAP:   # tap, then hold: drag
+                    self.dragging = True
+                    self.link.send("b left 1")
+            self.fingers[seq] = [x, y, x, y]
+            self.most = max(self.most, len(self.fingers))
+            if self.most > 1:
+                self.end_drag()
+            return
+        f = self.fingers.get(seq)
+        if f is None:
+            return
+        if phase == "update":
+            dx, dy = x - f[0], y - f[1]
+            f[0], f[1] = x, y
+            if abs(x - f[2]) > TAP_SLOP or abs(y - f[3]) > TAP_SLOP:
+                self.moved = True
+            if self.most == 1:
+                self.emit("m", 0, dx * self.speed, dy * self.speed)
+            elif len(self.fingers) == 2 and self.moved:
+                # natural scrolling: the page follows the fingers
+                self.emit("s", 2, -dx / 2 * SCROLL, dy / 2 * SCROLL)
+            return
+        del self.fingers[seq]
+        if self.fingers:
+            return
+        tap = phase == "end" and not self.moved and now - self.t0 < TAP_TIME
+        was_drag = self.dragging
+        self.end_drag()
+        self.last_tap = 0.0
+        if tap and not was_drag:
+            button = {1: "left", 2: "right", 3: "middle"}.get(self.most)
+            if button:
+                self.link.send(f"b {button} 1")
+                self.link.send(f"b {button} 0")
+            if button == "left":
+                self.last_tap = now
+
+
+def button_key(link, name, label):
+    key = Gtk.Box(hexpand=True, height_request=110, css_classes=["key"])
+    key.append(Gtk.Label(label=label, hexpand=True))
+    held = set()
+
+    def handle(phase, seq, _x, _y):
+        if phase == "begin":
+            if not held:
+                key.add_css_class("down")
+                link.send(f"b {name} 1")
+            held.add(seq)
+        elif phase in ("end", "cancel") and seq in held:
+            held.discard(seq)
+            if not held:
+                key.remove_css_class("down")
+                link.send(f"b {name} 0")
+
+    touches(key, handle)
+    return key
+
+
+def activate(app):
+    if app.get_active_window():
+        app.get_active_window().present()
+        return
+    provider = Gtk.CssProvider()
+    provider.load_from_data(CSS)
+    Gtk.StyleContext.add_provider_for_display(
+        Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+    try:
+        speed = float(open(CONF).read())
+    except (OSError, ValueError):
+        speed = 1.8
+
+    win = Gtk.ApplicationWindow(application=app, title="PC Touchpad", decorated=False)
+    root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_top=8,
+                   margin_bottom=8, margin_start=8, margin_end=8)
+
+    top = Gtk.Box(spacing=10)
+    status = Gtk.Label(css_classes=["dim"], xalign=0, width_chars=16)
+    link = Link(status)
+    link.drop()
+    pad = Pad(link, speed)
+    scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0.5, 4.0, 0.1)
+    scale.set_value(speed)
+    scale.set_hexpand(True)
+
+    def on_speed(s):
+        pad.speed = s.get_value()
+        os.makedirs(os.path.dirname(CONF), exist_ok=True)
+        with open(CONF, "w") as f:
+            f.write(f"{pad.speed:.1f}")
+
+    scale.connect("value-changed", on_speed)
+    close = Gtk.Button(label="✕", width_request=56, height_request=48)
+    close.connect("clicked", lambda *_: win.close())
+    for w in (status, scale, close):
+        top.append(w)
+
+    area = Gtk.Box(vexpand=True, css_classes=["pad"])
+    area.append(Gtk.Label(
+        label="Tap: click · Two-finger tap: right click\n"
+              "Two fingers: scroll · Tap then hold: drag",
+        justify=Gtk.Justification.CENTER, hexpand=True, css_classes=["dim"]))
+    touches(area, pad)
+
+    keys = Gtk.Box(spacing=8, homogeneous=True)
+    keys.append(button_key(link, "left", "Left"))
+    keys.append(button_key(link, "right", "Right"))
+
+    for w in (top, area, keys):
+        root.append(w)
+    win.set_child(root)
+    win.maximize()
+    win.present()
+    app.inhibit(win, Gtk.ApplicationInhibitFlags.IDLE, "Touchpad in use")
+
+
+app = Gtk.Application(application_id="org.archvegas.Touchpad")
+app.connect("activate", activate)
+app.run()

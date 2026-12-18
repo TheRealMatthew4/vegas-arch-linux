@@ -1,0 +1,8 @@
+#!/bin/sh
+# Quick Settings toggle: HDOS Camera
+f="$HOME/.vegas-hdos-camera"
+if [ "$1" = is-on ]; then
+  [ -e "$f" ] && echo true || echo false
+  exit
+fi
+if [ "${SWAYNC_TOGGLE_STATE:-false}" = true ]; then touch "$f"; else rm -f "$f"; fi

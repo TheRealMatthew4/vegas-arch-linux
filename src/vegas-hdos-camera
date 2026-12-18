@@ -1,0 +1,493 @@
+#!/usr/bin/python3 -I
+"""vegas-hdos-camera: finger camera controls for HDOS (Quick Settings toggle "HDOS Camera").
+
+  one finger swipe                     -> the opposite arrow key (swipe up = Down arrow), held until the finger lifts; moving back past
+                                          the starting point switches to the opposite arrow
+  two finger pinch                     -> mouse wheel, one notch per step the fingers move
+  tap, or hold still and then drag     -> passed to the game as a normal touch
+
+Every key and wheel notch comes directly from finger movement: nothing repeats on a timer, one swipe
+is one key. The pointer is only moved as a pinch starts, to the point between the two fingers, so that
+the wheel reaches what is being pinched; nothing clicks and it is never sent to a fixed place.
+
+While the toggle is on, HDOS is focused and the screen is unlocked, the compositor is detached from the
+touchscreen and given a copy of it (uinput) that only receives the touches meant for the game. Other
+readers of the real touchscreen (edge swipes, long press, screen daemon) keep working. Runs as root.
+"""
+import fcntl
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+USER, UID = "alarm", 1000
+RUNTIME = f"/run/user/{UID}"
+ENABLED_FLAG = f"/home/{USER}/.vegas-hdos-camera"
+LOCKED_FLAG = f"{RUNTIME}/vegas-locked"
+SCREEN_STATE = "/run/vegas-screen/state"
+
+# distances in panel pixels
+SWIPE_SLOP = 40.0       # movement that makes a touch a swipe
+HOLD_SEC = 0.22         # still for this long: a normal touch (press and drag, long press)
+REVERSE_PX = 15.0       # this far back past the starting point switches to the opposite arrow
+PINCH_STEP = 90.0       # change in finger distance per wheel notch
+EDGE_PX = 82.0          # touches starting this close to the top/bottom edge are left alone
+BAR_TOP, BAR_BOTTOM = 130.0, 150.0   # same while the bars are showing
+# height from the bottom edge that the on-screen keyboard (with the bar under it) covers, at scale 2.0
+KEYBOARD_PORTRAIT, KEYBOARD_LANDSCAPE = 880.0, 660.0
+
+EV_SYN, EV_KEY, EV_REL, EV_ABS = 0, 1, 2, 3
+BTN_TOUCH = 0x14A
+REL_X, REL_Y, REL_WHEEL = 0, 1, 8
+# Every direction is swapped on purpose (drag-the-view feel): these are named for the finger's direction.
+KEY_UP = 108            # finger up    -> Down arrow
+KEY_DOWN = 103          # finger down  -> Up arrow
+KEY_LEFT = 106          # finger left  -> Right arrow
+KEY_RIGHT = 105         # finger right -> Left arrow
+BTN_LEFT = 0x110
+MT_SLOT, MT_X, MT_Y, MT_ID = 0x2F, 0x35, 0x36, 0x39
+SLOTS = 10
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, path)
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(name, loader))
+    loader.exec_module(module)
+    return module
+
+
+longpress = load("longpress", "/usr/local/bin/vegas-longpress")   # for its virtual pointer client
+bard = load("bard", "/usr/local/bin/vegas-bard")
+
+
+def log(message):
+    print(f"vegas-hdos-camera: {message}", flush=True)
+
+
+def ioc(direction, kind, number, size):
+    return (direction << 30) | (size << 16) | (ord(kind) << 8) | number
+
+
+class Device:
+    """A uinput device."""
+
+    def __init__(self, name, keys=(), rels=(), axes=None, direct=False):
+        self.fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+        for ev, codes, request in ((EV_KEY, keys, 101), (EV_REL, rels, 102), (EV_ABS, axes or {}, 103)):
+            if codes:
+                fcntl.ioctl(self.fd, ioc(1, "U", 100, 4), ev)
+                for code in codes:
+                    fcntl.ioctl(self.fd, ioc(1, "U", request, 4), code)
+        if direct:
+            fcntl.ioctl(self.fd, ioc(1, "U", 110, 4), 1)        # INPUT_PROP_DIRECT
+        for code, info in (axes or {}).items():
+            fcntl.ioctl(self.fd, ioc(1, "U", 4, 28), struct.pack("H2x6i", code, *info))
+        setup = struct.pack("4H80sI", 0x06, 0x1, 0x1, 1, name.encode(), 0)
+        fcntl.ioctl(self.fd, ioc(1, "U", 3, len(setup)), setup)
+        fcntl.ioctl(self.fd, ioc(0, "U", 1, 0))                 # UI_DEV_CREATE
+
+    def emit(self, *events):
+        data = b"".join(struct.pack("<qqHHi", 0, 0, *e) for e in events)
+        os.write(self.fd, data + struct.pack("<qqHHi", 0, 0, EV_SYN, 0, 0))
+
+    def key(self, code, down):
+        self.emit((EV_KEY, code, int(down)))
+
+
+class Touchscreen:
+    """Reads the real touchscreen and keeps the current contacts: {slot: (tracking id, x, y)}."""
+
+    def __init__(self):
+        self.path = bard.find_touch_device()
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+        self.axes = {}
+        for code in (MT_SLOT, MT_X, MT_Y, MT_ID):
+            buf = bytearray(24)
+            fcntl.ioctl(self.fd, ioc(2, "E", 0x40 + code, 24), buf)
+            self.axes[code] = (0,) + struct.unpack("6i", buf)[1:]
+        self.slot = struct.unpack("6i", fcntl.ioctl(self.fd, ioc(2, "E", 0x40 + MT_SLOT, 24), bytes(24)))[0]
+        # the kernel only reports values that changed, so start from what each slot holds now
+        self.x, self.y = self._slot_values(MT_X), self._slot_values(MT_Y)
+        self.ids = {}
+
+    def _slot_values(self, code):
+        buf = bytearray(struct.pack(f"I{SLOTS}i", code, *([0] * SLOTS)))
+        fcntl.ioctl(self.fd, ioc(2, "E", 0x0A, len(buf)), buf)
+        return list(struct.unpack(f"I{SLOTS}i", buf)[1:])
+
+    def frames(self):
+        """Yields a snapshot of the contacts for every report."""
+        try:
+            data = os.read(self.fd, 24 * 256)
+        except BlockingIOError:
+            return
+        for off in range(0, len(data) - 23, 24):
+            _s, _u, etype, code, value = struct.unpack_from("<qqHHi", data, off)
+            if etype == EV_ABS:
+                if code == MT_SLOT:
+                    self.slot = value
+                elif not 0 <= self.slot < SLOTS:
+                    continue
+                elif code == MT_ID:
+                    if value == -1:
+                        self.ids.pop(self.slot, None)
+                    else:
+                        self.ids[self.slot] = value
+                elif code == MT_X:
+                    self.x[self.slot] = value
+                elif code == MT_Y:
+                    self.y[self.slot] = value
+            elif etype == EV_SYN and code == 0:
+                yield {s: (i, self.x[s], self.y[s]) for s, i in self.ids.items()}
+
+
+class Forwarder:
+    """Replays contact snapshots on the virtual touchscreen."""
+
+    def __init__(self, device):
+        self.device = device
+        self.down = {}      # slot -> real tracking id
+        self.next_id = 1
+
+    def send(self, contacts):
+        events = []
+        for slot in [s for s, i in self.down.items() if contacts.get(s, (None,))[0] != i]:
+            events += [(EV_ABS, MT_SLOT, slot), (EV_ABS, MT_ID, -1)]
+            del self.down[slot]
+        for slot, (ident, x, y) in contacts.items():
+            events.append((EV_ABS, MT_SLOT, slot))
+            if slot not in self.down:
+                events.append((EV_ABS, MT_ID, self.next_id))
+                self.next_id = self.next_id % 60000 + 1
+                self.down[slot] = ident
+            events += [(EV_ABS, MT_X, x), (EV_ABS, MT_Y, y)]
+        events.append((EV_KEY, BTN_TOUCH, int(bool(contacts))))
+        self.device.emit(*events)
+
+
+class Gestures:
+    """Decides what each touch is. States: idle, pending, pass, swipe, pinch."""
+
+    def __init__(self, forward, keys, wheel, to_visual, may_start, point_at):
+        self.forward, self.keys, self.wheel = forward, keys, wheel
+        self.point_at = point_at        # moves the pointer to a visual position, without clicking
+        self.to_visual = to_visual      # (raw x, raw y) -> upright screen pixels
+        self.may_start = may_start      # (visual y) -> False where swipes belong to the system
+        self.reset()
+
+    def reset(self):
+        self.state, self.buffer, self.held, self.pinch_ref = "idle", [], None, None
+
+    def point(self, contact):
+        return self.to_visual(contact[1], contact[2])
+
+    def release_key(self):
+        if self.held is not None:
+            self.keys.key(self.held, False)
+            self.held = None
+
+    def reverse(self, position):
+        """Finger went back past where it started: hold the opposite arrow instead (same axis only)."""
+        dx, dy = position[0] - self.start[0], position[1] - self.start[1]
+        offset, opposite = {KEY_LEFT: (dx, KEY_RIGHT), KEY_RIGHT: (-dx, KEY_LEFT),
+                            KEY_UP: (dy, KEY_DOWN), KEY_DOWN: (-dy, KEY_UP)}[self.held]
+        if offset >= REVERSE_PX:
+            self.release_key()
+            self.held = opposite
+            self.keys.key(opposite, True)
+
+    def flush(self, now):
+        """The pending touch is a normal one: hand over what was held back."""
+        previous = None
+        for stamp, contacts in self.buffer:
+            if previous is not None:
+                time.sleep(min(max(stamp - previous, 0.001), 0.012))
+            self.forward.send(contacts)
+            previous = stamp
+        self.buffer, self.state = [], "pass"
+
+    def feed(self, contacts, now):
+        if self.state == "idle":
+            if not contacts:
+                return
+            self.start, self.t0 = self.point(next(iter(contacts.values()))), now
+            self.state = "pending" if self.may_start(self.start[1]) else "pass"
+
+        if self.state == "pass":
+            self.forward.send(contacts)
+        elif self.state == "pending":
+            if not contacts:                          # a tap
+                self.flush(now)
+                time.sleep(0.03)
+                self.forward.send(contacts)
+            elif len(contacts) > 1:
+                self.state, self.buffer = "pinch", []
+            else:
+                self.buffer.append((now, contacts))
+                x, y = self.point(next(iter(contacts.values())))
+                dx, dy = x - self.start[0], y - self.start[1]
+                if max(abs(dx), abs(dy)) >= SWIPE_SLOP:
+                    if abs(dx) > abs(dy):
+                        self.held = KEY_LEFT if dx < 0 else KEY_RIGHT
+                    else:
+                        self.held = KEY_UP if dy < 0 else KEY_DOWN
+                    self.keys.key(self.held, True)
+                    self.state, self.buffer = "swipe", []
+        elif self.state == "swipe" and len(contacts) > 1:
+            self.release_key()
+            self.state = "pinch"
+        elif self.state == "swipe" and contacts:
+            self.reverse(self.point(next(iter(contacts.values()))))
+
+        if self.state == "pinch":
+            if len(contacts) >= 2:
+                first, second = (self.point(contacts[s]) for s in sorted(contacts)[:2])
+                distance = ((first[0] - second[0]) ** 2 + (first[1] - second[1]) ** 2) ** 0.5
+                if self.pinch_ref is None:
+                    self.pinch_ref = distance
+                    # the wheel acts where the pointer is, so put it between the fingers
+                    self.point_at((first[0] + second[0]) / 2, (first[1] + second[1]) / 2)
+                elif abs(distance - self.pinch_ref) >= PINCH_STEP:
+                    notch = 1 if distance > self.pinch_ref else -1     # spread = zoom in = wheel up
+                    self.wheel.emit((EV_REL, REL_WHEEL, notch))
+                    self.pinch_ref = distance                          # at most one notch per movement report
+            else:
+                self.pinch_ref = None
+
+        if not contacts:
+            self.release_key()
+            self.reset()
+
+    def poll(self, now):
+        if self.state == "pending" and now - self.t0 >= HOLD_SEC:
+            self.flush(now)
+
+    def deadline(self, now):
+        return max(0.0, self.t0 + HOLD_SEC - now) if self.state == "pending" else None
+
+    def abort(self):
+        """Let go of everything (the mode is being switched off)."""
+        self.release_key()
+        if self.forward.down:
+            self.forward.send({})
+        self.reset()
+
+
+class Focus:
+    """Is HDOS the focused window, and how is the screen rotated? Uses vegas-bard's Wayland watcher."""
+
+    def __init__(self):
+        self.watcher = None
+        self.retry = 0.0
+
+    def fileno(self):
+        return self.watcher.sock.fileno() if self.watcher else None
+
+    def connect(self):
+        if self.watcher or time.monotonic() < self.retry:
+            return
+        self.retry = time.monotonic() + 3
+        try:
+            self.watcher = bard.WaylandWatcher(f"{RUNTIME}/wayland-0")
+        except OSError:
+            self.watcher = None
+
+    def process(self):
+        try:
+            self.watcher.process()
+        except (OSError, ConnectionError):
+            self.watcher = None
+
+    def hdos(self):
+        if not self.watcher:
+            return False
+        return any(2 in h["states"] and 1 not in h["states"]
+                   and (h.get("app_id", "").lower().startswith("hdos") or h.get("title", "").startswith("HDOS"))
+                   for h in self.watcher.handles.values())
+
+    @property
+    def transform(self):
+        return self.watcher.transform if self.watcher else 0
+
+
+def bars_status():
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.2)
+            s.connect(f"{RUNTIME}/vegas-bars.sock")
+            s.sendall(b"status\n")
+            return json.loads(s.recv(1024))
+    except (OSError, ValueError):
+        return {}
+
+
+def screen_usable():
+    try:
+        with open(SCREEN_STATE) as f:
+            if f.read().strip() == "off":
+                return False
+    except OSError:
+        pass
+    return not os.path.exists(LOCKED_FLAG)
+
+
+class Pointer:
+    """Moves the compositor's pointer. Never clicks."""
+
+    def __init__(self):
+        self.device = None
+
+    def move(self, x, y, width, height):
+        for _attempt in (1, 2):        # a second go reconnects after a compositor restart
+            try:
+                if self.device is None:
+                    self.device = longpress.VirtualPointer(f"{RUNTIME}/wayland-0")
+                self.device.pump(0)
+                x, y = max(0, min(width, x)), max(0, min(height, y))
+                self.device._send(self.device.ptr_id, 1, struct.pack(
+                    "<IIIII", self.device._ms(), int(x), int(y), int(width), int(height)))   # motion_absolute
+                self.device._send(self.device.ptr_id, 4)                                      # frame
+                return
+            except (OSError, RuntimeError) as e:
+                log(f"pointer: {e}")
+                self.device = None
+
+
+def keyboard_height(screen_height):
+    """Panel pixels taken by the on-screen keyboard at the bottom, or 0 when it is hidden."""
+    bus = f"unix:path={RUNTIME}/bus"
+    try:
+        out = subprocess.run(["runuser", "-u", USER, "--", "env", "DBUS_SESSION_BUS_ADDRESS=" + bus, "busctl", "--user",
+                              "get-property", "sm.puri.OSK0", "/sm/puri/OSK0", "sm.puri.OSK0", "Visible"],
+                             capture_output=True, text=True, timeout=0.5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return 0.0
+    if "true" not in out:
+        return 0.0
+    try:
+        with open(f"/home/{USER}/.vegas-scale") as f:
+            scale = float(f.read())
+    except (OSError, ValueError):
+        scale = 2.0
+    base = KEYBOARD_PORTRAIT if screen_height > 1500 else KEYBOARD_LANDSCAPE
+    return base * scale / 2.0
+
+
+def compositor_sees_real(path, visible):
+    """Adds or removes the real touchscreen for udev listeners (the compositor) only."""
+    subprocess.run(["udevadm", "trigger", "--action=" + ("add" if visible else "remove"),
+                    "/sys/class/input/" + os.path.basename(path)], check=False)
+
+
+def compositor_has(name):
+    """True if labwc has the input device of this name open. Guards against detaching the real touchscreen
+    when the compositor did not accept the copy, which would leave the phone deaf to touch."""
+    nodes = set()
+    for path in glob.glob("/sys/class/input/event*/device/name"):
+        with open(path) as f:
+            if f.read().strip() == name:
+                nodes.add("/dev/input/" + path.split("/")[4])
+    for proc in glob.glob("/proc/[0-9]*"):
+        try:
+            with open(proc + "/comm") as f:
+                if f.read().strip() not in ("labwc", "seatd", "systemd-logind"):
+                    continue
+            if any(os.readlink(fd) in nodes for fd in glob.glob(proc + "/fd/*")):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def main():
+    screen = Touchscreen()
+    if "--restore" in sys.argv:
+        compositor_sees_real(screen.path, True)
+        return
+
+    keys = Device("vegas-hdos-keys", keys=(KEY_UP, KEY_LEFT, KEY_RIGHT, KEY_DOWN))
+    # REL_X/Y and a button make it a mouse to the compositor; only the wheel is ever sent
+    wheel = Device("vegas-hdos-wheel", keys=(BTN_LEFT,), rels=(REL_X, REL_Y, REL_WHEEL))
+    virtual = Device("vegas-touch-proxy", keys=(BTN_TOUCH,), axes=screen.axes, direct=True)
+    focus = Focus()
+    watched = {"bars": {}, "at": 0.0}
+    pointer = Pointer()
+
+    def point_at(x, y):
+        sideways = focus.transform in (1, 3)
+        width, height = (bard.PHYS_H, bard.PHYS_W) if sideways else (bard.PHYS_W, bard.PHYS_H)
+        pointer.move(x, y, width, height)
+
+    def to_visual(x, y):
+        max_x, max_y = screen.axes[MT_X][2], screen.axes[MT_Y][2]
+        fake = axis_limits(max_x, max_y)
+        vx, vy, _w, watched["height"] = bard.TouchWatcher._to_visual(fake, x, y, focus.transform)
+        return vx, vy
+
+    def may_start(y):
+        bars = bars_status()
+        if bars.get("cc_open") or bard.nwg_drawer_open():
+            return False
+        top, bottom = (BAR_TOP, BAR_BOTTOM) if bars.get("visible") else (EDGE_PX, EDGE_PX)
+        # typing must reach the keyboard untouched: two thumbs are not a pinch, a slip is not a swipe
+        bottom = max(bottom, keyboard_height(watched["height"]))
+        return top < y < watched["height"] - bottom
+
+    gestures = Gestures(Forwarder(virtual), keys, wheel, to_visual, may_start, point_at)
+    active = False
+    running = [True]
+    signal.signal(signal.SIGTERM, lambda *_: running.clear())
+    signal.signal(signal.SIGINT, lambda *_: running.clear())
+    log("ready")
+    try:
+        while running:
+            focus.connect()
+            now = time.monotonic()
+            fds = [screen.fd] + ([focus.fileno()] if focus.watcher else [])
+            wait = gestures.deadline(now) if active else None
+            try:
+                ready = select.select(fds, [], [], 0.25 if wait is None else wait)[0]
+            except InterruptedError:
+                continue
+            if focus.watcher and focus.fileno() in ready:
+                focus.process()
+
+            wanted = os.path.exists(ENABLED_FLAG) and screen_usable() and focus.hdos()
+            # switch only between touches, so no finger is left stuck down on either device
+            if wanted and not active and not compositor_has("vegas-touch-proxy"):
+                if not watched.get("refused"):
+                    log("the compositor has not opened the touch copy; leaving the real touchscreen alone")
+                    watched["refused"] = True
+                wanted = False
+            if wanted != active and (not screen.ids or (active and not screen_usable())):
+                if not wanted:
+                    gestures.abort()
+                compositor_sees_real(screen.path, not wanted)
+                active = wanted
+                log("on" if active else "off")
+
+            if screen.fd in ready:
+                for contacts in screen.frames():
+                    if active:
+                        gestures.feed(contacts, time.monotonic())
+            if active:
+                gestures.poll(time.monotonic())
+    finally:
+        gestures.abort()
+        compositor_sees_real(screen.path, True)
+
+
+def axis_limits(max_x, max_y):
+    """The two attributes bard's coordinate mapping reads."""
+    return type("Axes", (), {"max_x": max_x, "max_y": max_y})
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,578 @@
+#!/usr/bin/python3
+"""vegas-weather: a phone weather app in the colours of the top and bottom bars.
+
+Current conditions, the next 24 hours, 7 days and the details (wind, humidity, UV, pressure,
+sunrise and sunset). Tap the place name to change it: type any city, town, "City, ST", zip or
+postcode (Enter searches everywhere). Data from Open-Meteo, no account needed; the last answer
+is kept so the app opens at once, even offline. Data and units live in weatherdata.py.
+"""
+import sys
+import threading
+import time
+
+sys.path.insert(0, "/usr/local/lib/vegas-weather")
+import weatherdata as wd
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+APP_ID = "org.vegas.Weather"
+STALE_AFTER = 20 * 60       # seconds before the open app fetches again
+
+CSS = """
+window.vegas-weather { background-color: #0d1119; color: #eef2f8; }
+window.vegas-weather headerbar { background: #0d1119; color: #eef2f8; min-height: 36px; border: none; }
+window.vegas-weather headerbar:backdrop { background: #0d1119; }
+window.vegas-weather headerbar button { min-height: 0; min-width: 0; padding: 4px 12px; }
+.placebtn { font-weight: 700; font-size: 17px; }
+.card { background: rgba(255, 255, 255, 0.06); border-radius: 22px; padding: 14px 16px; }
+.cardtitle { font-size: 12px; font-weight: 700; letter-spacing: 1px; color: rgba(238, 242, 248, 0.55); }
+.hero-temp { font-size: 104px; font-weight: 200; color: #ffffff; }
+.hero-cond { font-size: 22px; font-weight: 600; }
+.hero-sub { font-size: 16px; color: rgba(238, 242, 248, 0.65); }
+.dim { color: rgba(238, 242, 248, 0.6); }
+.hour-time { font-size: 14px; color: rgba(238, 242, 248, 0.65); }
+.hour-temp { font-size: 19px; font-weight: 600; }
+.pop { font-size: 12px; font-weight: 700; color: #58a6ff; }
+.day-name { font-size: 17px; font-weight: 600; }
+.day-lo { font-size: 17px; color: rgba(238, 242, 248, 0.55); }
+.day-hi { font-size: 17px; font-weight: 600; }
+.tile-title { font-size: 12px; font-weight: 700; letter-spacing: 1px; color: rgba(238, 242, 248, 0.55); }
+.tile-value { font-size: 28px; font-weight: 300; color: #ffffff; }
+.tile-sub { font-size: 13px; color: rgba(238, 242, 248, 0.6); }
+.updated { font-size: 13px; color: rgba(238, 242, 248, 0.45); }
+.updated.offline { color: #f2cc60; }
+.w-sun { color: #f2cc60; } .w-cloud { color: #aebdd6; } .w-rain { color: #58a6ff; }
+.w-snow { color: #e8f1ff; } .w-storm { color: #c8a2ff; } .w-fog { color: #9aa8bd; }
+.w-night { color: #9db4ff; }
+
+.place { background: rgba(255, 255, 255, 0.07); border-radius: 18px; border: none;
+         padding: 12px 16px; min-height: 0; }
+.place:active { background: rgba(255, 255, 255, 0.18); }
+.place.current { background: rgba(88, 166, 255, 0.22); }
+.place-name { font-size: 18px; font-weight: 600; }
+.place-region { font-size: 13px; color: rgba(238, 242, 248, 0.6); }
+.remove { background: rgba(255, 100, 100, 0.18); color: #ff9a9a; border-radius: 14px; border: none;
+          min-height: 0; min-width: 0; padding: 6px 12px; }
+.search { background: rgba(255, 255, 255, 0.08); border-radius: 18px; min-height: 48px;
+          font-size: 18px; border: none; color: #eef2f8; }
+.hint { font-size: 14px; color: rgba(238, 242, 248, 0.55); }
+.more-search { background: rgba(88, 166, 255, 0.22); color: #93c9ff; border-radius: 18px;
+               border: none; padding: 12px; min-height: 0; font-weight: 600; }
+"""
+
+TEMP_STOPS = [(-10, (0.55, 0.77, 1.0)), (8, (0.35, 0.84, 0.78)), (20, (0.49, 0.91, 0.53)),
+              (28, (0.95, 0.80, 0.38)), (36, (1.0, 0.48, 0.45))]
+
+
+def temp_color(c):
+    if c <= TEMP_STOPS[0][0]:
+        return TEMP_STOPS[0][1]
+    for (t0, c0), (t1, c1) in zip(TEMP_STOPS, TEMP_STOPS[1:]):
+        if c <= t1:
+            f = (c - t0) / (t1 - t0)
+            return tuple(a + (b - a) * f for a, b in zip(c0, c1))
+    return TEMP_STOPS[-1][1]
+
+
+def label(text, *classes, xalign=0.0, **kw):
+    lab = Gtk.Label(label=text, xalign=xalign, **kw)
+    for c in classes:
+        lab.add_css_class(c)
+    return lab
+
+
+def icon(name, size, cls):
+    img = Gtk.Image(icon_name=name, pixel_size=size)
+    img.add_css_class("w-" + cls)
+    return img
+
+
+def card(title):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+    box.add_css_class("card")
+    box.append(label(title, "cardtitle"))
+    return box
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Weather")
+        self.add_css_class("vegas-weather")
+        self.set_default_size(540, 1000)
+        self.cfg = wd.load_config()
+        self.units = wd.Units(self.cfg["imperial"])
+        self.model = None           # built forecast for the selected place
+        self.fetched = 0.0
+        self.error = None
+        self.loading = False
+        self.search_seq = 0
+        self.search_timer = 0
+        self.results = []
+
+        header = Gtk.HeaderBar()
+        self.set_titlebar(header)
+        self.back = Gtk.Button(icon_name="go-previous-symbolic", focusable=False, visible=False)
+        self.back.connect("clicked", lambda _b: self.show_page("weather"))
+        header.pack_start(self.back)
+        self.title_btn = Gtk.Button(focusable=False)
+        self.title_btn.add_css_class("flat")
+        self.title_btn.add_css_class("placebtn")
+        self.title_btn.connect("clicked", lambda _b: self.show_page("places"))
+        header.set_title_widget(self.title_btn)
+        self.refresh_btn = Gtk.Button(icon_name="view-refresh-symbolic", focusable=False)
+        self.refresh_btn.connect("clicked", lambda _b: self.refresh(force=True))
+        self.unit_btn = Gtk.Button(focusable=False)
+        self.unit_btn.connect("clicked", lambda _b: self.toggle_units())
+        header.pack_end(self.refresh_btn)
+        header.pack_end(self.unit_btn)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
+                               transition_duration=220)
+        self.set_child(self.stack)
+        self.build_weather_page()
+        self.build_places_page()
+        self.update_header()
+
+        if self.cfg["places"]:
+            self.show_page("weather")
+            self.load_selected()
+        else:
+            self.show_page("places")
+        self.set_focus(None)
+
+    # ---- pages ----------------------------------------------------------------------
+    def show_page(self, name):
+        self.stack.set_visible_child_name(name)
+        on_places = name == "places"
+        self.back.set_visible(on_places and bool(self.cfg["places"]))
+        self.refresh_btn.set_visible(not on_places)
+        self.unit_btn.set_visible(not on_places)
+        self.update_header()
+        if on_places:
+            self.fill_places()
+            self.preedit = ""
+            self.search.set_text("")
+            self.show_results([], "")
+
+    def update_header(self):
+        on_places = self.stack.get_visible_child_name() == "places"
+        place = self.place()
+        text = "Places" if on_places or not place else place["name"]
+        row = Gtk.Box(spacing=6)
+        row.append(Gtk.Label(label=text, ellipsize=Pango.EllipsizeMode.END, max_width_chars=18))
+        if not on_places and place:
+            row.append(Gtk.Label(label="⌄", css_classes=["dim"]))
+        self.title_btn.set_child(row)
+        self.title_btn.set_sensitive(not on_places)
+        self.unit_btn.set_label(self.units.symbol())
+
+    def place(self):
+        places = self.cfg["places"]
+        return places[self.cfg["selected"]] if places else None
+
+    # ---- the weather page -----------------------------------------------------------
+    def build_weather_page(self):
+        self.content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_start=14,
+                               margin_end=14, margin_top=4, margin_bottom=18)
+        self.scroller = Gtk.ScrolledWindow(child=self.content, hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                           focusable=False)
+        self.stack.add_named(self.scroller, "weather")
+
+    def render(self):
+        box = self.content
+        while (child := box.get_first_child()) is not None:
+            box.remove(child)
+        place = self.place()
+        if not place:
+            return
+        if self.model is None:
+            box.append(label("Loading…" if self.loading else (self.error or ""), "hero-sub",
+                             xalign=0.5, margin_top=80))
+            return
+        u, m = self.units, self.model
+        now = m["now"]
+        words, icon_name, cls = wd.condition(now["weather_code"], bool(now["is_day"]))
+        today = m["days"][0]
+
+        hero = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, halign=Gtk.Align.CENTER,
+                       margin_top=6, margin_bottom=6)
+        hero.append(label(u.temp(now["temperature_2m"]), "hero-temp", xalign=0.5))
+        row = Gtk.Box(spacing=10, halign=Gtk.Align.CENTER)
+        row.append(icon(icon_name, 34, cls))
+        row.append(label(words, "hero-cond"))
+        hero.append(row)
+        hero.append(label(f"Feels like {u.temp(now['apparent_temperature'])}  ·  "
+                          f"H {u.temp(today['hi'])}  L {u.temp(today['lo'])}", "hero-sub", xalign=0.5))
+        box.append(hero)
+
+        # hourly
+        hourly = card("HOURLY FORECAST")
+        strip = Gtk.Box(spacing=18)
+        for i, h in enumerate(m["hours"]):
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, halign=Gtk.Align.CENTER)
+            col.append(label("Now" if i == 0 else wd.hour_label(h["time"]), "hour-time", xalign=0.5))
+            _w, ic, c = wd.condition(h["code"], h["day"])
+            col.append(icon(ic, 28, c))
+            col.append(label(u.temp(h["temp"]), "hour-temp", xalign=0.5))
+            col.append(label(f"{h['pop']}%" if h["pop"] >= 20 else " ", "pop", xalign=0.5))
+            strip.append(col)
+        hourly.append(Gtk.ScrolledWindow(child=strip, vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                         propagate_natural_height=True, focusable=False))
+        box.append(hourly)
+
+        # daily
+        daily = card("7-DAY FORECAST")
+        lo_all = min(d["lo"] for d in m["days"])
+        hi_all = max(d["hi"] for d in m["days"])
+        for i, d in enumerate(m["days"]):
+            row = Gtk.Box(spacing=10)
+            name = label(wd.day_label(d["date"], i == 0), "day-name")
+            name.set_size_request(70, -1)
+            row.append(name)
+            _w, ic, c = wd.condition(d["code"], True)
+            row.append(icon(ic, 26, c))
+            pop = label(f"{d['pop']}%" if d["pop"] >= 20 else "", "pop")
+            pop.set_size_request(40, -1)
+            row.append(pop)
+            lo = label(u.temp(d["lo"]), "day-lo", xalign=1.0)
+            lo.set_size_request(44, -1)
+            row.append(lo)
+            row.append(self.range_bar(d, lo_all, hi_all, now["temperature_2m"] if i == 0 else None))
+            hi = label(u.temp(d["hi"]), "day-hi", xalign=1.0)
+            hi.set_size_request(44, -1)
+            row.append(hi)
+            daily.append(row)
+        box.append(daily)
+
+        # details
+        grid = Gtk.Grid(row_spacing=14, column_spacing=14, column_homogeneous=True)
+        tiles = [
+            ("FEELS LIKE", u.temp(now["apparent_temperature"]), "Actual " + u.temp(now["temperature_2m"])),
+            ("HUMIDITY", f"{now['relative_humidity_2m']}%", ""),
+            ("WIND", u.wind(now["wind_speed_10m"]), "From " + wd.compass(now["wind_direction_10m"])),
+            ("PRESSURE", u.pressure(now["surface_pressure"]), ""),
+            ("UV INDEX", f"{round(today['uv'])}", uv_words(today["uv"])),
+            ("RAIN CHANCE", f"{today['pop']}%", "Today"),
+            ("SUNRISE", wd.clock(today["sunrise"]), ""),
+            ("SUNSET", wd.clock(today["sunset"]), ""),
+        ]
+        for i, (title, value, sub) in enumerate(tiles):
+            tile = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            tile.add_css_class("card")
+            tile.append(label(title, "tile-title"))
+            tile.append(label(value, "tile-value"))
+            tile.append(label(sub or " ", "tile-sub"))
+            grid.attach(tile, i % 2, i // 2, 1, 1)
+        box.append(grid)
+
+        if self.error:
+            note = f"Offline: showing data from {time.strftime('%-I:%M %p', time.localtime(self.fetched))}"
+            box.append(label(note, "updated", "offline", xalign=0.5))
+        else:
+            box.append(label("Updated " + time.strftime("%-I:%M %p", time.localtime(self.fetched)),
+                             "updated", xalign=0.5))
+
+    def range_bar(self, day, lo_all, hi_all, current):
+        area = Gtk.DrawingArea(hexpand=True, valign=Gtk.Align.CENTER)
+        area.set_content_height(10)
+        area.set_content_width(80)
+        span = max(hi_all - lo_all, 1)
+
+        def draw(_a, cr, w, h):
+            import cairo
+            r = h / 2
+            cr.set_source_rgba(1, 1, 1, 0.12)
+            rounded(cr, 0, h / 2 - 3, w, 6, 3)
+            cr.fill()
+            x0 = (day["lo"] - lo_all) / span * w
+            x1 = max((day["hi"] - lo_all) / span * w, x0 + 6)
+            grad = cairo.LinearGradient(x0, 0, x1, 0)
+            grad.add_color_stop_rgb(0, *temp_color(day["lo"]))
+            grad.add_color_stop_rgb(1, *temp_color(day["hi"]))
+            cr.set_source(grad)
+            rounded(cr, x0, h / 2 - 3, x1 - x0, 6, 3)
+            cr.fill()
+            if current is not None:
+                cx = min(max((current - lo_all) / span * w, r), w - r)
+                cr.set_source_rgb(1, 1, 1)
+                cr.arc(cx, h / 2, 4.5, 0, 6.2832)
+                cr.fill()
+
+        area.set_draw_func(draw)
+        return area
+
+    # ---- the places page ------------------------------------------------------------
+    def build_places_page(self):
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=14,
+                       margin_end=14, margin_top=6, margin_bottom=14)
+        self.search = Gtk.SearchEntry(placeholder_text="City, town or zip code", hexpand=True)
+        self.search.add_css_class("search")
+        self.search.set_search_delay(420)
+        self.search.connect("search-changed", lambda _e: self.on_search())
+        self.search.connect("activate", lambda _e: self.on_search(deep=True))
+        # The on-screen keyboard keeps the word being typed as "preedit" until a space, so it
+        # is not in get_text() yet: watch it too, with the same delay as search-changed
+        self.preedit = ""
+        self.search.get_delegate().connect("preedit-changed", self.on_preedit)
+        page.append(self.search)
+        self.results_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.saved_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        body = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        body.append(self.results_box)
+        body.append(self.saved_box)
+        page.append(Gtk.ScrolledWindow(child=body, vexpand=True,
+                                       hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.stack.add_named(page, "places")
+
+    def fill_places(self):
+        box = self.saved_box
+        while (child := box.get_first_child()) is not None:
+            box.remove(child)
+        if not self.cfg["places"]:
+            box.append(label("Search for a city, town or zip code to get started.", "hint"))
+            return
+        box.append(label("SAVED PLACES", "cardtitle"))
+        for i, p in enumerate(self.cfg["places"]):
+            row = Gtk.Box(spacing=8)
+            btn = Gtk.Button(hexpand=True, focusable=False)
+            btn.add_css_class("place")
+            if i == self.cfg["selected"]:
+                btn.add_css_class("current")
+            btn.set_child(place_text(p))
+            btn.connect("clicked", lambda _b, n=i: self.select(n))
+            row.append(btn)
+            rm = Gtk.Button(label="✕", focusable=False)
+            rm.add_css_class("remove")
+            rm.connect("clicked", lambda _b, n=i: self.remove(n))
+            row.append(rm)
+            box.append(row)
+
+    def on_preedit(self, _text, preedit):
+        self.preedit = preedit
+        if self.search_timer:
+            GLib.source_remove(self.search_timer)
+        self.search_timer = GLib.timeout_add(420, self.preedit_search)
+
+    def preedit_search(self):
+        self.search_timer = 0
+        self.on_search()
+        return False
+
+    def on_search(self, deep=False):
+        if deep and self.search_timer:     # a pending quick search must not replace this one
+            GLib.source_remove(self.search_timer)
+            self.search_timer = 0
+        text, at = self.search.get_text(), self.search.get_position()
+        text = (text[:at] + self.preedit + text[at:]).strip()
+        self.search_seq += 1
+        seq = self.search_seq
+        if not text:
+            self.show_results([], "")
+            return
+        self.show_results(None, text)       # "Searching…"
+
+        def work():
+            try:
+                found, err = wd.search_places(text, deep), None
+            except Exception as exc:                    # offline, service down
+                found, err = [], str(exc)
+            GLib.idle_add(self.search_done, seq, text, found, err, deep)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def search_done(self, seq, text, found, err, deep):
+        if seq == self.search_seq:
+            self.show_results(found, text, err, deep)
+        return GLib.SOURCE_REMOVE
+
+    def show_results(self, found, text, err=None, deep=False):
+        box = self.results_box
+        while (child := box.get_first_child()) is not None:
+            box.remove(child)
+        if found is None:
+            box.append(label("Searching…", "hint"))
+            return
+        if err:
+            box.append(label("Can't search right now. Check your connection.", "hint"))
+            return
+        self.results = list(found)
+        if text:
+            box.append(label("RESULTS", "cardtitle"))
+        for p in found:
+            btn = Gtk.Button(focusable=False)
+            btn.add_css_class("place")
+            btn.set_child(place_text(p))
+            btn.connect("clicked", lambda _b, place=p: self.add_place(place))
+            box.append(btn)
+        if text and not found:
+            box.append(label(f"No places found for “{text}”.", "hint"))
+        if text and not deep:
+            more = Gtk.Button(label="Search more places", focusable=False)
+            more.add_css_class("more-search")
+            more.connect("clicked", lambda _b: self.on_search(deep=True))
+            box.append(more)
+
+    # ---- changing places and units ----------------------------------------------------
+    def add_place(self, place):
+        places = self.cfg["places"]
+        same = [i for i, p in enumerate(places)
+                if abs(p["lat"] - place["lat"]) < 0.05 and abs(p["lon"] - place["lon"]) < 0.05]
+        if same:
+            self.cfg["selected"] = same[0]
+        else:
+            places.append(place)
+            self.cfg["selected"] = len(places) - 1
+        wd.save_config(self.cfg)
+        self.search.get_root().set_focus(None)
+        self.show_page("weather")
+        self.load_selected()
+
+    def select(self, n):
+        self.cfg["selected"] = n
+        wd.save_config(self.cfg)
+        self.show_page("weather")
+        self.load_selected()
+
+    def remove(self, n):
+        del self.cfg["places"][n]
+        self.cfg["selected"] = min(self.cfg["selected"], max(0, len(self.cfg["places"]) - 1))
+        wd.save_config(self.cfg)
+        self.model = None
+        self.fill_places()
+        self.back.set_visible(bool(self.cfg["places"]))
+        if self.cfg["places"]:
+            self.load_selected()
+
+    def toggle_units(self):
+        self.cfg["imperial"] = not self.cfg["imperial"]
+        self.units = wd.Units(self.cfg["imperial"])
+        wd.save_config(self.cfg)
+        self.update_header()
+        self.render()
+
+    # ---- fetching -------------------------------------------------------------------
+    def load_selected(self):
+        """Show what was saved for this place at once, then ask for fresh data."""
+        place = self.place()
+        self.model, self.error = None, None
+        cached = wd.load_cache(place) if place else None
+        if cached:
+            try:
+                self.model, self.fetched = wd.build(cached["raw"]), cached["fetched"]
+            except (KeyError, ValueError, TypeError):
+                self.model = None
+        self.update_header()
+        self.render()
+        self.scroller.get_vadjustment().set_value(0)       # a new place starts at the top
+        self.refresh(force=self.model is None or time.time() - self.fetched > STALE_AFTER)
+
+    def refresh(self, force=False):
+        place = self.place()
+        if not place or self.loading or not force:
+            return
+        self.loading = True
+        self.refresh_btn.set_sensitive(False)
+        if self.model is None:
+            self.render()
+
+        def work():
+            try:
+                raw, err = wd.fetch_forecast(place["lat"], place["lon"]), None
+            except Exception as exc:
+                raw, err = None, str(exc) or "offline"
+            GLib.idle_add(self.fetched_cb, place, raw, err)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def fetched_cb(self, place, raw, err):
+        self.loading = False
+        self.refresh_btn.set_sensitive(True)
+        if place is not self.place():       # switched places meanwhile
+            return GLib.SOURCE_REMOVE
+        if raw is not None:
+            try:
+                self.model, self.error, self.fetched = wd.build(raw), None, time.time()
+                wd.save_cache(place, raw, self.fetched)
+            except (KeyError, ValueError, TypeError):
+                self.error = "unreadable answer"
+        else:
+            self.error = err
+        if self.model is None:
+            self.error = "Can't load the weather. Check your connection."
+        self.render()
+        return GLib.SOURCE_REMOVE
+
+    def on_visible(self):
+        if self.place() and self.stack.get_visible_child_name() == "weather":
+            self.refresh(force=time.time() - self.fetched > STALE_AFTER)
+
+
+def rounded(cr, x, y, w, h, r):
+    cr.new_sub_path()
+    cr.arc(x + w - r, y + r, r, -1.5708, 0)
+    cr.arc(x + w - r, y + h - r, r, 0, 1.5708)
+    cr.arc(x + r, y + h - r, r, 1.5708, 3.1416)
+    cr.arc(x + r, y + r, r, 3.1416, 4.7124)
+    cr.close_path()
+
+
+def uv_words(uv):
+    return ("Low", "Moderate", "High", "Very high", "Extreme")[
+        0 if uv < 3 else 1 if uv < 6 else 2 if uv < 8 else 3 if uv < 11 else 4]
+
+
+def place_text(p):
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, halign=Gtk.Align.START)
+    box.append(label(p["name"], "place-name", ellipsize=Pango.EllipsizeMode.END))
+    if p.get("region"):
+        box.append(label(p["region"], "place-region", ellipsize=Pango.EllipsizeMode.END))
+    return box
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        # Scriptable: gapplication action org.vegas.Weather places|weather|units|refresh
+        for name, fn in (("places", lambda w: w.show_page("places")),
+                         ("weather", lambda w: w.show_page("weather")),
+                         ("units", lambda w: w.toggle_units()),
+                         ("refresh", lambda w: w.refresh(force=True))):
+            action = Gio.SimpleAction.new(name, None)
+            action.connect("activate", lambda _a, _p, f=fn: f(self.props.active_window))
+            self.add_action(action)
+        pick = Gio.SimpleAction.new("pick", GLib.VariantType.new("i"))
+        pick.connect("activate", lambda _a, p: self.props.active_window.add_place(
+            self.props.active_window.results[p.get_int32()]))
+        self.add_action(pick)
+        search = Gio.SimpleAction.new("search", GLib.VariantType.new("s"))
+        search.connect("activate", lambda _a, p: self.run_search(p.get_string()))
+        self.add_action(search)
+
+    def run_search(self, text):
+        win = self.props.active_window
+        win.show_page("places")
+        win.search.set_text(text)
+        win.on_search(deep=True)
+
+    def do_activate(self):
+        win = self.props.active_window
+        if win is None:
+            win = Window(self)
+        else:
+            win.on_visible()
+        win.present()
+
+
+if __name__ == "__main__":
+    App().run(sys.argv[:1])

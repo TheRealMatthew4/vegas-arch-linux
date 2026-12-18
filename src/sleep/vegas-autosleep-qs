@@ -1,0 +1,5 @@
+#!/bin/sh
+# Quick Settings "Auto Sleep" switch: vegas-autosleep-qs [is-on]; swaync passes SWAYNC_TOGGLE_STATE
+f=$HOME/.config/vegas-autosleep-off
+if [ "$1" = is-on ]; then [ -e "$f" ] && echo false || echo true; exit 0; fi
+if [ "${SWAYNC_TOGGLE_STATE:-true}" = true ]; then rm -f "$f"; else touch "$f"; fi

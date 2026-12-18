@@ -1,0 +1,25 @@
+#!/bin/bash
+# Terminal on the PC over Tailscale. Keeps retrying while the internet is down.
+export LANG=C.UTF-8 LC_CTYPE=C.UTF-8
+PC=${PC_HOST:?set PC_HOST to user@address of your computer}
+SESSION=claude2
+mark=$(mktemp -u /tmp/vegas-pc-terminal.XXXXXX)
+trap 'rm -f "$mark"' EXIT
+# Tailscale SSH sometimes asks for approval with a link: open it in the browser, once.
+watch_login() {
+    local line url
+    while IFS= read -r line; do
+        printf '%s\n' "$line" >&2
+        url=$(grep -o 'https://login.tailscale.com/a/[A-Za-z0-9]*' <<<"$line") || continue
+        [ -e "$mark" ] && continue
+        : > "$mark"
+        xdg-open "$url" >/dev/null 2>&1 &
+    done
+}
+while :; do
+    echo "Connecting to your PC..."
+    ssh -t -o ConnectTimeout=10 -o ServerAliveInterval=5 -o ServerAliveCountMax=3 \
+        "$PC" "tmux new-session -A -s $SESSION" 2> >(watch_login) && break
+    echo "Not connected. Trying again in 5 seconds (close this window to stop)."
+    sleep 5
+done

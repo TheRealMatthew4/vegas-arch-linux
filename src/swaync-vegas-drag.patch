@@ -1,0 +1,202 @@
+diff --git a/data/ui/control_center.blp b/data/ui/control_center.blp
+index 02064cd..c0c1220 100644
+--- a/data/ui/control_center.blp
++++ b/data/ui/control_center.blp
+@@ -3,9 +3,6 @@ using Gtk 4.0;
+ template $SwayNotificationCenterControlCenter: ApplicationWindow {
+   name: "control-center-window";
+ 
+-  styles [
+-    "blank-window",
+-  ]
+ 
+   ScrolledWindow window {
+     hscrollbar-policy: never;
+diff --git a/src/controlCenter/controlCenter.vala b/src/controlCenter/controlCenter.vala
+index b42daa3..94af4b3 100644
+--- a/src/controlCenter/controlCenter.vala
++++ b/src/controlCenter/controlCenter.vala
+@@ -18,8 +18,16 @@ namespace SwayNotificationCenter {
+ 
+         private string ?monitor_name = null;
+ 
++        /* Vegas: how much of the panel is pulled out (0..1) */
++        private double reveal = 1.0;
++        /* Finger height as a fraction of the screen while dragging, else -1 */
++        private double finger = -1.0;
++        private uint anim_id = 0;
++
+         public ControlCenter () {
+             Object (css_name: "blankwindow");
++            // Stay see-through: the dim behind the panel is drawn in snapshot()
++            remove_css_class ("background");
+ 
+             widgets = new List<unowned Widgets.BaseWidget> ();
+             widgets.append (notifications_widget);
+@@ -84,7 +92,7 @@ namespace SwayNotificationCenter {
+                 }
+                 blank_window_down = false;
+                 if (blank_window_in) {
+-                    set_visibility (false);
++                    animate_to (0.0);
+                 }
+ 
+                 if (blank_window_gesture.get_current_sequence () == null) {
+@@ -367,9 +375,90 @@ namespace SwayNotificationCenter {
+         }
+ 
+         public bool toggle_visibility () {
+-            var cc_visibility = !this.visible;
+-            set_visibility (cc_visibility);
+-            return cc_visibility;
++            if (this.visible) {
++                animate_to (0.0);
++                return false;
++            }
++            set_visibility (true);
++            return true;
++        }
++
++        private void stop_anim () {
++            if (anim_id != 0) {
++                remove_tick_callback (anim_id);
++                anim_id = 0;
++            }
++        }
++
++        /** Eases the panel to fully open (1) or closed (0), hiding it when closed */
++        private void animate_to (double target) {
++            stop_anim ();
++            finger = -1.0;
++            double from = reveal;
++            int64 start = -1;
++            anim_id = add_tick_callback ((widget, clock) => {
++                if (start < 0) {
++                    start = clock.get_frame_time ();
++                }
++                double t = double.min ((clock.get_frame_time () - start) / 220000.0, 1.0);
++                reveal = from + (target - from) * (1.0 - Math.pow (1.0 - t, 3));
++                queue_draw ();
++                if (t < 1.0) {
++                    return Source.CONTINUE;
++                }
++                anim_id = 0;
++                if (target == 0.0) {
++                    // Hide outside of the frame callback, as hiding unrealizes the window
++                    Idle.add (() => {
++                        if (anim_id == 0 && finger < 0 && reveal == 0.0) {
++                            set_visibility (false);
++                        }
++                        return Source.REMOVE;
++                    });
++                }
++                return Source.REMOVE;
++            });
++        }
++
++        /** Locks the panel's bottom edge to a finger at height y (0..1 of the screen) */
++        public void drag (double y) {
++            stop_anim ();
++            if (!this.visible) {
++                reveal = 0.0;
++                finger = y.clamp (0.0, 1.0);
++                set_visibility (true);
++            }
++            finger = y.clamp (0.0, 1.0);
++            queue_draw ();
++        }
++
++        public void drag_end (bool open) {
++            if (this.visible) {
++                animate_to (open ? 1.0 : 0.0);
++            }
++        }
++
++        protected override void snapshot (Gtk.Snapshot snapshot) {
++            int width = get_width ();
++            int height = get_height ();
++            int top = ConfigModel.instance.control_center_margin_top;
++            int panel = window.get_height ();
++            if (finger >= 0 && panel > 0) {
++                reveal = ((finger * height - top) / panel).clamp (0.0, 1.0);
++            }
++
++            Gdk.RGBA dim = Gdk.RGBA () {
++                red = 0, green = 0, blue = 0, alpha = (float) (0.55 * reveal),
++            };
++            snapshot.append_color (dim, Graphene.Rect ().init (0, 0, width, height));
++
++            /* Clip at the top margin so the panel slides out from under the top bar */
++            snapshot.push_clip (Graphene.Rect ().init (0, top, width, height - top));
++            snapshot.save ();
++            snapshot.translate (Graphene.Point ().init (0, (float) ((reveal - 1.0) * panel)));
++            base.snapshot (snapshot);
++            snapshot.restore ();
++            snapshot.pop ();
+         }
+ 
+         public void set_visibility (bool visibility) {
+@@ -379,9 +468,19 @@ namespace SwayNotificationCenter {
+             // Destroy the wl_surface to get a new "enter-monitor" signal and
+             // fixes issues where keyboard shortcuts stop working after clearing
+             // all notifications.
++            stop_anim ();
+             ((Gtk.Widget) this).unrealize ();
+ 
++            bool dragging = finger >= 0;
++            reveal = visibility ? 0.0 : 1.0;
++            if (!visibility) {
++                finger = -1.0;
++            }
++
+             this.set_visible (visibility);
++            if (visibility && !dragging) {
++                animate_to (1.0);
++            }
+ 
+             // Updates all widgets on visibility change
+             foreach (var widget in widgets) {
+diff --git a/src/functions.vala b/src/functions.vala
+index 11571e6..bf266f8 100644
+--- a/src/functions.vala
++++ b/src/functions.vala
+@@ -297,6 +297,16 @@ namespace SwayNotificationCenter {
+             msg = "";
+             try {
+                 string[] spawn_env = Environ.get ();
++                // Vegas: the panel itself runs on the GPU; what it launches must not inherit that setup
++                if (Environment.get_variable ("VEGAS_GPU") != null) {
++                    string[] gpu_vars = {
++                        "VEGAS_GPU", "LD_LIBRARY_PATH", "LD_PRELOAD", "HYBRIS_LD_LIBRARY_PATH", "EGL_PLATFORM",
++                    };
++                    foreach (string name in gpu_vars) {
++                        spawn_env = Environ.unset_variable (spawn_env, name);
++                    }
++                    spawn_env = Environ.set_variable (spawn_env, "GSK_RENDERER", "cairo");
++                }
+                 // Export env variables
+                 foreach (string additions in env_additions) {
+                     spawn_env += additions;
+diff --git a/src/swayncDaemon/swayncDaemon.vala b/src/swayncDaemon/swayncDaemon.vala
+index ac215e7..aff9517 100644
+--- a/src/swayncDaemon/swayncDaemon.vala
++++ b/src/swayncDaemon/swayncDaemon.vala
+@@ -120,6 +120,18 @@ namespace SwayNotificationCenter {
+         }
+ 
+         /** Sets the visibility of the Control Center */
++        public void drag (double y) throws DBusError, IOError {
++            if (!control_center.get_visibility ()) {
++                control_center.drag (y);
++                set_visibility (true);
++            }
++            control_center.drag (y);
++        }
++
++        public void drag_end (bool open) throws DBusError, IOError {
++            control_center.drag_end (open);
++        }
++
+         public void set_visibility (bool visibility) throws DBusError, IOError {
+             control_center.set_visibility (visibility);
+             if (visibility) {

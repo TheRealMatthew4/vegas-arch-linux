@@ -1,0 +1,1 @@
+cmd_$HOME/vegas-arch-linux/src/sleep/btif-delay/vegas_btif_delay.mod := printf '%s\n'   vegas_btif_delay.o | awk '!x[$$0]++ { print("$HOME/vegas-arch-linux/src/sleep/btif-delay/"$$0) }' > $HOME/vegas-arch-linux/src/sleep/btif-delay/vegas_btif_delay.mod

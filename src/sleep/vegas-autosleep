@@ -1,0 +1,74 @@
+#!/usr/bin/python3
+"""vegas-autosleep: suspend the phone once the screen has been off for two minutes.
+
+It stays awake while charging, while audio is playing or being recorded, when the Auto Sleep
+switch in Quick Settings is off, or while /run/vegas-nosleep exists (for work over SSH).
+VEGAS_SLEEP_DELAY (seconds) and VEGAS_SLEEP_ALARM (wake again after, for testing) override.
+"""
+import os
+import subprocess
+import time
+
+DELAY = int(os.environ.get("VEGAS_SLEEP_DELAY", "120"))
+ALARM = os.environ.get("VEGAS_SLEEP_ALARM", "")
+POLL = 5
+OFF_FLAG = "/home/alarm/.config/vegas-autosleep-off"
+AS_USER = ["runuser", "-u", "alarm", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000", "LC_ALL=C"]
+
+
+def read(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def audio_active():
+    """True if anything is playing or recording through PipeWire (paused streams do not count)."""
+    for kind in ("sink-inputs", "source-outputs"):
+        try:
+            out = subprocess.run(AS_USER + ["pactl", "list", kind], capture_output=True,
+                                 text=True, timeout=10).stdout
+        except subprocess.TimeoutExpired:
+            return True
+        if "Corked: no" in out:
+            return True
+    return False
+
+
+def reason_to_stay_awake():
+    if os.path.exists(OFF_FLAG):
+        return "switched off"
+    if os.path.exists("/run/vegas-nosleep"):
+        return "/run/vegas-nosleep"
+    if read("/run/vegas-screen/state") != "off":
+        return "screen on"
+    if read("/sys/class/power_supply/battery/status") != "Discharging":
+        return "charging"
+    if audio_active():
+        return "audio"
+    return None
+
+
+def main():
+    since = None
+    while True:
+        time.sleep(POLL)
+        if reason_to_stay_awake():
+            since = None
+            continue
+        now = time.monotonic()
+        since = since or now
+        if now - since < DELAY:
+            continue
+        print("going to sleep", flush=True)
+        before = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+        rc = subprocess.run(["/usr/local/sbin/vegas-sleep"] + ([ALARM] if ALARM else [])).returncode
+        slept = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic() - before
+        print(f"awake again: slept {slept:.0f} s, result {rc}", flush=True)
+        since = None
+
+
+if __name__ == "__main__":
+    main()
