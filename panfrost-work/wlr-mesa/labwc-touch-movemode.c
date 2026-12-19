@@ -110,6 +110,19 @@ static void mm_flag(void)
 	else unlink(path);
 }
 static void mm_ov_all(void);
+static int32_t mm_sw[10];
+static int mm_nsw;
+static struct wlr_scene_rect *mm_black;
+static bool mm_swallowed(int32_t id, bool remove)
+{
+	for (int i = 0; i < mm_nsw; i++) {
+		if (mm_sw[i] == id) {
+			if (remove) mm_sw[i] = mm_sw[--mm_nsw];
+			return true;
+		}
+	}
+	return false;
+}
 static int mm_timer_cb(void *d);
 static struct wl_event_source *mm_timer;
 void move_mode_toggle(void);
@@ -118,6 +131,16 @@ void move_mode_toggle(void)
 	mm_on = !mm_on;
 	mm.active = false;
 	mm_flag();
+	mm_nsw = 0;
+	if (mm_black) { wlr_scene_node_destroy(&mm_black->node); mm_black = NULL; }
+	if (mm_on) {
+		static const float blk[4] = {0, 0, 0, 1};
+		struct wlr_box box;
+		wlr_output_layout_get_box(server.output_layout, NULL, &box);
+		mm_black = lab_wlr_scene_rect_create(server.workspace_tree, box.width, box.height, blk);
+		wlr_scene_node_set_position(&mm_black->node, box.x, box.y);
+		wlr_scene_node_lower_to_bottom(&mm_black->node);
+	}
 	mm_ov_all();
 	if (mm_on) {
 		if (!mm_timer) mm_timer = wl_event_loop_add_timer(server.wl_event_loop, mm_timer_cb, NULL);
@@ -225,9 +248,13 @@ static bool mm_down(struct seat *seat, struct wlr_touch_down_event *ev)
 	double lx, ly, xo, yo;
 	wlr_cursor_absolute_to_layout_coords(seat->cursor, &ev->touch->base, ev->x, ev->y, &lx, &ly);
 	struct wlr_surface *surf = touch_get_coords(seat, ev->touch, ev->x, ev->y, &xo, &yo);
-	if (!surf) return false;
-	struct view *v = view_from_wlr_surface(surf);
-	if (!v) return false;
+	struct view *v = surf ? view_from_wlr_surface(surf) : NULL;
+	if (!v) {
+		struct wlr_layer_surface_v1 *ls = surf ? wlr_layer_surface_v1_try_from_wlr_surface(surf) : NULL;
+		if (ls && ls->namespace && !strcmp(ls->namespace, "waybar")) return false;
+		if (mm_nsw < 10) mm_sw[mm_nsw++] = ev->touch_id;
+		return true; /* home screen, edge-swipe catchers, quick menu: ignored in move mode */
+	}
 	view_move_to_front(v); /* raise only: focusing would pop up the on-screen keyboard */
 	if (mm_pin_hit(v, lx, ly)) {
 		view_toggle_always_on_top(v);
@@ -245,6 +272,7 @@ static bool mm_down(struct seat *seat, struct wlr_touch_down_event *ev)
 }
 static bool mm_motion(struct seat *seat, struct wlr_touch_motion_event *ev)
 {
+	if (mm_swallowed(ev->touch_id, false)) return true;
 	if (!mm.active || ev->touch_id != mm.id) return false;
 	double lx, ly;
 	wlr_cursor_absolute_to_layout_coords(seat->cursor, &ev->touch->base, ev->x, ev->y, &lx, &ly);
@@ -287,6 +315,7 @@ static bool mm_motion(struct seat *seat, struct wlr_touch_motion_event *ev)
 }
 static bool mm_up(struct wlr_touch_up_event *ev)
 {
+	if (mm_swallowed(ev->touch_id, true)) return true;
 	if (!mm.active || ev->touch_id != mm.id) return false;
 	struct view *v = mm.view;
 	mm.active = false;
