@@ -1,0 +1,981 @@
+#!/usr/bin/python3
+"""vegas-files: a touch file browser in the colours of the top and bottom bars.
+
+Tap a folder to open it, tap a file to open it with its default app, long-press anything to start
+selecting. Selecting brings up Copy, Cut, Delete and Rename; after Copy or Cut a Paste bar follows
+you from folder to folder. Deleting sends things to the trash (the trash itself deletes for good).
+Everything is a big target, with no hover, no right click and no tiny handles.
+
+Test aids: VEGAS_FILES_START=/some/dir, VEGAS_FILES_SHOT=/tmp/x.png (save the window after a
+moment and quit), VEGAS_FILES_SIZE=WxH.
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
+
+APP_ID = "org.vegas.Files"
+HOME = os.path.expanduser("~")
+TRASH = os.path.join(GLib.get_user_data_dir(), "Trash", "files")
+CONFIG = os.path.join(GLib.get_user_config_dir(), "vegas-files.json")
+THUMB = 168
+
+CSS = """
+window.vegas-files { background-color: #0d1119; color: #eef2f8; }
+window.vegas-files headerbar { background: #0d1119; color: #eef2f8; min-height: 36px; border: none; box-shadow: none; }
+.bar-btn { background: rgba(255, 255, 255, 0.09); border: none; box-shadow: none; border-radius: 16px; min-height: 52px; min-width: 52px; padding: 0 12px; color: #eef2f8; font-weight: 600; }
+.bar-btn:active { background: rgba(255, 255, 255, 0.2); }
+.bar-btn.on { background: rgba(88, 166, 255, 0.3); color: #b8dbff; }
+.crumb { background: none; border: none; box-shadow: none; border-radius: 14px; min-height: 52px; padding: 0 12px; color: rgba(238, 242, 248, 0.65); font-size: 17px; }
+.crumb:active { background: rgba(255, 255, 255, 0.14); }
+.crumb.here { color: #ffffff; font-weight: 700; }
+.row { background: none; border-radius: 18px; padding: 6px 10px; min-height: 68px; }
+.row:active, .row.picked { background: rgba(88, 166, 255, 0.22); }
+.cell { background: rgba(255, 255, 255, 0.05); border-radius: 20px; padding: 8px; }
+.cell:active, .cell.picked { background: rgba(88, 166, 255, 0.25); }
+.name { font-size: 17px; font-weight: 600; }
+.sub { font-size: 13px; color: rgba(238, 242, 248, 0.55); }
+.folder-icon { color: #6cb4ff; }
+.file-icon { color: rgba(238, 242, 248, 0.7); }
+.tick { color: #58a6ff; }
+.untick { color: rgba(238, 242, 248, 0.35); }
+.thumb { border-radius: 12px; }
+.place { background: rgba(255, 255, 255, 0.07); border: none; border-radius: 22px; padding: 14px; min-height: 108px; color: #eef2f8; }
+.place:active { background: rgba(88, 166, 255, 0.25); }
+.place-name { font-size: 17px; font-weight: 700; }
+.pill { background: rgba(88, 166, 255, 0.3); color: #b8dbff; border-radius: 999px; padding: 4px 14px; font-weight: 600; }
+.actions { background: rgba(255, 255, 255, 0.07); border-radius: 24px; padding: 8px; }
+.act { background: none; border: none; box-shadow: none; border-radius: 18px; min-height: 64px; min-width: 64px; color: #eef2f8; font-size: 12px; }
+.act:active { background: rgba(255, 255, 255, 0.16); }
+.act.danger { color: #ff9a9a; }
+.act.go { background: rgba(88, 166, 255, 0.3); color: #b8dbff; font-weight: 700; font-size: 16px; padding: 0 22px; }
+.banner { background: rgba(88, 166, 255, 0.18); color: #b8dbff; border-radius: 16px; padding: 12px 16px; font-weight: 600; }
+.banner.bad { background: rgba(255, 100, 100, 0.2); color: #ffb3b3; }
+.scrim { background: rgba(0, 0, 0, 0.55); }
+.card { background: #1a2130; border-radius: 26px; padding: 22px; }
+.card-title { font-size: 21px; font-weight: 700; }
+.card-text { font-size: 16px; color: rgba(238, 242, 248, 0.75); }
+.choice { background: rgba(255, 255, 255, 0.08); border: none; border-radius: 18px; min-height: 60px; color: #eef2f8; font-size: 17px; font-weight: 600; }
+.choice:active { background: rgba(255, 255, 255, 0.2); }
+.choice.danger { background: #d9363e; color: #ffffff; }
+.choice.go { background: rgba(88, 166, 255, 0.35); color: #d7ebff; }
+.choice.sel { background: rgba(88, 166, 255, 0.3); color: #b8dbff; }
+entry { background: rgba(255, 255, 255, 0.08); border: none; border-radius: 16px; min-height: 56px; color: #eef2f8; font-size: 18px; padding: 0 14px; }
+.empty { font-size: 18px; color: rgba(238, 242, 248, 0.45); }
+scrollbar slider { min-width: 6px; }
+levelbar block.filled { background: #58a6ff; border-radius: 4px; }
+levelbar block { min-height: 8px; border-radius: 4px; }
+listview, gridview, scrolledwindow, viewport { background: transparent; }
+listview > row, gridview > child { background: none; padding: 0; }
+"""
+
+SORTS = (("name", "Name"), ("date", "Newest"), ("size", "Largest"))
+
+
+# ------------------------------------------------------------------ helpers
+def human(n):
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1000 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1000.0
+
+
+def ago(t):
+    d = time.time() - t
+    if d < 90:
+        return "just now"
+    if d < 3600:
+        return f"{int(d // 60)} min ago"
+    if d < 86400:
+        return time.strftime("today %-I:%M %p", time.localtime(t))
+    if d < 172800:
+        return time.strftime("yesterday %-I:%M %p", time.localtime(t))
+    if d < 86400 * 300:
+        return time.strftime("%b %-d", time.localtime(t))
+    return time.strftime("%b %-d, %Y", time.localtime(t))
+
+
+def unique(folder, name):
+    """name, or 'name (2)' etc. if that is taken."""
+    path = os.path.join(folder, name)
+    if not os.path.lexists(path):
+        return path
+    stem, ext = os.path.splitext(name)
+    if name.startswith(".") and not ext:
+        stem, ext = name, ""
+    i = 2
+    while True:
+        path = os.path.join(folder, f"{stem} ({i}){ext}")
+        if not os.path.lexists(path):
+            return path
+        i += 1
+
+
+def label(text, css=None, **kw):
+    w = Gtk.Label(label=text, **kw)
+    if css:
+        for c in css.split():
+            w.add_css_class(c)
+    return w
+
+
+def icon(name, size=24, css=None):
+    img = Gtk.Image.new_from_icon_name(name)
+    img.set_pixel_size(size)
+    if css:
+        img.add_css_class(css)
+    return img
+
+
+def button(content, css="bar-btn", action=None, **kw):
+    b = Gtk.Button(**kw)
+    for c in css.split():
+        b.add_css_class(c)
+    if isinstance(content, Gtk.Widget):
+        b.set_child(content)
+    elif content.endswith("-symbolic"):
+        b.set_child(icon(content, 24))
+    else:
+        b.set_label(content)
+    if action:
+        b.connect("clicked", lambda _b: action())
+    return b
+
+
+def load_config():
+    try:
+        with open(CONFIG) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        with open(CONFIG, "w") as f:
+            json.dump(cfg, f)
+    except OSError:
+        pass
+
+
+class Item(GObject.Object):
+    def __init__(self, path, name, is_dir, size, mtime, ctype):
+        super().__init__()
+        self.path, self.name, self.is_dir = path, name, is_dir
+        self.size, self.mtime, self.ctype = size, mtime, ctype
+        self.texture = None
+        self.rows = set()              # rows currently showing this item
+
+    @property
+    def is_image(self):
+        return self.ctype.startswith("image/") and not self.ctype.endswith(("svg+xml", "x-icon"))
+
+    def subtitle(self):
+        return f"{'Folder' if self.is_dir else human(self.size)}  ·  {ago(self.mtime)}"
+
+
+# ------------------------------------------------------------------ file jobs
+class Job(threading.Thread):
+    """Copy, move or delete in the background; progress is read by the window's timer."""
+
+    def __init__(self, kind, paths, dest=None):
+        super().__init__(daemon=True)
+        self.kind, self.paths, self.dest = kind, paths, dest
+        self.done_n, self.total, self.error, self.finished = 0, len(paths), None, False
+        self.current = ""
+
+    def run(self):
+        try:
+            for p in self.paths:
+                self.current = os.path.basename(p)
+                if self.kind == "delete":
+                    self.delete(p)
+                else:
+                    target = unique(self.dest, os.path.basename(p))
+                    if os.path.isdir(p) and not os.path.islink(p):
+                        if self.kind == "move" and os.path.commonpath([p, target]) == p:
+                            raise OSError("Can't move a folder into itself")
+                        if self.kind == "copy" and os.path.commonpath([p, target]) == p:
+                            raise OSError("Can't copy a folder into itself")
+                    if self.kind == "move":
+                        shutil.move(p, target)
+                    elif os.path.isdir(p) and not os.path.islink(p):
+                        shutil.copytree(p, target, symlinks=True)
+                    else:
+                        shutil.copy2(p, target, follow_symlinks=False)
+                self.done_n += 1
+        except (OSError, shutil.Error, GLib.Error, ValueError) as e:
+            self.error = str(e).split("] ")[-1][:120] or "Something went wrong"
+        self.finished = True
+
+    def delete(self, p):
+        if os.path.commonpath([p, TRASH]) == TRASH:               # already in the trash: gone for good
+            shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)
+            info = os.path.join(os.path.dirname(TRASH), "info", os.path.basename(p) + ".trashinfo")
+            if os.path.exists(info):
+                os.remove(info)
+        else:
+            os.makedirs(TRASH, exist_ok=True)
+            info_dir = os.path.join(os.path.dirname(TRASH), "info")
+            os.makedirs(info_dir, exist_ok=True)
+            target = unique(TRASH, os.path.basename(p))
+            with open(os.path.join(info_dir, os.path.basename(target) + ".trashinfo"), "w") as f:
+                f.write("[Trash Info]\nPath=%s\nDeletionDate=%s\n" % (
+                    GLib.uri_escape_string(os.path.abspath(p), "/", False), time.strftime("%Y-%m-%dT%H:%M:%S")))
+            shutil.move(p, target)
+
+
+# ------------------------------------------------------------------ the window
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Files")
+        self.add_css_class("vegas-files")
+        size = os.environ.get("VEGAS_FILES_SIZE", "540x1000")
+        self.set_default_size(*[int(v) for v in size.split("x")])
+        cfg = load_config()
+        self.grid_mode = cfg.get("grid", False)
+        self.sort = cfg.get("sort", "name")
+        self.hidden = cfg.get("hidden", False)
+        self.path = None                    # None = the Places start screen
+        self.history = []
+        self.items = []
+        self.selected = set()
+        self.clip = ([], "copy")            # paths, "copy" or "cut"
+        self.job = None
+        self.pool = ThreadPoolExecutor(2)
+        self.load_id = 0
+        self.mon = None
+        self.scroll_at = {}
+
+        self.set_titlebar(Gtk.HeaderBar())
+        self.overlay = Gtk.Overlay()
+        self.set_child(self.overlay)
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        for side in ("start", "end", "bottom"):
+            getattr(root, f"set_margin_{side}")(12)
+        self.overlay.set_child(root)
+
+        # top bar: home, up, the path, view, menu
+        top = Gtk.Box(spacing=8)
+        self.home_btn = button("go-home-symbolic", action=lambda: self.go(None))
+        self.up_btn = button("go-up-symbolic", action=self.up)
+        top.append(self.home_btn)
+        top.append(self.up_btn)
+        self.crumbs = Gtk.Box(spacing=2)
+        self.crumb_scroll = Gtk.ScrolledWindow(hexpand=True, vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                               hscrollbar_policy=Gtk.PolicyType.EXTERNAL)
+        self.crumb_scroll.set_child(self.crumbs)
+        top.append(self.crumb_scroll)
+        self.view_btn = button("view-grid-symbolic", action=self.toggle_view)
+        self.menu_btn = button("view-more-symbolic", action=self.show_menu)
+        top.append(self.view_btn)
+        top.append(self.menu_btn)
+        root.append(top)
+
+        self.banner = label("", "banner", xalign=0, wrap=True)
+        self.banner.set_visible(False)
+        root.append(self.banner)
+
+        self.stack = Gtk.Stack(vexpand=True, transition_type=Gtk.StackTransitionType.CROSSFADE)
+        root.append(self.stack)
+        self.stack.add_named(self.build_places(), "places")
+
+        self.store = Gio.ListStore(item_type=Item)
+        self.list_view = Gtk.ListView(model=Gtk.NoSelection(model=self.store), factory=self.factory(False))
+        self.grid_view = Gtk.GridView(model=Gtk.NoSelection(model=self.store), factory=self.factory(True),
+                                      min_columns=2, max_columns=6)
+        self.scroller = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.empty = label("This folder is empty", "empty", valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER,
+                           vexpand=True)
+        folder_page = Gtk.Overlay()
+        folder_page.set_child(self.scroller)
+        folder_page.add_overlay(self.empty)
+        self.stack.add_named(folder_page, "folder")
+
+        # bottom: selection actions, or the paste bar
+        self.bottom = Gtk.Box(spacing=4, halign=Gtk.Align.FILL)
+        self.bottom.add_css_class("actions")
+        self.bottom.set_visible(False)
+        root.append(self.bottom)
+
+        self.dialog = None
+        self.connect("close-request", lambda _w: False)
+        GLib.timeout_add(150, self.tick)
+        start = os.environ.get("VEGAS_FILES_START")
+        self.go(start if start else None, push=False)
+        self.apply_view()
+        pre = os.environ.get("VEGAS_FILES_PRE")
+        if pre:
+            GLib.timeout_add(700, self.pre_run, pre)
+
+    def pre_run(self, pre):
+        """Test aid: 'sel a,b' selects by name, 'clip copy|cut' sets the clipboard from the selection,
+        'go PATH', 'dlg rename|delete|menu|new'."""
+        for step in pre.split(";"):
+            op, _, arg = step.strip().partition(" ")
+            if op == "sel":
+                self.selected = {i.path for i in self.items if i.name in arg.split(",")}
+                self.repaint_all()
+                self.update_bottom()
+            elif op == "clip":
+                self.set_clip(arg)
+            elif op == "go":
+                self.go(arg)
+            elif op == "dlg":
+                {"rename": self.rename, "delete": self.confirm_delete, "menu": self.show_menu,
+                 "new": self.new_folder}[arg]()
+        return False
+
+    # ---- the Places start screen
+    def build_places(self):
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        self.places_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=8)
+        scroll.set_child(self.places_box)
+        return scroll
+
+    def fill_places(self):
+        box = self.places_box
+        while (c := box.get_first_child()):
+            box.remove(c)
+        box.append(label("Places", "name", xalign=0, margin_start=6, margin_bottom=2))
+        grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, min_children_per_line=2, max_children_per_line=3,
+                           row_spacing=10, column_spacing=10, homogeneous=True)
+        places = [("Home", "user-home-symbolic", HOME)]
+        for nm, ic, sub in (("Downloads", "folder-download-symbolic", "Downloads"),
+                            ("Pictures", "folder-pictures-symbolic", "Pictures"),
+                            ("Documents", "folder-documents-symbolic", "Documents"),
+                            ("Recordings", "audio-input-microphone-symbolic", "Recordings"),
+                            ("Desktop", "user-desktop-symbolic", "Desktop")):
+            p = os.path.join(HOME, sub)
+            if os.path.isdir(p):
+                places.append((nm, ic, p))
+        places.append(("Trash", "user-trash-symbolic", TRASH))
+        for nm, ic, p in places:
+            grid.append(self.place_tile(nm, ic, p))
+        box.append(grid)
+        box.append(label("Storage", "name", xalign=0, margin_start=6, margin_top=14, margin_bottom=2))
+        for nm, p in self.volumes():
+            box.append(self.storage_row(nm, p))
+
+    def place_tile(self, name, ic, path):
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.START)
+        inner.append(icon(ic, 34, "folder-icon"))
+        inner.append(label(name, "place-name", xalign=0))
+        return button(inner, "place", action=lambda: self.go(path))
+
+    def volumes(self):
+        vols = [("Phone storage", "/")]
+        try:
+            with open("/proc/mounts") as f:
+                for line in f:
+                    dev, mnt = line.split()[:2]
+                    if mnt.startswith(("/run/media/", "/media/", "/mnt/")) and dev.startswith("/dev/"):
+                        vols.append((os.path.basename(mnt), mnt.replace("\\040", " ")))
+        except OSError:
+            pass
+        return vols
+
+    def storage_row(self, name, path):
+        try:
+            st = os.statvfs(path)
+            total, free = st.f_blocks * st.f_frsize, st.f_bavail * st.f_frsize
+        except OSError:
+            total = free = 0
+        inner = Gtk.Box(spacing=14)
+        inner.append(icon("drive-harddisk-symbolic", 34, "folder-icon"))
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, hexpand=True, valign=Gtk.Align.CENTER)
+        col.append(label(name, "place-name", xalign=0))
+        bar = Gtk.LevelBar(min_value=0, max_value=1, value=(1 - free / total) if total else 0)
+        col.append(bar)
+        col.append(label(f"{human(free)} free of {human(total)}" if total else "", "sub", xalign=0))
+        inner.append(col)
+        return button(inner, "place", action=lambda: self.go(path))
+
+    # ---- list and grid rows
+    def factory(self, grid):
+        f = Gtk.SignalListItemFactory()
+        f.connect("setup", self.setup_row, grid)
+        f.connect("bind", self.bind_row, grid)
+        f.connect("unbind", self.unbind_row)
+        return f
+
+    def setup_row(self, _f, li, grid):
+        if grid:
+            row = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, margin_top=5, margin_bottom=5,
+                          margin_start=5, margin_end=5)
+            row.add_css_class("cell")
+            row.holder = Gtk.Overlay(halign=Gtk.Align.CENTER)
+            row.pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+            row.pic.add_css_class("thumb")
+            row.icon = icon("text-x-generic-symbolic", 64)
+            row.stack = Gtk.Stack(hhomogeneous=True, vhomogeneous=True)
+            row.stack.set_size_request(120, 120)
+            row.stack.add_named(row.icon, "icon")
+            row.stack.add_named(row.pic, "pic")
+            row.holder.set_child(row.stack)
+            row.tick = icon("object-select-symbolic", 26, "tick")
+            row.tick.set_halign(Gtk.Align.END)
+            row.tick.set_valign(Gtk.Align.START)
+            row.holder.add_overlay(row.tick)
+            row.name = label("", "name", ellipsize=Pango.EllipsizeMode.MIDDLE, max_width_chars=14, xalign=0.5)
+            row.sub = label("", "sub", ellipsize=Pango.EllipsizeMode.END, max_width_chars=14, xalign=0.5)
+            row.append(row.holder)
+            row.append(row.name)
+            row.append(row.sub)
+        else:
+            row = Gtk.Box(spacing=12, margin_top=1, margin_bottom=1)
+            row.add_css_class("row")
+            row.pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+            row.pic.add_css_class("thumb")
+            row.icon = icon("text-x-generic-symbolic", 40)
+            row.stack = Gtk.Stack(hhomogeneous=True, vhomogeneous=True, valign=Gtk.Align.CENTER)
+            row.stack.set_size_request(52, 52)
+            row.stack.add_named(row.icon, "icon")
+            row.stack.add_named(row.pic, "pic")
+            row.holder = row.stack
+            row.append(row.holder)
+            col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, hexpand=True)
+            row.name = label("", "name", xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE)
+            row.sub = label("", "sub", xalign=0, ellipsize=Pango.EllipsizeMode.END)
+            col.append(row.name)
+            col.append(row.sub)
+            row.append(col)
+            row.tick = icon("object-select-symbolic", 28, "tick")
+            row.append(row.tick)
+        row.item, row.pressed_long, row.grid = None, False, grid
+        tap = Gtk.GestureClick()
+        tap.connect("released", lambda g, n, x, y, r=row: self.tapped(r))
+        row.add_controller(tap)
+        lp = Gtk.GestureLongPress(delay_factor=0.8)
+        lp.connect("pressed", lambda g, x, y, r=row: self.long_pressed(r, g))
+        row.add_controller(lp)
+        li.set_child(row)
+
+    def bind_row(self, _f, li, grid):
+        row, item = li.get_child(), li.get_item()
+        row.item, row.pressed_long = item, False
+        item.rows.add(row)
+        self.paint(row, item)
+
+    def unbind_row(self, _f, li):
+        row = li.get_child()
+        if row.item:
+            row.item.rows.discard(row)
+        row.item = None
+
+    def paint(self, row, item):
+        row.name.set_label(item.name)
+        row.sub.set_label(("Folder" if item.is_dir else human(item.size)) if row.grid else item.subtitle())
+        is_sel = item.path in self.selected
+        row.tick.set_visible(bool(self.selected))
+        row.tick.set_from_icon_name("object-select-symbolic" if is_sel else "radio-symbolic")
+        row.tick.remove_css_class("untick")
+        row.tick.remove_css_class("tick")
+        row.tick.add_css_class("tick" if is_sel else "untick")
+        (row.add_css_class if is_sel else row.remove_css_class)("picked")
+        # picture or icon
+        if item.texture:
+            row.pic.set_paintable(item.texture)
+            row.stack.set_visible_child_name("pic")
+        else:
+            row.stack.set_visible_child_name("icon")
+            gicon = Gio.content_type_get_symbolic_icon("inode/directory" if item.is_dir else item.ctype)
+            names = list(gicon.get_names()) if hasattr(gicon, "get_names") and item.ctype != "application/octet-stream" else []
+            row.icon.set_from_gicon(Gio.ThemedIcon.new_from_names(
+                names + ["folder-symbolic" if item.is_dir else "text-x-generic-symbolic"]))
+            for c in ("folder-icon", "file-icon"):
+                row.icon.remove_css_class(c)
+            row.icon.add_css_class("folder-icon" if item.is_dir else "file-icon")
+            if item.is_image:
+                self.pool.submit(self.make_thumb, item)
+
+    def make_thumb(self, item):
+        try:
+            pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(item.path, THUMB, THUMB, True)
+            pb = GdkPixbuf.Pixbuf.apply_embedded_orientation(pb) or pb
+        except GLib.Error:
+            return
+        GLib.idle_add(self.thumb_ready, item, pb)
+
+    def thumb_ready(self, item, pb):
+        item.texture = Gdk.Texture.new_for_pixbuf(pb)
+        for row in list(item.rows):
+            self.paint(row, item)
+        return False
+
+    def repaint_all(self):
+        for it in self.items:
+            for row in list(it.rows):
+                self.paint(row, it)
+
+    # ---- touch handling
+    def tapped(self, row):
+        item = row.item
+        if not item:
+            return
+        if row.pressed_long:
+            row.pressed_long = False
+            return
+        if self.selected:
+            self.toggle(item)
+        elif item.is_dir:
+            self.go(item.path)
+        else:
+            self.open_file(item)
+
+    def long_pressed(self, row, gesture):
+        item = row.item
+        if not item:
+            return
+        row.pressed_long = True
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self.toggle(item)
+        self.buzz()
+
+    def buzz(self):
+        try:
+            subprocess.Popen(["/usr/local/bin/vegas-notify-buzz"], stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+    def toggle(self, item):
+        if item.path in self.selected:
+            self.selected.discard(item.path)
+        else:
+            self.selected.add(item.path)
+        self.repaint_all()
+        self.update_bottom()
+
+    def open_file(self, item):
+        if not os.access(item.path, os.R_OK):
+            self.say("Can't open that file", bad=True)
+            return
+        try:
+            subprocess.Popen(["xdg-open", item.path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+            self.say(f"Opening {item.name}…")
+        except OSError:
+            self.say("No app to open that", bad=True)
+
+    # ---- navigation
+    def go(self, path, push=True):
+        if path is not None:
+            path = os.path.realpath(path) if os.path.exists(path) else path
+            if path == TRASH:
+                os.makedirs(TRASH, exist_ok=True)
+        if push and self.path != path:
+            self.scroll_at[self.path] = self.scroller.get_vadjustment().get_value()
+            self.history.append(self.path)
+        self.path = path
+        self.selected = set()
+        self.watch()
+        self.refresh_crumbs()
+        if path is None:
+            self.fill_places()
+            self.stack.set_visible_child_name("places")
+            self.update_bottom()
+        else:
+            self.stack.set_visible_child_name("folder")
+            self.load()
+
+    def up(self):
+        if self.selected:
+            self.selected = set()
+            self.repaint_all()
+            self.update_bottom()
+        elif self.path is None:
+            return
+        else:
+            parent = os.path.dirname(self.path)
+            self.go(parent if parent != self.path and self.path not in ("/",) else None)
+
+    def back(self):
+        if self.selected:
+            self.up()
+        elif self.history:
+            self.go(self.history.pop(), push=False)
+
+    def watch(self):
+        if self.mon:
+            self.mon.cancel()
+            self.mon = None
+        if self.path and os.path.isdir(self.path):
+            self.mon = Gio.File.new_for_path(self.path).monitor_directory(Gio.FileMonitorFlags.NONE, None)
+            self.mon.connect("changed", lambda *_a: self.schedule_reload())
+
+    def schedule_reload(self):
+        if getattr(self, "reload_src", 0):
+            return
+        self.reload_src = GLib.timeout_add(400, self.do_reload)
+
+    def do_reload(self):
+        self.reload_src = 0
+        if self.path:
+            self.load(keep_scroll=True)
+        return False
+
+    def refresh_crumbs(self):
+        while (c := self.crumbs.get_first_child()):
+            self.crumbs.remove(c)
+        self.up_btn.set_sensitive(self.path is not None)
+        if self.path is None:
+            self.crumbs.append(label("Files", "crumb here", valign=Gtk.Align.CENTER, margin_start=10))
+            return
+        parts, p = [], self.path
+        while True:
+            parts.append(p)
+            parent = os.path.dirname(p)
+            if parent == p or p == HOME:
+                break
+            p = parent
+        for i, p in enumerate(reversed(parts)):
+            name = "Phone" if p == "/" else "Home" if p == HOME else "Trash" if p == TRASH else os.path.basename(p)
+            if i:
+                self.crumbs.append(label("›", "sub", valign=Gtk.Align.CENTER))
+            b = button(name, "crumb here" if p == self.path else "crumb", action=lambda q=p: self.go(q))
+            self.crumbs.append(b)
+        GLib.idle_add(self.crumb_end)
+
+    def crumb_end(self):
+        adj = self.crumb_scroll.get_hadjustment()
+        adj.set_value(adj.get_upper())
+        return False
+
+    # ---- loading a folder
+    def load(self, keep_scroll=False):
+        self.load_id += 1
+        lid, path = self.load_id, self.path
+        want = self.scroll_at.get(path, 0) if not keep_scroll else self.scroller.get_vadjustment().get_value()
+        threading.Thread(target=self.scan, args=(lid, path, want), daemon=True).start()
+
+    def scan(self, lid, path, want):
+        items, err = [], None
+        try:
+            with os.scandir(path) as it:
+                for e in it:
+                    if not self.hidden and e.name.startswith("."):
+                        continue
+                    try:
+                        st = e.stat()
+                        is_dir = e.is_dir()
+                    except OSError:
+                        continue
+                    ctype = "inode/directory" if is_dir else (Gio.content_type_guess(e.name, None)[0] or "application/octet-stream")
+                    items.append(Item(e.path, e.name, is_dir, st.st_size, st.st_mtime, ctype))
+        except OSError as ex:
+            err = "Can't open this folder" if isinstance(ex, PermissionError) else "Folder not found"
+        GLib.idle_add(self.loaded, lid, path, items, err, want)
+
+    def loaded(self, lid, path, items, err, want):
+        if lid != self.load_id or path != self.path:
+            return False
+        key = {"name": lambda i: i.name.lower(), "date": lambda i: -i.mtime, "size": lambda i: -i.size}[self.sort]
+        items.sort(key=lambda i: (not i.is_dir, key(i)))
+        old = {i.path: i for i in self.items}
+        for i in items:                                   # keep thumbnails across reloads
+            if i.path in old and old[i.path].mtime == i.mtime:
+                i.texture = old[i.path].texture
+        self.items = items
+        self.selected &= {i.path for i in items}
+        self.store.splice(0, self.store.get_n_items(), items)
+        self.empty.set_visible(not items)
+        self.empty.set_label(err or ("Trash is empty" if path == TRASH else "This folder is empty"))
+        GLib.idle_add(lambda: self.scroller.get_vadjustment().set_value(want) and False)
+        self.update_bottom()
+        return False
+
+    # ---- view settings and the menu
+    def apply_view(self):
+        self.scroller.set_child(self.grid_view if self.grid_mode else self.list_view)
+        self.view_btn.set_child(icon("view-list-symbolic" if self.grid_mode else "view-grid-symbolic", 24))
+
+    def toggle_view(self):
+        self.grid_mode = not self.grid_mode
+        self.apply_view()
+        self.persist()
+
+    def persist(self):
+        save_config({"grid": self.grid_mode, "sort": self.sort, "hidden": self.hidden})
+
+    def show_menu(self):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        card.append(label("Sort by", "card-title", xalign=0))
+        row = Gtk.Box(spacing=8, homogeneous=True)
+        for key, nm in SORTS:
+            row.append(button(nm, "choice sel" if key == self.sort else "choice",
+                              action=lambda k=key: self.set_sort(k)))
+        card.append(row)
+        card.append(button("Hide hidden files" if self.hidden else "Show hidden files", "choice",
+                           action=self.toggle_hidden))
+        if self.path and self.path != TRASH:
+            card.append(button("New folder", "choice", action=self.new_folder))
+        if self.path == TRASH:
+            card.append(button("Empty the trash", "choice danger", action=self.empty_trash))
+        card.append(button("Close", "choice", action=self.close_dialog))
+        self.open_card(card)
+
+    def set_sort(self, key):
+        self.sort = key
+        self.persist()
+        self.close_dialog()
+        if self.path:
+            self.load(keep_scroll=True)
+
+    def toggle_hidden(self):
+        self.hidden = not self.hidden
+        self.persist()
+        self.close_dialog()
+        if self.path:
+            self.load(keep_scroll=True)
+
+    # ---- the bottom bar
+    def update_bottom(self):
+        b = self.bottom
+        while (c := b.get_first_child()):
+            b.remove(c)
+        n = len(self.selected)
+        if n:
+            b.set_visible(True)
+            b.append(label(f"{n} selected", "pill", valign=Gtk.Align.CENTER, margin_start=6, margin_end=6))
+            for name, ic, act, css in (("Copy", "edit-copy-symbolic", lambda: self.set_clip("copy"), "act"),
+                                       ("Cut", "edit-cut-symbolic", lambda: self.set_clip("cut"), "act"),
+                                       ("Delete", "user-trash-symbolic", self.confirm_delete, "act danger")):
+                b.append(self.action_button(name, ic, act, css))
+            if n == 1:
+                b.append(self.action_button("Rename", "document-edit-symbolic", self.rename, "act"))
+            b.append(self.action_button("All", "edit-select-all-symbolic", self.select_all, "act"))
+            b.append(Gtk.Box(hexpand=True))
+            b.append(self.action_button("Done", "window-close-symbolic", self.deselect, "act"))
+        elif self.clip[0] and self.path:
+            b.set_visible(True)
+            kind = "Move" if self.clip[1] == "cut" else "Copy"
+            b.append(label(f"{len(self.clip[0])} to {kind.lower()}", "pill", valign=Gtk.Align.CENTER, margin_start=6, margin_end=6))
+            b.append(Gtk.Box(hexpand=True))
+            if self.path != TRASH:
+                b.append(button("Paste here", "act go", action=self.paste))
+            b.append(self.action_button("Cancel", "window-close-symbolic", self.clear_clip, "act"))
+        else:
+            b.set_visible(False)
+
+    def action_button(self, name, ic, action, css):
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        inner.append(icon(ic, 26))
+        inner.append(label(name))
+        return button(inner, css, action=action)
+
+    def deselect(self):
+        self.selected = set()
+        self.repaint_all()
+        self.update_bottom()
+
+    def select_all(self):
+        self.selected = {i.path for i in self.items}
+        self.repaint_all()
+        self.update_bottom()
+
+    def set_clip(self, kind):
+        self.clip = (sorted(self.selected), kind)
+        self.selected = set()
+        self.repaint_all()
+        self.update_bottom()
+        self.say(f"{len(self.clip[0])} ready to {'move' if kind == 'cut' else 'copy'}. Open a folder and tap Paste")
+
+    def clear_clip(self):
+        self.clip = ([], "copy")
+        self.update_bottom()
+
+    def paste(self):
+        paths, kind = self.clip
+        self.clip = ([], "copy")
+        self.update_bottom()
+        self.start_job(Job("move" if kind == "cut" else "copy", paths, self.path))
+
+    def start_job(self, job):
+        self.job = job
+        job.start()
+        self.say("Working…")
+
+    def tick(self):
+        j = self.job
+        if j:
+            if j.finished:
+                self.job = None
+                if j.error:
+                    self.say(j.error, bad=True)
+                else:
+                    word = {"copy": "Copied", "move": "Moved", "delete": "Deleted"}[j.kind]
+                    self.say(f"{word} {j.total} item{'s' if j.total != 1 else ''}")
+                if self.path:
+                    self.load(keep_scroll=True)
+            else:
+                self.say(f"{j.done_n} of {j.total}  ·  {j.current}")
+        return True
+
+    def say(self, text, bad=False):
+        self.banner.set_label(text)
+        (self.banner.add_css_class if bad else self.banner.remove_css_class)("bad")
+        self.banner.set_visible(True)
+        if getattr(self, "say_src", 0):
+            GLib.source_remove(self.say_src)
+        self.say_src = GLib.timeout_add_seconds(6, self.hide_say)
+
+    def hide_say(self):
+        self.say_src = 0
+        if not self.job:
+            self.banner.set_visible(False)
+        return False
+
+    # ---- dialogs as cards over a dimmed window
+    def open_card(self, content, entry=None):
+        self.close_dialog()
+        scrim = Gtk.Box(valign=Gtk.Align.FILL, halign=Gtk.Align.FILL)
+        scrim.add_css_class("scrim")
+        click = Gtk.GestureClick()
+        click.connect("released", lambda *_a: self.close_dialog())
+        scrim.add_controller(click)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER, halign=Gtk.Align.FILL,
+                       margin_start=22, margin_end=22, margin_top=40, margin_bottom=40)
+        card.add_css_class("card")
+        card.append(content)
+        stop = Gtk.GestureClick()
+        stop.connect("pressed", lambda g, *_a: g.set_state(Gtk.EventSequenceState.CLAIMED))
+        card.add_controller(stop)
+        holder = Gtk.Overlay()
+        holder.set_child(scrim)
+        holder.add_overlay(card)
+        self.dialog = holder
+        self.overlay.add_overlay(holder)
+        if entry:
+            GLib.idle_add(lambda: entry.grab_focus() and False)
+
+    def close_dialog(self):
+        if self.dialog:
+            self.overlay.remove_overlay(self.dialog)
+            self.dialog = None
+
+    def ask_text(self, title, default, ok, callback):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.append(label(title, "card-title", xalign=0))
+        entry = Gtk.Entry(text=default)
+        card.append(entry)
+        if default:
+            stem = os.path.splitext(default)[0]
+            GLib.idle_add(lambda: entry.select_region(0, len(stem)) or False)
+        row = Gtk.Box(spacing=10, homogeneous=True)
+        row.append(button("Cancel", "choice", action=self.close_dialog))
+
+        def go():
+            text = entry.get_text().strip()
+            self.close_dialog()
+            if text:
+                callback(text)
+        row.append(button(ok, "choice go", action=go))
+        entry.connect("activate", lambda _e: go())
+        card.append(row)
+        self.open_card(card, entry)
+
+    def new_folder(self):
+        def make(name):
+            try:
+                os.mkdir(unique(self.path, name))
+            except OSError as e:
+                self.say("Can't make a folder here", bad=True)
+        self.ask_text("New folder", "New folder", "Create", make)
+
+    def rename(self):
+        old = next(iter(self.selected))
+
+        def do(name):
+            new = os.path.join(os.path.dirname(old), name)
+            if "/" in name:
+                self.say("Names can't have a slash", bad=True)
+            elif os.path.lexists(new):
+                self.say("That name is taken", bad=True)
+            else:
+                try:
+                    os.rename(old, new)
+                except OSError:
+                    self.say("Couldn't rename that", bad=True)
+            self.selected = set()
+            self.update_bottom()
+        self.ask_text("Rename", os.path.basename(old), "Rename", do)
+
+    def confirm_delete(self):
+        n = len(self.selected)
+        forever = self.path and os.path.commonpath([self.path, TRASH]) == TRASH
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.append(label(f"Delete {n} item{'s' if n != 1 else ''}?", "card-title", xalign=0))
+        card.append(label("This can't be undone." if forever else "They go to the trash.", "card-text", xalign=0))
+        row = Gtk.Box(spacing=10, homogeneous=True)
+        row.append(button("Cancel", "choice", action=self.close_dialog))
+
+        def go():
+            paths = sorted(self.selected)
+            self.close_dialog()
+            self.selected = set()
+            self.update_bottom()
+            self.repaint_all()
+            self.start_job(Job("delete", paths))
+        row.append(button("Delete", "choice danger", action=go))
+        card.append(row)
+        self.open_card(card)
+
+    def empty_trash(self):
+        paths = [os.path.join(TRASH, n) for n in os.listdir(TRASH)] if os.path.isdir(TRASH) else []
+        self.close_dialog()
+        if paths:
+            self.start_job(Job("delete", paths))
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE)
+        self.win = None
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, lambda: self.quit() or False)
+
+    def do_command_line(self, cl):
+        args = cl.get_arguments()[1:]
+        self.win = self.win or Window(self)
+        if args and os.path.isdir(args[0]):
+            self.win.go(args[0])
+        self.win.present()
+        shot = os.environ.get("VEGAS_FILES_SHOT")
+        if shot:
+            GLib.timeout_add(int(os.environ.get("VEGAS_FILES_WAIT", "1500")), self.snap, shot)
+        return 0
+
+    def snap(self, path):
+        w = self.win
+        paintable = Gtk.WidgetPaintable.new(w)
+        snap = Gtk.Snapshot()
+        paintable.snapshot(snap, w.get_width(), w.get_height())
+        node = snap.to_node()
+        tex = w.get_native().get_renderer().render_texture(node, None)
+        tex.save_to_png(path)
+        self.quit()
+        return False
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

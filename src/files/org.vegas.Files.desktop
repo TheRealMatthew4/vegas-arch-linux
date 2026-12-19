@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Files
+Comment=Touch file browser
+Exec=/usr/local/bin/vegas-gpu files /usr/local/bin/vegas-files %U
+Icon=/home/alarm/.local/share/icons/hicolor/scalable/apps/org.vegas.Files.svg
+Terminal=false
+Categories=Utility;FileManager;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;
