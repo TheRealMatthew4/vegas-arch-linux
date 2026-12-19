@@ -351,6 +351,7 @@ static void mm_wob_render(struct mm_wob *w)
 static bool mm_wob_step(void)
 {
 	bool any = false;
+	if (access("/etc/vegas-phone/no-wobble", F_OK) == 0) return false; /* kill switch while the effect is being debugged */
 	struct view *v;
 	wl_list_for_each(v, &server.views, link) {
 		if (!v->mapped || !v->scene_tree) continue;
@@ -361,13 +362,15 @@ static bool mm_wob_step(void)
 		w->px = v->current.x; w->py = v->current.y;
 		if (dx > 120) dx = 120;
 		if (dx < -120) dx = -120;
-		for (int i = 0; i < WN; i++) w->ox[i] -= dx * (0.15 + 0.85 * i / (WN - 1));
+		for (int i = 0; i < WN; i++) w->ox[i] -= dx * 0.6 * (0.15 + 0.85 * i / (WN - 1));
 		float mx = 0, mv = 0;
 		for (int i = 0; i < WN; i++) {
 			float prev = i ? w->ox[i - 1] : 0, next = i < WN - 1 ? w->ox[i + 1] : w->ox[i];
-			float a = -0.07f * w->ox[i] + 0.30f * (prev - w->ox[i]) + 0.30f * (next - w->ox[i]);
-			w->vx[i] = (w->vx[i] + a) * 0.90f;
+			float a = -0.06f * w->ox[i] + 0.08f * (prev - w->ox[i]) + 0.08f * (next - w->ox[i]);
+			w->vx[i] = (w->vx[i] + a) * 0.85f;
 			w->ox[i] += w->vx[i];
+			if (w->ox[i] > 28) { w->ox[i] = 28; w->vx[i] = 0; }
+			if (w->ox[i] < -28) { w->ox[i] = -28; w->vx[i] = 0; }
 			if (fabsf(w->ox[i]) > mx) mx = fabsf(w->ox[i]);
 			if (fabsf(w->vx[i]) > mv) mv = fabsf(w->vx[i]);
 		}
