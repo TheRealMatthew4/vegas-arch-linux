@@ -1,0 +1,473 @@
+#include <string.h>
+// SPDX-License-Identifier: GPL-2.0-only
+#include "input/touch.h"
+#include <wayland-util.h>
+#include <wlr/types/wlr_layer_shell_v1.h>
+#include <wlr/types/wlr_cursor.h>
+#include <wlr/types/wlr_scene.h>
+#include <wlr/types/wlr_seat.h>
+#include <wlr/types/wlr_touch.h>
+#include <linux/input-event-codes.h>
+#include "action.h"
+#include "common/macros.h"
+#include "common/mem.h"
+#include "common/scene-helpers.h"
+#include "config/mousebind.h"
+#include "config/rcxml.h"
+#include "config/touch.h"
+#include "idle.h"
+#include "labwc.h"
+#include "ssd.h"
+#include "view.h"
+
+/* Holds layout -> surface offsets to report motion events in relative coords */
+struct touch_point {
+	int32_t touch_id;
+	double x_offset;
+	double y_offset;
+	struct wlr_surface *surface;
+	struct wl_list link; /* seat.touch_points */
+};
+
+static struct wlr_surface *
+touch_get_coords(struct seat *seat, struct wlr_touch *touch, double x, double y,
+		double *x_offset, double *y_offset)
+{
+	/*
+	 * Do not return a surface when mouse emulation is enforced. Not
+	 * having a surface will trigger the fallback to cursor move/button
+	 * emulation in the touch signal handlers.
+	 */
+	struct touch_config_entry *config_entry =
+		touch_find_config_for_device(touch->base.name);
+	if (config_entry && config_entry->force_mouse_emulation) {
+		return NULL;
+	}
+
+	/*
+	 * Do not return a surface when a labwc menu is still open.
+	 * The idea is: when a client supports touch, but a labwc root or
+	 * client menu is open, use mouse emulation for the first touch
+	 * interaction. Mouse emulation for this first touch then runs through
+	 * the normal cursor logic which closes the menu. All touch interaction
+	 * after that do use the touch protocol because the menu is now closed.
+	 * This matches normal pointer/mouse behavior where the first click on
+	 * a surface closes a root/client menu.
+	 */
+	if (server.input_mode == LAB_INPUT_STATE_MENU) {
+		return NULL;
+	}
+
+	/* Convert coordinates: first [0, 1] => layout, then layout => surface */
+	double lx, ly;
+	wlr_cursor_absolute_to_layout_coords(seat->cursor, &touch->base,
+		x, y, &lx, &ly);
+
+	double sx, sy;
+	struct wlr_scene_node *node =
+		wlr_scene_node_at(&server.scene->tree.node, lx, ly, &sx, &sy);
+
+	*x_offset = lx - sx;
+	*y_offset = ly - sy;
+
+	/* Find the surface and return it if it accepts touch events */
+	struct wlr_surface *surface = lab_wlr_surface_from_node(node);
+
+	if (surface && !wlr_surface_accepts_touch(surface, seat->wlr_seat)) {
+		surface = NULL;
+	}
+	return surface;
+}
+
+
+/* ---- vegas move mode ---- */
+#include <stdio.h>
+#include <unistd.h>
+#include <stdlib.h>
+#include <time.h>
+#include "output.h"
+#define MM_EDGE 26
+#define MM_MINW 140
+#define MM_MINH 120
+static bool mm_on;
+static struct {
+	bool active, moved, was_max;
+	int32_t id;
+	struct view *view;
+	int ex_l, ex_r, ex_t, ex_b;
+	double sx, sy;
+	struct wlr_box start;
+	uint32_t t_down;
+} mm;
+static struct { uint32_t t; struct view *view; } mm_last;
+static void mm_flag(void)
+{
+	const char *d = getenv("XDG_RUNTIME_DIR");
+	if (!d) return;
+	char path[256];
+	snprintf(path, sizeof(path), "%s/vegas-move-mode", d);
+	if (mm_on) { FILE *f = fopen(path, "w"); if (f) { fputs("1\n", f); fclose(f); } }
+	else unlink(path);
+}
+static void mm_ov_all(void);
+static int mm_timer_cb(void *d);
+static struct wl_event_source *mm_timer;
+void move_mode_toggle(void);
+void move_mode_toggle(void)
+{
+	mm_on = !mm_on;
+	mm.active = false;
+	mm_flag();
+	mm_ov_all();
+	if (mm_on) {
+		if (!mm_timer) mm_timer = wl_event_loop_add_timer(server.wl_event_loop, mm_timer_cb, NULL);
+		wl_event_source_timer_update(mm_timer, 200);
+	}
+}
+static void mm_unmax(struct view *v)
+{
+	if (v->maximized != VIEW_AXIS_NONE) view_maximize(v, VIEW_AXIS_NONE);
+}
+
+/* ---- move mode overlay: outline + pin ---- */
+#include "common/scene-helpers.h"
+#define MM_PIN_SZ 38
+#define MM_PIN_PAD 6
+struct mm_ov { struct view *view; struct wlr_scene_tree *tree; struct wl_listener destroy; bool used;
+	int w, h; bool pinned; struct wlr_scene_rect *r[9]; };
+static struct mm_ov mm_ovs[48];
+static void mm_ov_destroy(struct wl_listener *l, void *d);
+static void mm_ov_destroy(struct wl_listener *l, void *d)
+{
+	struct mm_ov *o = wl_container_of(l, o, destroy);
+	wl_list_remove(&o->destroy.link);
+	o->used = false; o->tree = NULL; o->view = NULL;
+}
+static struct mm_ov *mm_ov_get(struct view *v)
+{
+	struct mm_ov *free_o = NULL;
+	for (int i = 0; i < 48; i++) {
+		if (mm_ovs[i].used && mm_ovs[i].view == v) return &mm_ovs[i];
+		if (!mm_ovs[i].used && !free_o) free_o = &mm_ovs[i];
+	}
+	if (!free_o) return NULL;
+	free_o->used = true; free_o->view = v; free_o->tree = NULL;
+	free_o->destroy.notify = mm_ov_destroy;
+	wl_signal_add(&v->events.destroy, &free_o->destroy);
+	return free_o;
+}
+static void mm_ov_clear(struct mm_ov *o)
+{
+	if (o->tree) { wlr_scene_node_destroy(&o->tree->node); o->tree = NULL; }
+}
+static struct wlr_scene_rect *mm_mk(struct wlr_scene_tree *t, const float c[4])
+{
+	return lab_wlr_scene_rect_create(t, 1, 1, c);
+}
+static void mm_set(struct wlr_scene_rect *r, int x, int y, int w, int h, const float c[4])
+{
+	wlr_scene_node_set_position(&r->node, x, y);
+	wlr_scene_rect_set_size(r, w, h);
+	wlr_scene_rect_set_color(r, c);
+}
+static void mm_ov_draw(struct view *v)
+{
+	struct mm_ov *o = mm_ov_get(v);
+	if (!o) return;
+	if (!mm_on || !v->mapped || !v->scene_tree || v->fullscreen) { mm_ov_clear(o); return; }
+	static const float orange[4] = {0.95f, 0.64f, 0.23f, 1.0f};
+	static const float dark[4] = {0.10f, 0.12f, 0.16f, 0.92f};
+	static const float white[4] = {1, 1, 1, 1};
+	static const float ink[4] = {0.11f, 0.08f, 0.0f, 1.0f};
+	int w = v->current.width, h = v->current.height, b = 3;
+	bool pinned = v->layer == VIEW_LAYER_ALWAYS_ON_TOP;
+	if (o->tree && o->w == w && o->h == h && o->pinned == pinned) return; /* nothing changed */
+	if (!o->tree) {
+		o->tree = wlr_scene_tree_create(v->scene_tree);
+		for (int i = 0; i < 9; i++) o->r[i] = mm_mk(o->tree, orange);
+	}
+	o->w = w; o->h = h; o->pinned = pinned;
+	mm_set(o->r[0], 0, 0, w, b, orange); mm_set(o->r[1], 0, h - b, w, b, orange);
+	mm_set(o->r[2], 0, 0, b, h, orange); mm_set(o->r[3], w - b, 0, b, h, orange);
+	int px = w - MM_PIN_SZ - MM_PIN_PAD, py = MM_PIN_PAD, cx = px + MM_PIN_SZ / 2;
+	const float *g = pinned ? ink : white;
+	mm_set(o->r[4], px, py, MM_PIN_SZ, MM_PIN_SZ, pinned ? orange : dark);
+	mm_set(o->r[5], cx - 8, py + 7, 16, 5, g);
+	mm_set(o->r[6], cx - 5, py + 12, 10, 10, g);
+	mm_set(o->r[7], cx - 10, py + 21, 20, 3, g);
+	mm_set(o->r[8], cx - 1, py + 24, 3, 8, g);
+}
+static void mm_ov_all(void)
+{
+	struct view *v;
+	wl_list_for_each(v, &server.views, link) {
+		mm_ov_draw(v);
+	}
+}
+static int mm_timer_cb(void *d)
+{
+	if (mm_on) {
+		mm_ov_all();
+		wl_event_source_timer_update(mm_timer, 200);
+	}
+	return 0;
+}
+static bool mm_pin_hit(struct view *v, double lx, double ly)
+{
+	double rx = lx - v->current.x, ry = ly - v->current.y;
+	int px = v->current.width - MM_PIN_SZ - MM_PIN_PAD;
+	return rx >= px - 6 && rx <= px + MM_PIN_SZ + 6 && ry >= 0 && ry <= MM_PIN_PAD + MM_PIN_SZ + 6;
+}
+/* returns true when the touch was taken by move mode */
+static bool mm_down(struct seat *seat, struct wlr_touch_down_event *ev)
+{
+	if (!mm_on || mm.active) return false;
+	double lx, ly, xo, yo;
+	wlr_cursor_absolute_to_layout_coords(seat->cursor, &ev->touch->base, ev->x, ev->y, &lx, &ly);
+	struct wlr_surface *surf = touch_get_coords(seat, ev->touch, ev->x, ev->y, &xo, &yo);
+	if (!surf) return false;
+	struct view *v = view_from_wlr_surface(surf);
+	if (!v) return false;
+	view_move_to_front(v); /* raise only: focusing would pop up the on-screen keyboard */
+	if (mm_pin_hit(v, lx, ly)) {
+		view_toggle_always_on_top(v);
+		mm_ov_draw(v);
+		return true;
+	}
+	mm.active = true; mm.moved = false; mm.id = ev->touch_id; mm.view = v;
+	mm.sx = lx; mm.sy = ly; mm.start = v->current; mm.t_down = ev->time_msec;
+	mm.was_max = v->maximized != VIEW_AXIS_NONE;
+	double rx = lx - v->current.x, ry = ly - v->current.y;
+	bool e = !mm.was_max && !v->fullscreen;
+	mm.ex_l = e && rx < MM_EDGE; mm.ex_r = e && rx > v->current.width - MM_EDGE;
+	mm.ex_t = e && ry < MM_EDGE; mm.ex_b = e && ry > v->current.height - MM_EDGE;
+	return true;
+}
+static bool mm_motion(struct seat *seat, struct wlr_touch_motion_event *ev)
+{
+	if (!mm.active || ev->touch_id != mm.id) return false;
+	double lx, ly;
+	wlr_cursor_absolute_to_layout_coords(seat->cursor, &ev->touch->base, ev->x, ev->y, &lx, &ly);
+	double dx = lx - mm.sx, dy = ly - mm.sy;
+	struct view *v = mm.view;
+	if (!mm.moved && dx * dx + dy * dy < 36) return true;
+	struct wlr_box ua = output_usable_area_in_layout_coords(v->output);
+	if (!mm.moved) {
+		mm.moved = true;
+		if (mm.was_max) {
+			mm_unmax(v);
+			struct wlr_box g = v->natural_geometry;
+			mm.start.width = g.width; mm.start.height = g.height;
+			mm.start.x = lx - g.width / 2; mm.start.y = ly - 20;
+			mm.sx = lx; mm.sy = ly; dx = dy = 0;
+		}
+	}
+	struct wlr_box g = mm.start;
+	if (!(mm.ex_l || mm.ex_r || mm.ex_t || mm.ex_b)) {
+		g.x += dx; g.y += dy;
+		if (g.x < ua.x - g.width + 90) g.x = ua.x - g.width + 90;
+		if (g.x > ua.x + ua.width - 90) g.x = ua.x + ua.width - 90;
+		if (g.y < ua.y) g.y = ua.y;
+		if (g.y > ua.y + ua.height - 60) g.y = ua.y + ua.height - 60;
+	} else {
+		int x1 = g.x, y1 = g.y, x2 = g.x + g.width, y2 = g.y + g.height;
+		if (mm.ex_l) { x1 += dx; if (x1 > x2 - MM_MINW) x1 = x2 - MM_MINW; if (x1 < ua.x) x1 = ua.x; }
+		if (mm.ex_r) { x2 += dx; if (x2 < x1 + MM_MINW) x2 = x1 + MM_MINW; if (x2 > ua.x + ua.width) x2 = ua.x + ua.width; }
+		if (mm.ex_t) { y1 += dy; if (y1 > y2 - MM_MINH) y1 = y2 - MM_MINH; if (y1 < ua.y) y1 = ua.y; }
+		if (mm.ex_b) { y2 += dy; if (y2 < y1 + MM_MINH) y2 = y1 + MM_MINH; if (y2 > ua.y + ua.height) y2 = ua.y + ua.height; }
+		g.x = x1; g.y = y1; g.width = x2 - x1; g.height = y2 - y1;
+	}
+	if (mm.ex_l || mm.ex_r || mm.ex_t || mm.ex_b) {
+		view_move_resize(v, g);
+		mm_ov_draw(v);
+	} else {
+		view_move(v, g.x, g.y);
+	}
+	return true;
+}
+static bool mm_up(struct wlr_touch_up_event *ev)
+{
+	if (!mm.active || ev->touch_id != mm.id) return false;
+	struct view *v = mm.view;
+	mm.active = false;
+	if (!mm.moved && ev->time_msec - mm.t_down < 350) {
+		if (mm_last.view == v && ev->time_msec - mm_last.t < 380) {
+			view_toggle_maximize(v, VIEW_AXIS_BOTH);
+			mm_ov_draw(v);
+			mm_last.view = NULL;
+		} else {
+			mm_last.view = v; mm_last.t = ev->time_msec;
+		}
+	}
+	return true;
+}
+
+static void
+handle_touch_motion(struct wl_listener *listener, void *data)
+{
+	struct seat *seat = wl_container_of(listener, seat, touch_motion);
+	struct wlr_touch_motion_event *event = data;
+
+	idle_manager_notify_activity(seat->wlr_seat);
+	if (mm_motion(seat, event)) {
+		return;
+	}
+
+	int touch_point_count = wl_list_length(&seat->touch_points);
+
+	/* Find existing touch point to determine initial offsets to subtract */
+	struct touch_point *touch_point;
+	wl_list_for_each(touch_point, &seat->touch_points, link) {
+		if (touch_point->touch_id == event->touch_id) {
+			if (touch_point->surface) {
+				/* Convert coordinates: first [0, 1] => layout */
+				double lx, ly;
+				wlr_cursor_absolute_to_layout_coords(seat->cursor,
+					&event->touch->base, event->x, event->y, &lx, &ly);
+
+				/* Apply offsets to get surface coords before reporting event */
+				double sx = lx - touch_point->x_offset;
+				double sy = ly - touch_point->y_offset;
+
+				if (touch_point_count == 1) {
+					wlr_cursor_warp_absolute(seat->cursor, &event->touch->base,
+						event->x, event->y);
+				}
+				wlr_seat_touch_notify_motion(seat->wlr_seat, event->time_msec,
+					event->touch_id, sx, sy);
+			} else {
+				if (touch_point_count == 1) {
+					cursor_emulate_move_absolute(seat, &event->touch->base,
+						event->x, event->y, event->time_msec);
+				}
+			}
+			return;
+		}
+	}
+}
+
+static void
+handle_touch_frame(struct wl_listener *listener, void *data)
+{
+	struct seat *seat = wl_container_of(listener, seat, touch_frame);
+
+	wlr_seat_touch_notify_frame(seat->wlr_seat);
+}
+
+static void
+handle_touch_down(struct wl_listener *listener, void *data)
+{
+	struct seat *seat = wl_container_of(listener, seat, touch_down);
+	struct wlr_touch_down_event *event = data;
+
+	idle_manager_notify_activity(seat->wlr_seat);
+	if (mm_down(seat, event)) {
+		return;
+	}
+
+	/* Compute layout => surface offset and save for this touch point */
+	struct touch_point *touch_point = znew(*touch_point);
+	double x_offset = 0.0, y_offset = 0.0;
+	touch_point->surface = touch_get_coords(seat, event->touch,
+			event->x, event->y, &x_offset, &y_offset);
+	touch_point->touch_id = event->touch_id;
+	touch_point->x_offset = x_offset;
+	touch_point->y_offset = y_offset;
+
+	wl_list_insert(&seat->touch_points, &touch_point->link);
+	int touch_point_count = wl_list_length(&seat->touch_points);
+
+	/* hide the cursor when starting touch input */
+	cursor_set_visible(seat, /* visible */ false);
+
+	if (touch_point->surface) {
+		struct wlr_layer_surface_v1 *osk =
+			wlr_layer_surface_v1_try_from_wlr_surface(touch_point->surface);
+		if (!(osk && osk->namespace && !strcmp(osk->namespace, "osk"))) {
+			seat_pointer_end_grab(seat, touch_point->surface);
+		}
+		/* Clear focus to not interfere with touch input */
+		wlr_seat_pointer_notify_clear_focus(seat->wlr_seat);
+
+		/* Convert coordinates: first [0, 1] => layout */
+		double lx, ly;
+		wlr_cursor_absolute_to_layout_coords(seat->cursor,
+			&event->touch->base, event->x, event->y, &lx, &ly);
+
+		/* Apply offsets to get surface coords before reporting event */
+		double sx = lx - x_offset;
+		double sy = ly - y_offset;
+
+		struct view *view = view_from_wlr_surface(touch_point->surface);
+		struct mousebind *mousebind;
+		wl_list_for_each(mousebind, &rc.mousebinds, link) {
+			if (mousebind->mouse_event == MOUSE_ACTION_PRESS
+					&& mousebind->button == BTN_LEFT
+					&& mousebind->context == LAB_NODE_CLIENT) {
+				actions_run(view, &mousebind->actions, NULL);
+			}
+		}
+
+		if (touch_point_count == 1) {
+			wlr_cursor_warp_absolute(seat->cursor, &event->touch->base,
+				event->x, event->y);
+		}
+		wlr_seat_touch_notify_down(seat->wlr_seat, touch_point->surface,
+			event->time_msec, event->touch_id, sx, sy);
+	} else {
+		if (touch_point_count == 1) {
+			cursor_emulate_move_absolute(seat, &event->touch->base,
+				event->x, event->y, event->time_msec);
+		}
+		cursor_emulate_button(seat, BTN_LEFT, WL_POINTER_BUTTON_STATE_PRESSED,
+			event->time_msec);
+	}
+}
+
+static void
+handle_touch_up(struct wl_listener *listener, void *data)
+{
+	struct seat *seat = wl_container_of(listener, seat, touch_up);
+	struct wlr_touch_up_event *event = data;
+
+	idle_manager_notify_activity(seat->wlr_seat);
+	if (mm_up(event)) {
+		return;
+	}
+
+	/* Remove the touch point from the seat */
+	struct touch_point *touch_point, *tmp;
+	wl_list_for_each_safe(touch_point, tmp, &seat->touch_points, link) {
+		if (touch_point->touch_id == event->touch_id) {
+			if (touch_point->surface) {
+				wlr_seat_touch_notify_up(seat->wlr_seat, event->time_msec,
+					event->touch_id);
+			} else {
+				cursor_emulate_button(seat, BTN_LEFT,
+					WL_POINTER_BUTTON_STATE_RELEASED, event->time_msec);
+				ssd_update_hovered_button(NULL);
+			}
+			wl_list_remove(&touch_point->link);
+			zfree(touch_point);
+			break;
+		}
+	}
+}
+
+void
+touch_init(struct seat *seat)
+{
+	CONNECT_SIGNAL(seat->cursor, seat, touch_down);
+	CONNECT_SIGNAL(seat->cursor, seat, touch_up);
+	CONNECT_SIGNAL(seat->cursor, seat, touch_motion);
+	CONNECT_SIGNAL(seat->cursor, seat, touch_frame);
+}
+
+void
+touch_finish(struct seat *seat)
+{
+	wl_list_remove(&seat->touch_down.link);
+	wl_list_remove(&seat->touch_up.link);
+	wl_list_remove(&seat->touch_motion.link);
+	wl_list_remove(&seat->touch_frame.link);
+}
