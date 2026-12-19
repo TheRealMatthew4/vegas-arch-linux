@@ -85,6 +85,7 @@ touch_get_coords(struct seat *seat, struct wlr_touch *touch, double x, double y,
 #include <unistd.h>
 #include <stdlib.h>
 #include <time.h>
+#include <math.h>
 #include "output.h"
 #define MM_EDGE 26
 #define MM_MINW 140
@@ -98,6 +99,9 @@ static struct {
 	double sx, sy;
 	struct wlr_box start;
 	double lx, ly;
+	bool pinch;
+	int32_t id2;
+	double p1x, p1y, p2x, p2y, d0;
 	uint32_t t_down;
 } mm;
 static struct { uint32_t t; struct view *view; } mm_last;
@@ -280,9 +284,27 @@ static void mm_prev_show(struct view *v, double lx, double ly)
 /* returns true when the touch was taken by move mode */
 static bool mm_down(struct seat *seat, struct wlr_touch_down_event *ev)
 {
-	if (!mm_on || mm.active) return false;
+	if (!mm_on) return false;
 	double lx, ly, xo, yo;
 	wlr_cursor_absolute_to_layout_coords(seat->cursor, &ev->touch->base, ev->x, ev->y, &lx, &ly);
+	if (mm.active) {
+		if (mm.pinch) { if (mm_nsw < 10) mm_sw[mm_nsw++] = ev->touch_id; return true; }
+		struct view *pv = mm.view;
+		mm.pinch = true; mm.moved = true; mm.id2 = ev->touch_id;
+		mm.p1x = mm.lx ? mm.lx : mm.sx; mm.p1y = mm.ly ? mm.ly : mm.sy;
+		mm.p2x = lx; mm.p2y = ly;
+		mm.d0 = hypot(mm.p2x - mm.p1x, mm.p2y - mm.p1y);
+		if (mm.d0 < 40) mm.d0 = 40;
+		if (pv->maximized != VIEW_AXIS_NONE) {
+			mm_unmax(pv);
+			mm.start = pv->natural_geometry;
+		} else {
+			mm.start = pv->current;
+		}
+		mm.ex_l = mm.ex_r = mm.ex_t = mm.ex_b = 0;
+		mm_prev_hide();
+		return true;
+	}
 	struct wlr_surface *surf = touch_get_coords(seat, ev->touch, ev->x, ev->y, &xo, &yo);
 	struct view *v = surf ? view_from_wlr_surface(surf) : NULL;
 	if (!v) {
@@ -297,7 +319,7 @@ static bool mm_down(struct seat *seat, struct wlr_touch_down_event *ev)
 		mm_ov_draw(v);
 		return true;
 	}
-	mm.active = true; mm.moved = false; mm.id = ev->touch_id; mm.view = v;
+	mm.active = true; mm.moved = false; mm.pinch = false; mm.lx = 0; mm.ly = 0; mm.id = ev->touch_id; mm.view = v;
 	mm.sx = lx; mm.sy = ly; mm.start = v->current; mm.t_down = ev->time_msec;
 	mm.was_max = v->maximized != VIEW_AXIS_NONE;
 	double rx = lx - v->current.x, ry = ly - v->current.y;
@@ -309,6 +331,28 @@ static bool mm_down(struct seat *seat, struct wlr_touch_down_event *ev)
 static bool mm_motion(struct seat *seat, struct wlr_touch_motion_event *ev)
 {
 	if (mm_swallowed(ev->touch_id, false)) return true;
+	if (mm.active && mm.pinch && (ev->touch_id == mm.id || ev->touch_id == mm.id2)) {
+		double px, py;
+		wlr_cursor_absolute_to_layout_coords(seat->cursor, &ev->touch->base, ev->x, ev->y, &px, &py);
+		if (ev->touch_id == mm.id) { mm.p1x = px; mm.p1y = py; } else { mm.p2x = px; mm.p2y = py; }
+		double d = hypot(mm.p2x - mm.p1x, mm.p2y - mm.p1y), k = d / mm.d0;
+		struct view *pv = mm.view;
+		struct wlr_box ua = output_usable_area_in_layout_coords(pv->output);
+		double cx = mm.start.x + mm.start.width / 2.0, cy = mm.start.y + mm.start.height / 2.0;
+		double nw = mm.start.width * k, nh = mm.start.height * k;
+		if (nw < MM_MINW) { nh = nh * MM_MINW / nw; nw = MM_MINW; }
+		if (nh < MM_MINH) { nw = nw * MM_MINH / nh; nh = MM_MINH; }
+		if (nw > ua.width) { nh = nh * ua.width / nw; nw = ua.width; }
+		if (nh > ua.height) { nw = nw * ua.height / nh; nh = ua.height; }
+		struct wlr_box g = { .x = cx - nw / 2, .y = cy - nh / 2, .width = nw, .height = nh };
+		if (g.x < ua.x) g.x = ua.x;
+		if (g.y < ua.y) g.y = ua.y;
+		if (g.x + g.width > ua.x + ua.width) g.x = ua.x + ua.width - g.width;
+		if (g.y + g.height > ua.y + ua.height) g.y = ua.y + ua.height - g.height;
+		view_move_resize(pv, g);
+		mm_ov_draw(pv);
+		return true;
+	}
 	if (!mm.active || ev->touch_id != mm.id) return false;
 	double lx, ly;
 	wlr_cursor_absolute_to_layout_coords(seat->cursor, &ev->touch->base, ev->x, ev->y, &lx, &ly);
@@ -354,6 +398,12 @@ static bool mm_motion(struct seat *seat, struct wlr_touch_motion_event *ev)
 static bool mm_up(struct wlr_touch_up_event *ev)
 {
 	if (mm_swallowed(ev->touch_id, true)) return true;
+	if (mm.active && mm.pinch && (ev->touch_id == mm.id || ev->touch_id == mm.id2)) {
+		int32_t other = ev->touch_id == mm.id ? mm.id2 : mm.id;
+		if (mm_nsw < 10) mm_sw[mm_nsw++] = other; /* ignore the finger still down */
+		mm.active = false; mm.pinch = false;
+		return true;
+	}
 	if (!mm.active || ev->touch_id != mm.id) return false;
 	struct view *v = mm.view;
 	mm.active = false;
