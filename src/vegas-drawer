@@ -345,6 +345,9 @@ class Catcher:
         add_css(CSS + "window.vegas-desktop { background: rgba(0, 0, 0, 0.004); }")
         bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
         self.drawer = Gio.DBusActionGroup.get(bus, APP_ID, "/org/archvegas/Drawer")
+        self.bus = bus
+        self.qs = None      # a downward swipe pulling Quick Settings: None no, True follows the finger, False cannot
+        self.qs_dy = 0.0
         self.opening = False
         self.value = 0.0
         self.held = None
@@ -434,8 +437,29 @@ class Catcher:
         self.menu_layer.set_visible(True)
         return GLib.SOURCE_REMOVE
 
+    def screen_h(self):
+        # swaync wants the finger height as a fraction of the whole screen, bars included
+        try:
+            mon = Gdk.Display.get_default().get_monitor_at_surface(self.win.get_surface())
+            return max(1, mon.get_geometry().height)
+        except (AttributeError, TypeError):
+            return max(1, self.win.get_height())
+
+    def qs_call(self, method, sig, value, wait=False):
+        args = ("org.erikreider.swaync.cc", "/org/erikreider/swaync/cc", "org.erikreider.swaync.cc",
+                method, GLib.Variant(sig, (value,)), None, Gio.DBusCallFlags.NONE, 1000, None)
+        try:
+            if wait:
+                self.bus.call_sync(*args)
+            else:
+                self.bus.call(*args, None, None)
+            return True
+        except GLib.Error:
+            return False
+
     def begin(self, gesture, x, y):
         self.opening = False
+        self.qs = None
         self.holding = False
         self.start = (x, y)
         self.track = Tracker()
@@ -477,6 +501,17 @@ class Catcher:
             return
         if dx * dx + dy * dy > SLOP ** 2:
             self.cancel_hold()
+        # a downward swipe on the home screen pulls Quick Settings down with the finger
+        if self.qs is not None or (not self.opening and not self.menu_layer.get_visible()
+                                   and dy >= SLOP and dy >= abs(dx) * 1.25):
+            if self.qs is None:
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+                self.qs = self.qs_call("Drag", "(d)", dy / self.screen_h(), wait=True)
+            elif self.qs:
+                self.qs_call("Drag", "(d)", dy / self.screen_h())
+            self.track.add(dy)
+            self.qs_dy = dy
+            return
         if not self.opening:
             if self.menu_layer.get_visible() or -dy < SLOP or -dy < abs(dx) * 1.25:
                 return
@@ -489,6 +524,17 @@ class Catcher:
     def end(self, cancelled):
         self.cancel_hold()
         HOLD_FLAG.unlink(missing_ok=True)
+        if self.qs is not None:
+            following, self.qs = self.qs, None
+            speed = self.track.speed()
+            open_ = speed > 0 if abs(speed) >= FLING else self.qs_dy >= self.win.get_height() * 0.2
+            open_ = open_ and not cancelled
+            if following:
+                self.qs_call("DragEnd", "(b)", open_)
+            else:
+                subprocess.Popen(["swaync-client", "-op" if open_ else "-cp", "-sw"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
         if self.ghost is not None:
             self.put_down(cancelled)
         if self.opening:
@@ -1052,7 +1098,11 @@ class Drawer(Gtk.Application):
         self.anim = self.sheet.add_tick_callback(tick)
 
     def finish_close(self):
-        if not self.anim and not self.opening and not self.closing and self.sheet.reveal == 0.0:
+        if not self.anim and self.sheet.reveal == 0.0:
+            # A sheet that finished closing is closed, even if a lost touch release left a gesture
+            # marker set: stuck markers kept the open flag on and broke the bottom bar close button.
+            self.opening = False
+            self.closing = False
             self.win.set_visible(False)
             self.preedit = ""
             self.search.set_text("")

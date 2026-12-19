@@ -1,0 +1,4 @@
+#!/bin/sh
+# run the charging screen inside its private labwc, then close that labwc
+/usr/local/bin/vegas-charger
+labwc --exit
