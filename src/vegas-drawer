@@ -606,6 +606,7 @@ class Drawer(Gtk.Application):
         GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, self.quit)
         self.hold()
         self.warm_up()
+        GLib.timeout_add_seconds(2, self.flag_watchdog)
 
     def warm_up(self):
         """Draw the sheet once, all but invisibly, so the first real swipe does not wait for
@@ -623,6 +624,15 @@ class Drawer(Gtk.Application):
             return GLib.SOURCE_REMOVE
 
         GLib.timeout_add(700, done)
+
+    def flag_watchdog(self):
+        """The open flag means the drawer is on screen. If it is set while the sheet is hidden or
+        fully closed and nothing is moving, it is stale, and it would make the bottom bar's close
+        button do nothing. Whatever path left it behind, it is cleared within two seconds."""
+        if (OPEN_FLAG.exists() and not self.anim and not self.opening and not self.closing
+                and (not self.win.get_visible() or self.sheet.reveal == 0.0)):
+            OPEN_FLAG.unlink(missing_ok=True)
+        return GLib.SOURCE_CONTINUE
 
     def do_activate(self):
         pass
