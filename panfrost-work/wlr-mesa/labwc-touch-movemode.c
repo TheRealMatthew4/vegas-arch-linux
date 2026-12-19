@@ -140,14 +140,11 @@ void move_mode_toggle(void)
 	mm_flag();
 	mm_nsw = 0;
 	mm_prev_hide();
-	if (mm_black) { wlr_scene_node_destroy(&mm_black->node); mm_black = NULL; }
-	if (mm_on) {
-		static const float blk[4] = {0, 0, 0, 1};
-		struct wlr_box box;
-		wlr_output_layout_get_box(server.output_layout, NULL, &box);
-		mm_black = lab_wlr_scene_rect_create(server.workspace_tree, box.width, box.height, blk);
-		wlr_scene_node_set_position(&mm_black->node, box.x, box.y);
-		wlr_scene_node_lower_to_bottom(&mm_black->node);
+	{ /* show the plain wallpaper: hide the home-screen layer (icons and swipe catchers) while the mode is on */
+		struct output *out;
+		wl_list_for_each(out, &server.outputs, link) {
+			if (out->layer_tree[1]) wlr_scene_node_set_enabled(&out->layer_tree[1]->node, !mm_on);
+		}
 	}
 	mm_ov_all();
 	if (mm_on) {
