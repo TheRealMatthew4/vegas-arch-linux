@@ -259,7 +259,6 @@ static int mm_snap_for(struct view *v, double lx, double ly, struct wlr_box *box
 	bool l = lx < ua.x + MM_SNAP, r = lx > ua.x + ua.width - MM_SNAP;
 	bool t = ly < ua.y + MM_SNAP, b = ly > ua.y + ua.height - MM_SNAP;
 	*box = ua;
-	if (t && !l && !r) return 0xFF;
 	int e = 0;
 	if (l) { e |= LAB_EDGE_LEFT; box->width = ua.width / 2; }
 	if (r) { e |= LAB_EDGE_RIGHT; box->x = ua.x + ua.width / 2; box->width = ua.width / 2; }
