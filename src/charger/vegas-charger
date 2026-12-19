@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Off-mode charging screen for the vegas phone (kernel reports bootloader boot mode 8/9).
+
+Shows the battery level while charging. Unplugging the charger powers the phone off
+(like Android's charger mode); "Start phone" exits with code 10 so the session script
+starts the normal desktop.
+"""
+import os, subprocess, sys
+os.environ.setdefault("GSK_RENDERER", "cairo")
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk
+
+PS = "/sys/class/power_supply"
+BL = "/sys/class/backlight/aw99703-bl/brightness"
+START, UNPLUG_SECS, DIM_SECS = 10, 4, 20
+
+
+def rd(path, default=""):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def plugged():
+    for d in os.listdir(PS):
+        if rd(f"{PS}/{d}/type") in ("USB", "Mains") and rd(f"{PS}/{d}/online") == "1":
+            return True
+    return False
+
+
+class Charger(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.archvegas.charger")
+        self.code, self.unplugged, self.idle = 0, 0, 0
+        self.bl_full = rd(BL, "1000")
+
+    def do_activate(self):
+        win = Gtk.ApplicationWindow(application=self)
+        css = Gtk.CssProvider()
+        css.load_from_string("""
+            window { background: black; }
+            .pct { font-size: 72px; font-weight: bold; color: white; }
+            .state { font-size: 22px; color: #9aa0a6; }
+            button.start { font-size: 22px; padding: 14px 36px; border-radius: 30px; }
+        """)
+        Gtk.StyleContext.add_provider_for_display(win.get_display(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=28, valign=Gtk.Align.CENTER,
+                      halign=Gtk.Align.CENTER)
+        self.area = Gtk.DrawingArea(content_width=180, content_height=320)
+        self.area.set_draw_func(self.draw)
+        self.pct = Gtk.Label(css_classes=["pct"])
+        self.state = Gtk.Label(css_classes=["state"])
+        start = Gtk.Button(label="Start phone", css_classes=["start", "suggested-action"])
+        start.connect("clicked", self.start_phone)
+        for w in (self.area, self.pct, self.state, start):
+            box.append(w)
+        win.set_child(box)
+        touch = Gtk.GestureClick()
+        touch.connect("pressed", lambda *_: self.wake())
+        win.add_controller(touch)
+        win.fullscreen()
+        win.present()
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+
+    def wake(self):
+        self.idle = 0
+        with open(BL, "w") as f:
+            f.write(self.bl_full)
+
+    def draw(self, area, cr, w, h):
+        cap = int(rd(f"{PS}/battery/capacity", "0") or 0)
+        bw, bh, tip = w * 0.8, h * 0.9, h * 0.06
+        x, y = (w - bw) / 2, tip + (h - tip - bh) / 2
+        cr.set_source_rgb(0.85, 0.85, 0.85)
+        cr.rectangle(w / 2 - bw * 0.2, y - tip, bw * 0.4, tip)
+        cr.fill()
+        cr.set_line_width(6)
+        cr.rectangle(x, y, bw, bh)
+        cr.stroke()
+        fill = (bh - 18) * cap / 100
+        r, g = (0.9, 0.25) if cap < 15 else (0.2, 0.8)
+        cr.set_source_rgb(r, g, 0.3)
+        cr.rectangle(x + 9, y + bh - 9 - fill, bw - 18, fill)
+        cr.fill()
+
+    def tick(self):
+        cap = rd(f"{PS}/battery/capacity", "?")
+        status = rd(f"{PS}/battery/status", "")
+        self.pct.set_label(f"{cap}%")
+        self.state.set_label("Fully charged" if status == "Full" or cap == "100" else "Charging")
+        self.area.queue_draw()
+        # unplugged for a few seconds: power off, like Android's charger mode
+        self.unplugged = 0 if plugged() else self.unplugged + 1
+        if self.unplugged >= UNPLUG_SECS:
+            if subprocess.run(["systemctl", "poweroff"]).returncode:
+                subprocess.run(["sudo", "-n", "systemctl", "poweroff"])
+        # dim the panel when idle (touch wakes it)
+        self.idle += 1
+        if self.idle == DIM_SECS:
+            with open(BL, "w") as f:
+                f.write("0")
+        return True
+
+    def start_phone(self, *_):
+        self.wake()
+        self.code = START
+        self.quit()
+
+
+if __name__ == "__main__":
+    app = Charger()
+    app.run([])
+    sys.exit(app.code)

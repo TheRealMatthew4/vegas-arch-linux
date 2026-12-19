@@ -1,0 +1,8 @@
+<?xml version="1.0"?>
+<!-- labwc config for the off-mode charging screen: no panels, no decorations -->
+<labwc_config>
+  <core><decoration>client</decoration></core>
+  <windowRules>
+    <windowRule identifier="org.archvegas.charger" serverDecoration="no"/>
+  </windowRules>
+</labwc_config>

@@ -96,6 +96,8 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         )
 
         toolbar_view.set_content(self.stack)
+        if os.environ.get("VEGAS_SETTINGS_PAGE"):  # open on a page, e.g. for screenshots
+            self.stack.set_visible_child_name(os.environ["VEGAS_SETTINGS_PAGE"])
 
         switcher = Adw.ViewSwitcherBar()
         switcher.set_stack(self.stack)
@@ -147,6 +149,12 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             pass
         apn_row.connect("apply", self.on_apn_apply)
         cell_grp.add(apn_row)
+        esim_row = Adw.ActionRow(
+            title="eSIMs", subtitle="Add, switch or remove. May turn the radio on for a few seconds",
+            activatable=True)
+        esim_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+        esim_row.connect("activated", lambda *_: self.open_esim())
+        cell_grp.add(esim_row)
         self.cell_wait = 0
         self.refresh_cell_status()
         GLib.timeout_add_seconds(2, self.refresh_cell_status)
@@ -182,6 +190,12 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.bt_setup()
 
         return page
+
+    def open_esim(self):
+        if "/usr/local/lib/vegas-esim" not in _sys.path:
+            _sys.path.append("/usr/local/lib/vegas-esim")
+        from vegas_esim_ui import EsimDialog
+        EsimDialog().present(self)
 
     def refresh_cell_status(self):
         try:
@@ -809,15 +823,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.snd_out = self.snd_device_group(page, "Output", "sink")
         self.snd_in = self.snd_device_group(page, "Microphone", "source")
 
-        test_row = Adw.ActionRow(title="Speaker Test", subtitle="Play stereo test tone")
-        tbtn = Gtk.Button(label="Test")
-        tbtn.set_valign(Gtk.Align.CENTER)
-        tbtn.connect("clicked", lambda *_: (
-            self.toast("Playing stereo test..."),
-            run_bg(lambda: sh(["speaker-test", "-c", "2", "-t", "sine", "-f", "660", "-l", "1"], timeout=6)),
-        ))
-        test_row.add_suffix(tbtn)
-        self.snd_out["group"].add(test_row)
+        self.hw_build(page)
 
         self.snd_apps_grp = Adw.PreferencesGroup(title="App Volume")
         page.add(self.snd_apps_grp)
@@ -830,6 +836,233 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.snd_refresh()
         GLib.timeout_add_seconds(2, self.snd_tick)
         return page
+
+    # ---- built-in audio hardware (mainline sound card "vegas") ----
+    HW_CONF = os.path.expanduser("~/.config/vegas-audio.json")
+    MIC_MODES = [  # label, then the mixer settings (stock Android routing)
+        ("Main mic (bottom)", {"PGA_L_Mux": "AIN0", "ADC_L_Mux": "Left Preamplifier",
+                               "PGA_R_Mux": "None", "ADC_R_Mux": "Idle",
+                               "MISO0_MUX": "UL1_CH1", "MISO1_MUX": "UL1_CH1"}),
+        ("Second mic", {"PGA_L_Mux": "None", "ADC_L_Mux": "Idle",
+                        "PGA_R_Mux": "AIN2", "ADC_R_Mux": "Right Preamplifier",
+                        "MISO0_MUX": "UL1_CH2", "MISO1_MUX": "UL1_CH2"}),
+        ("Both (stereo)", {"PGA_L_Mux": "AIN0", "ADC_L_Mux": "Left Preamplifier",
+                           "PGA_R_Mux": "AIN2", "ADC_R_Mux": "Right Preamplifier",
+                           "MISO0_MUX": "UL1_CH1", "MISO1_MUX": "UL1_CH2"}),
+    ]
+
+    @staticmethod
+    def amix_get(name):
+        """Current value of a control on the built-in card: int, or the enum item name."""
+        rc, out, _ = sh(["amixer", "-c", "vegas", "cget", f"name={name}"])
+        if rc:
+            return None
+        items = {}
+        val = None
+        for line in out.splitlines():
+            line = line.strip()
+            if line.startswith("; Item #"):
+                n, label = line[8:].split(" ", 1)
+                items[n] = label.strip("'")
+            elif line.startswith(": values="):
+                val = line[9:].split(",")[0]
+        if val is None:
+            return None
+        return items.get(val, int(val) if val.lstrip("-").isdigit() else val)
+
+    @staticmethod
+    def amix_set(name, value):
+        return sh(["amixer", "-c", "vegas", "-q", "cset", f"name={name}", str(value)])[0] == 0
+
+    def hw_load(self):
+        try:
+            with open(self.HW_CONF) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return {}
+
+    def hw_save(self, **kw):
+        conf = self.hw_load()
+        conf.update(kw)
+        os.makedirs(os.path.dirname(self.HW_CONF), exist_ok=True)
+        with open(self.HW_CONF, "w") as f:
+            json.dump(conf, f)
+
+    # speaker amps: 8 steps per dB of attenuation, 720 = off
+    @staticmethod
+    def spk_db_to_att(db):
+        return max(0, min(720, round(-db * 8)))
+
+    # earpiece amp: 64 steps per 6 dB, 1023 = off. Slider 0 = off, 1..100 % = -60..-6 dB
+    @staticmethod
+    def ear_pct_to_att(pct):
+        if pct <= 0:
+            return 1023
+        db = -60 + 54 * pct / 100
+        return max(0, min(1022, round(-db * 64 / 6)))
+
+    def hw_build(self, page):
+        self.hw_ok = False
+        conf = self.hw_load()
+
+        # --- speakers ---
+        spk = Adw.PreferencesGroup(title="Built-in Speakers",
+                                   description="Maximum loudness is a hardware limit; the Volume slider above works within it")
+        page.add(spk)
+        lim_row = Adw.ActionRow(title="Maximum loudness")
+        self.hw_lim = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -30, 0, 1)
+        self.hw_lim.set_size_request(190, -1)
+        self.hw_lim.set_valign(Gtk.Align.CENTER)
+        self.hw_lim.connect("value-changed", lambda sc: (
+            lim_row.set_subtitle(f"{int(sc.get_value())} dB" + ("  (louder, may distort)" if sc.get_value() > -10 else "")),
+            None if self.hw_block() else self.snd_send("hw_lim", lambda v: (
+                self.amix_set("Left PCM Playback Volume", v),
+                self.amix_set("Right PCM Playback Volume", v)), self.spk_db_to_att(sc.get_value()))))
+        lim_row.add_suffix(self.hw_lim)
+        spk.add(lim_row)
+        test = Adw.ActionRow(title="Test", subtitle="Tone on one speaker at a time")
+        for label, ch in (("Left", 1), ("Right", 2)):
+            b = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda _b, ch=ch, label=label: (
+                self.toast(f"Playing on the {label.lower()} speaker..."),
+                run_bg(lambda: sh(["speaker-test", "-c", "2", "-s", str(ch), "-t", "sine", "-f", "660", "-l", "1"], timeout=8))))
+            test.add_suffix(b)
+        spk.add(test)
+
+        # --- earpiece ---
+        ear = Adw.PreferencesGroup(title="Earpiece",
+                                   description="The small speaker at the top, for calls. Start low: it is loud close to the ear")
+        page.add(ear)
+        ev_row = Adw.ActionRow(title="Volume")
+        self.hw_ear = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        self.hw_ear.set_size_request(190, -1)
+        self.hw_ear.set_valign(Gtk.Align.CENTER)
+        self.hw_ear.connect("value-changed", lambda sc: (
+            ev_row.set_subtitle(f"{int(sc.get_value())}%"),
+            None if self.hw_block() else (self.hw_save(earpiece_pct=int(sc.get_value())), self.hw_ear_apply())))
+        ev_row.add_suffix(self.hw_ear)
+        ear.add(ev_row)
+        self.hw_extra = Adw.SwitchRow(title="Use as extra speaker",
+                                      subtitle="Also play music and other sound from the earpiece")
+        self.hw_extra.connect("notify::active", lambda sw, _p: None if self.hw_block() else (
+            self.hw_save(earpiece_media=sw.get_active()), self.hw_ear_apply()))
+        ear.add(self.hw_extra)
+        et = Adw.ActionRow(title="Test", subtitle="Tone on the earpiece only, at the volume above")
+        eb = Gtk.Button(label="Test", valign=Gtk.Align.CENTER)
+        eb.connect("clicked", lambda *_: self.hw_ear_test())
+        et.add_suffix(eb)
+        ear.add(et)
+
+        # --- microphone hardware (added to the existing Microphone group) ---
+        mg = self.snd_in["group"]
+        self.hw_mic = Adw.ComboRow(title="Which mic")
+        self.hw_mic.set_model(Gtk.StringList.new([m[0] for m in self.MIC_MODES]))
+        self.hw_mic.connect("notify::selected", lambda r, _p: None if self.hw_block() else
+                            run_bg(lambda i=r.get_selected(): [self.amix_set(k, v) for k, v in self.MIC_MODES[i][1].items()]))
+        mg.add(self.hw_mic)
+        gain_row = Adw.ActionRow(title="Sensitivity", subtitle="Hardware gain, 6 dB steps")
+        self.hw_gain = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 24, 6)
+        self.hw_gain.set_size_request(190, -1)
+        self.hw_gain.set_valign(Gtk.Align.CENTER)
+        self.hw_gain.set_round_digits(0)
+        for mark in (0, 6, 12, 18, 24):
+            self.hw_gain.add_mark(mark, Gtk.PositionType.BOTTOM, None)
+
+        def gain_changed(sc):
+            step = int(round(sc.get_value() / 6))
+            if sc.get_value() != step * 6:
+                sc.set_value(step * 6)
+                return
+            gain_row.set_subtitle(f"+{step * 6} dB")
+            if not self.hw_block():
+                self.snd_send("hw_gain", lambda v: (self.amix_set("PGA1 Volume", v),
+                                                    self.amix_set("PGA2 Volume", v)), step)
+
+        self.hw_gain.connect("value-changed", gain_changed)
+        gain_row.add_suffix(self.hw_gain)
+        mg.add(gain_row)
+        mt = Adw.ActionRow(title="Test", subtitle="Records 4 seconds, then plays it back")
+        mb = Gtk.Button(label="Record", valign=Gtk.Align.CENTER)
+        mb.connect("clicked", lambda *_: self.hw_mic_test(mb))
+        mt.add_suffix(mb)
+        mg.add(mt)
+
+        self.hw_widgets = [spk, ear, self.hw_mic, gain_row, mt]
+        run_bg(self.hw_read, self.hw_show)
+
+    def hw_block(self):
+        return self.snd_block or not self.hw_ok
+
+    def hw_read(self):
+        vals = {n: self.amix_get(n) for n in (
+            "Left PCM Playback Volume", "PGA1 Volume", "PGA_L_Mux", "PGA_R_Mux", "MISO0_MUX")}
+        return vals if vals["Left PCM Playback Volume"] is not None else None
+
+    def hw_show(self, vals):
+        if not vals:  # no mainline sound card (e.g. the vendor kernel): hide the hardware controls
+            for w in self.hw_widgets:
+                w.set_visible(False)
+            return
+        conf = self.hw_load()
+        self.hw_lim.set_value(-vals["Left PCM Playback Volume"] / 8)
+        self.hw_gain.set_value(6 * (vals["PGA1 Volume"] or 0))
+        mic = 2
+        if vals["PGA_R_Mux"] == "None":
+            mic = 0
+        elif vals["PGA_L_Mux"] == "None":
+            mic = 1
+        self.hw_mic.set_selected(mic)
+        self.hw_ear.set_value(conf.get("earpiece_pct", 30))
+        self.hw_extra.set_active(conf.get("earpiece_media", False))
+        self.hw_ok = True
+
+    def hw_ear_apply(self):
+        conf = self.hw_load()
+        att = self.ear_pct_to_att(conf.get("earpiece_pct", 30)) if conf.get("earpiece_media") else 1023
+        self.snd_send("hw_ear", lambda v: (self.amix_set("Earpiece AW88166 Profile Set", "Music"),
+                                           self.amix_set("Earpiece PCM Playback Volume", v)), att)
+
+    def hw_ear_test(self):
+        pct = int(self.hw_ear.get_value())
+        if pct == 0:
+            self.toast("Earpiece volume is 0")
+            return
+        self.toast("Playing on the earpiece...")
+
+        def work():
+            left = self.amix_get("Left PCM Playback Volume")
+            right = self.amix_get("Right PCM Playback Volume")
+            ear = self.amix_get("Earpiece PCM Playback Volume")
+            try:
+                self.amix_set("Left PCM Playback Volume", 720)
+                self.amix_set("Right PCM Playback Volume", 720)
+                self.amix_set("Earpiece AW88166 Profile Set", "Music")
+                self.amix_set("Earpiece PCM Playback Volume", self.ear_pct_to_att(pct))
+                path = os.path.join(GLib.get_user_runtime_dir(), "vegas-ear-test.wav")
+                import math, struct, wave
+                with wave.open(path, "wb") as w:  # 2 s, 660 Hz, both channels
+                    w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000)
+                    w.writeframes(b"".join(struct.pack("<hh", v, v) for v in (
+                        int(0.3 * 32767 * math.sin(2 * math.pi * 660 * n / 48000)) for n in range(96000))))
+                sh(["pw-play", path], timeout=8)
+            finally:
+                self.amix_set("Left PCM Playback Volume", left)
+                self.amix_set("Right PCM Playback Volume", right)
+                self.amix_set("Earpiece PCM Playback Volume", ear)
+
+        run_bg(work)
+
+    def hw_mic_test(self, button):
+        button.set_sensitive(False)
+        self.toast("Recording for 4 seconds: speak now")
+        path = os.path.join(GLib.get_user_runtime_dir(), "vegas-mic-test.wav")
+
+        def work():
+            sh(["timeout", "4", "pw-record", path], timeout=8)
+            GLib.idle_add(self.toast, "Playing back...")
+            sh(["pw-play", path], timeout=8)
+
+        run_bg(work, lambda *_: button.set_sensitive(True))
 
     def snd_slider(self, key, row, command):
         scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
@@ -1028,6 +1261,48 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             subtitle="MT6835 · Mali-G57 MC2 (120 Hz GPU) · Arch Linux ARM",
         )
         info_grp.add(self.dev_row)
+
+        if "/usr/local/lib/vegas-esim" not in _sys.path:
+            _sys.path.append("/usr/local/lib/vegas-esim")
+        try:
+            from vegas_esim_ui import IdentityGroup
+            page.add(IdentityGroup(self.toast))
+        except ImportError:
+            pass
+
+        if _os.path.exists("/usr/local/bin/vegas-gpu-turbo") and \
+                _os.path.exists("/sys/class/devfreq/13000000.gpu/max_freq"):
+            perf_grp = Adw.PreferencesGroup(title="Performance")
+            page.add(perf_grp)
+            gmodes = ["saver", "normal", "turbo", "ultra"]
+            gmhz = {}
+            try:
+                for ln in subprocess.run(["/usr/local/sbin/vegas-gpu-turbo-ctl", "list"], capture_output=True,
+                                         text=True, timeout=5).stdout.splitlines():
+                    k, v = ln.split()
+                    gmhz[k] = v
+            except Exception:
+                pass
+            glabels = [f"{t} · {gmhz.get(m, '?')} MHz" for t, m in
+                       (("Battery Saver", "saver"), ("Normal", "normal"), ("Turbo", "turbo"), ("Ultra Turbo", "ultra"))]
+            try:
+                gcur = subprocess.run(["/usr/local/bin/vegas-gpu-turbo"], capture_output=True,
+                                      text=True, timeout=5).stdout.strip()
+            except Exception:
+                gcur = "normal"
+            g_row = Adw.ComboRow(title="GPU Speed",
+                                 subtitle="Saver lasts longer; Turbo modes run hotter and use more battery")
+            g_row.set_model(Gtk.StringList.new(glabels))
+            g_row.set_selected(gmodes.index(gcur) if gcur in gmodes else 1)
+
+            def on_gpu(cr, _p):
+                m = gmodes[cr.get_selected()]
+                r = subprocess.run(["/usr/local/bin/vegas-gpu-turbo", m], capture_output=True, text=True)
+                self.toast(f"GPU speed: {glabels[gmodes.index(m)].split(' ·')[0]}" if r.returncode == 0
+                           else "Could not change GPU speed")
+
+            g_row.connect("notify::selected", on_gpu)
+            perf_grp.add(g_row)
 
         pwr_grp = Adw.PreferencesGroup(title="Dual-Boot &amp; Power")
         page.add(pwr_grp)
