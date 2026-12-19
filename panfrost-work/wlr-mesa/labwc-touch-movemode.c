@@ -115,6 +115,7 @@ static void mm_flag(void)
 	else unlink(path);
 }
 static void mm_ov_all(void);
+static bool mm_wob_step(void);
 static void mm_prev_hide(void);
 static int32_t mm_sw[10];
 static int mm_nsw;
@@ -151,7 +152,7 @@ void move_mode_toggle(void)
 	mm_ov_all();
 	if (mm_on) {
 		if (!mm_timer) mm_timer = wl_event_loop_add_timer(server.wl_event_loop, mm_timer_cb, NULL);
-		wl_event_source_timer_update(mm_timer, 200);
+		wl_event_source_timer_update(mm_timer, 16);
 	}
 }
 static void mm_unmax(struct view *v)
@@ -236,10 +237,10 @@ static void mm_ov_all(void)
 }
 static int mm_timer_cb(void *d)
 {
-	if (mm_on) {
-		mm_ov_all();
-		wl_event_source_timer_update(mm_timer, 200);
-	}
+	static int tick;
+	bool any = mm_wob_step();
+	if (mm_on && ++tick % 12 == 0) mm_ov_all();
+	if (mm_on || any) wl_event_source_timer_update(mm_timer, 16);
 	return 0;
 }
 static bool mm_pin_hit(struct view *v, double lx, double ly)
@@ -280,6 +281,106 @@ static void mm_prev_show(struct view *v, double lx, double ly)
 	wlr_scene_node_set_position(&mm_prev->node, box.x, box.y);
 	wlr_scene_rect_set_size(mm_prev, box.width, box.height);
 	wlr_scene_node_raise_to_top(&mm_prev->node);
+}
+
+/* ---- wobbly windows: the window is drawn as horizontal strips that swing on a chain of springs ---- */
+#include <wlr/types/wlr_xdg_shell.h>
+#include <wlr/types/wlr_compositor.h>
+#define WN 20
+struct mm_wob {
+	struct view *view; bool used; bool init, on;
+	struct wl_listener destroy;
+	float ox[WN], vx[WN];
+	int px, py;
+	struct wlr_scene_tree *tree;
+	struct wlr_scene_buffer *sb[WN];
+};
+static struct mm_wob mm_wobs[48];
+static void mm_wob_destroy(struct wl_listener *l, void *d)
+{
+	struct mm_wob *w = wl_container_of(l, w, destroy);
+	wl_list_remove(&w->destroy.link);
+	memset(w, 0, sizeof(*w));
+}
+static struct mm_wob *mm_wob_get(struct view *v)
+{
+	struct mm_wob *f = NULL;
+	for (int i = 0; i < 48; i++) {
+		if (mm_wobs[i].used && mm_wobs[i].view == v) return &mm_wobs[i];
+		if (!mm_wobs[i].used && !f) f = &mm_wobs[i];
+	}
+	if (!f) return NULL;
+	memset(f, 0, sizeof(*f));
+	f->used = true; f->view = v;
+	f->destroy.notify = mm_wob_destroy;
+	wl_signal_add(&v->events.destroy, &f->destroy);
+	return f;
+}
+static void mm_wob_off(struct mm_wob *w)
+{
+	if (w->tree) { wlr_scene_node_destroy(&w->tree->node); w->tree = NULL; }
+	if (w->on && w->view->content_tree) wlr_scene_node_set_enabled(&w->view->content_tree->node, true);
+	w->on = false;
+}
+static void mm_wob_render(struct mm_wob *w)
+{
+	struct view *v = w->view;
+	struct wlr_surface *surf = v->surface;
+	if (!surf || !surf->buffer || !v->content_tree) return;
+	int sw = surf->current.width, sh = surf->current.height;
+	int bw = surf->current.buffer_width, bh = surf->current.buffer_height;
+	if (sw <= 0 || sh <= 0 || bw <= 0 || bh <= 0) return;
+	int ox = v->content_tree->node.x, oy = v->content_tree->node.y;
+	struct wlr_xdg_surface *xs = wlr_xdg_surface_try_from_wlr_surface(surf);
+	if (xs) { ox -= xs->geometry.x; oy -= xs->geometry.y; }
+	if (!w->tree) {
+		w->tree = wlr_scene_tree_create(v->scene_tree);
+		for (int i = 0; i < WN; i++) w->sb[i] = wlr_scene_buffer_create(w->tree, &surf->buffer->base);
+		wlr_scene_node_lower_to_bottom(&w->tree->node);
+	}
+	wlr_scene_node_set_enabled(&v->content_tree->node, false);
+	w->on = true;
+	for (int i = 0; i < WN; i++) {
+		int y0 = i * sh / WN, y1 = (i + 1) * sh / WN;
+		int by0 = i * bh / WN, by1 = (i + 1) * bh / WN;
+		struct wlr_fbox src = { 0, by0, bw, by1 - by0 };
+		wlr_scene_buffer_set_buffer(w->sb[i], &surf->buffer->base);
+		wlr_scene_buffer_set_source_box(w->sb[i], &src);
+		wlr_scene_buffer_set_dest_size(w->sb[i], sw, y1 - y0);
+		wlr_scene_node_set_position(&w->sb[i]->node, ox + (int)lroundf(w->ox[i]), oy + y0);
+	}
+}
+/* one animation step for every window; returns true while anything is still swinging */
+static bool mm_wob_step(void)
+{
+	bool any = false;
+	struct view *v;
+	wl_list_for_each(v, &server.views, link) {
+		if (!v->mapped || !v->scene_tree) continue;
+		struct mm_wob *w = mm_wob_get(v);
+		if (!w) continue;
+		if (!w->init) { w->px = v->current.x; w->py = v->current.y; w->init = true; }
+		double dx = mm_on ? (v->current.x - w->px) : 0;
+		w->px = v->current.x; w->py = v->current.y;
+		if (dx > 120) dx = 120;
+		if (dx < -120) dx = -120;
+		for (int i = 0; i < WN; i++) w->ox[i] -= dx * (0.15 + 0.85 * i / (WN - 1));
+		float mx = 0, mv = 0;
+		for (int i = 0; i < WN; i++) {
+			float prev = i ? w->ox[i - 1] : 0, next = i < WN - 1 ? w->ox[i + 1] : w->ox[i];
+			float a = -0.07f * w->ox[i] + 0.30f * (prev - w->ox[i]) + 0.30f * (next - w->ox[i]);
+			w->vx[i] = (w->vx[i] + a) * 0.90f;
+			w->ox[i] += w->vx[i];
+			if (fabsf(w->ox[i]) > mx) mx = fabsf(w->ox[i]);
+			if (fabsf(w->vx[i]) > mv) mv = fabsf(w->vx[i]);
+		}
+		if (mx > 0.4f || mv > 0.08f) { mm_wob_render(w); any = true; }
+		else if (w->on || w->tree) {
+			for (int i = 0; i < WN; i++) w->ox[i] = w->vx[i] = 0;
+			mm_wob_off(w);
+		}
+	}
+	return any;
 }
 /* returns true when the touch was taken by move mode */
 static bool mm_down(struct seat *seat, struct wlr_touch_down_event *ev)
