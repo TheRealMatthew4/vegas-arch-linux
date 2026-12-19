@@ -97,6 +97,7 @@ static struct {
 	int ex_l, ex_r, ex_t, ex_b;
 	double sx, sy;
 	struct wlr_box start;
+	double lx, ly;
 	uint32_t t_down;
 } mm;
 static struct { uint32_t t; struct view *view; } mm_last;
@@ -110,6 +111,7 @@ static void mm_flag(void)
 	else unlink(path);
 }
 static void mm_ov_all(void);
+static void mm_prev_hide(void);
 static int32_t mm_sw[10];
 static int mm_nsw;
 static struct wlr_scene_rect *mm_black;
@@ -132,6 +134,7 @@ void move_mode_toggle(void)
 	mm.active = false;
 	mm_flag();
 	mm_nsw = 0;
+	mm_prev_hide();
 	if (mm_black) { wlr_scene_node_destroy(&mm_black->node); mm_black = NULL; }
 	if (mm_on) {
 		static const float blk[4] = {0, 0, 0, 1};
@@ -241,6 +244,40 @@ static bool mm_pin_hit(struct view *v, double lx, double ly)
 	int px = v->current.width - MM_PIN_SZ - MM_PIN_PAD;
 	return rx >= px - 6 && rx <= px + MM_PIN_SZ + 6 && ry >= 0 && ry <= MM_PIN_PAD + MM_PIN_SZ + 6;
 }
+
+/* ---- snapping: drop a moved window near a screen edge/corner ---- */
+#define MM_SNAP 30
+static struct wlr_scene_rect *mm_prev;
+static void mm_prev_hide(void)
+{
+	if (mm_prev) { wlr_scene_node_destroy(&mm_prev->node); mm_prev = NULL; }
+}
+/* returns edge mask (0 = no snap, 0xFF = maximize) and fills box with the target area */
+static int mm_snap_for(struct view *v, double lx, double ly, struct wlr_box *box)
+{
+	struct wlr_box ua = output_usable_area_in_layout_coords(v->output);
+	bool l = lx < ua.x + MM_SNAP, r = lx > ua.x + ua.width - MM_SNAP;
+	bool t = ly < ua.y + MM_SNAP, b = ly > ua.y + ua.height - MM_SNAP;
+	*box = ua;
+	if (t && !l && !r) return 0xFF;
+	int e = 0;
+	if (l) { e |= LAB_EDGE_LEFT; box->width = ua.width / 2; }
+	if (r) { e |= LAB_EDGE_RIGHT; box->x = ua.x + ua.width / 2; box->width = ua.width / 2; }
+	if (t) { e |= LAB_EDGE_TOP; box->height = ua.height / 2; }
+	if (b) { e |= LAB_EDGE_BOTTOM; box->y = ua.y + ua.height / 2; box->height = ua.height / 2; }
+	return e;
+}
+static void mm_prev_show(struct view *v, double lx, double ly)
+{
+	struct wlr_box box;
+	int e = mm_snap_for(v, lx, ly, &box);
+	if (!e) { mm_prev_hide(); return; }
+	static const float c[4] = {0.30f, 0.19f, 0.06f, 0.35f};
+	if (!mm_prev) mm_prev = lab_wlr_scene_rect_create(server.workspace_tree, 1, 1, c);
+	wlr_scene_node_set_position(&mm_prev->node, box.x, box.y);
+	wlr_scene_rect_set_size(mm_prev, box.width, box.height);
+	wlr_scene_node_raise_to_top(&mm_prev->node);
+}
 /* returns true when the touch was taken by move mode */
 static bool mm_down(struct seat *seat, struct wlr_touch_down_event *ev)
 {
@@ -277,6 +314,7 @@ static bool mm_motion(struct seat *seat, struct wlr_touch_motion_event *ev)
 	double lx, ly;
 	wlr_cursor_absolute_to_layout_coords(seat->cursor, &ev->touch->base, ev->x, ev->y, &lx, &ly);
 	double dx = lx - mm.sx, dy = ly - mm.sy;
+	mm.lx = lx; mm.ly = ly;
 	struct view *v = mm.view;
 	if (!mm.moved && dx * dx + dy * dy < 36) return true;
 	struct wlr_box ua = output_usable_area_in_layout_coords(v->output);
@@ -310,6 +348,7 @@ static bool mm_motion(struct seat *seat, struct wlr_touch_motion_event *ev)
 		mm_ov_draw(v);
 	} else {
 		view_move(v, g.x, g.y);
+		mm_prev_show(v, lx, ly);
 	}
 	return true;
 }
@@ -319,6 +358,14 @@ static bool mm_up(struct wlr_touch_up_event *ev)
 	if (!mm.active || ev->touch_id != mm.id) return false;
 	struct view *v = mm.view;
 	mm.active = false;
+	mm_prev_hide();
+	if (mm.moved && !(mm.ex_l || mm.ex_r || mm.ex_t || mm.ex_b)) {
+		struct wlr_box sb;
+		int e = mm_snap_for(v, mm.lx, mm.ly, &sb);
+		if (e == 0xFF) view_maximize(v, VIEW_AXIS_BOTH);
+		else if (e) view_snap_to_edge(v, (enum lab_edge)e, false, false);
+		mm_ov_draw(v);
+	}
 	if (!mm.moved && ev->time_msec - mm.t_down < 350) {
 		if (mm_last.view == v && ev->time_msec - mm_last.t < 380) {
 			view_toggle_maximize(v, VIEW_AXIS_BOTH);
