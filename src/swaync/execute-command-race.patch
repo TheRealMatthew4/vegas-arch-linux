@@ -1,0 +1,66 @@
+--- a/src/functions.vala
++++ b/src/functions.vala
+@@ -333,14 +333,22 @@
+                     null);
+ 
+                 // stdout:
++                // vegas: the reader must be gone before this coroutine finishes and before the pipe's
++                // fd is closed. Stock code left the watch alive after the child exited, so it could fire
++                // later into freed memory, or onto an fd number a newer command had reused (crashed
++                // under many commands at once).
+                 string res = "";
+                 IOChannel output = new IOChannel.unix_new (std_output);
+-                output.add_watch (IOCondition.IN | IOCondition.HUP, (channel, condition) => {
++                bool io_alive = true;
++                uint io_id = output.add_watch (IOCondition.IN | IOCondition.HUP, (channel, condition) => {
+                     if (condition == IOCondition.HUP) {
++                        io_alive = false;
+                         return false;
+                     }
+                     try {
+-                        if (channel.read_line (out res, null, null) == IOStatus.NORMAL) {
++                        string line;
++                        if (channel.read_line (out line, null, null) == IOStatus.NORMAL) {
++                            res = line;
+                             debug ("Exec output:\n%s", res);
+                         } else {
+                             res = "";
+@@ -348,9 +356,11 @@
+                         return true;
+                     } catch (IOChannelError e) {
+                         warning ("stdout: IOChannelError: %s", e.message);
++                        io_alive = false;
+                         return false;
+                     } catch (ConvertError e) {
+                         warning ("stdout: ConvertError: %s", e.message);
++                        io_alive = false;
+                         return false;
+                     }
+                 });
+@@ -359,8 +369,25 @@
+                 int end_status = 0;
+                 ChildWatch.add (child_pid, (pid, status) => {
+                     Process.close_pid (pid);
+-                    GLib.FileUtils.close (std_output);
+                     end_status = status;
++                    if (io_alive) {
++                        // pick up anything still in the pipe without blocking, then stop the reader
++                        try {
++                            output.set_flags (IOFlags.NONBLOCK);
++                            while (true) {
++                                string rest;
++                                if (output.read_line (out rest, null, null) != IOStatus.NORMAL) {
++                                    break;
++                                }
++                                res = rest;
++                            }
++                        } catch (Error e) {
++                            // nothing more to read
++                        }
++                        GLib.Source.remove (io_id);
++                        io_alive = false;
++                    }
++                    GLib.FileUtils.close (std_output);
+                     execute_command.callback ();
+                 });
+                 // Waits until `execute_command.callback()` is called above

@@ -32,3 +32,66 @@
              }
              this.label = label;
  
+@@ -54,36 +72,42 @@
+             if (gen != refresh_gen) {
+                 return;
+             }
+-            // text and colour are applied together, from the same refresh
+-            if (label_command != "" && lmsg.strip () != "") {
+-                this.label = lmsg.strip ();
++            // text and colour are applied together, from the same refresh. vegas: only touch what
++            // really changed; re-setting the same label/class/state every pass made GTK start and
++            // drop style transitions needlessly (and crashed once under very fast tapping)
++            string new_label = lmsg.strip ();
++            if (label_command != "" && new_label != "" && this.label != new_label) {
++                this.label = new_label;
+             }
+             if (update_command == "") {
+                 return;
+             }
+ 
+-            try {
+-                // remove trailing whitespaces
+-                Regex regex = new Regex ("\\s+$");
+-                string res = regex.replace (msg, msg.length, 0, "");
+-                GLib.SignalHandler.block (this, this.handler_id);
+-                // vegas: any other word means "on, in state <word>": style class state-<word>
++            string res = msg.strip ();
++            string new_class = "";
++            bool new_active = false;
++            if (res.up () == "TRUE") {
++                new_active = true;
++            } else if (res.up () == "FALSE" || res == "") {
++                new_active = false;
++            } else {
++                // any other word means "on, in state <word>": style class state-<word>
++                new_class = "state-" + res.down ();
++                new_active = true;
++            }
++            if (new_class != state_class) {
+                 if (state_class != "") {
+                     this.remove_css_class (state_class);
+-                    state_class = "";
+                 }
+-                if (res.up () == "TRUE") {
+-                    this.active = true;
+-                } else if (res.up () == "FALSE" || res == "") {
+-                    this.active = false;
+-                } else {
+-                    state_class = "state-" + res.down ();
+-                    this.add_css_class (state_class);
+-                    this.active = true;
++                if (new_class != "") {
++                    this.add_css_class (new_class);
+                 }
++                state_class = new_class;
++            }
++            if (this.active != new_active) {
++                GLib.SignalHandler.block (this, this.handler_id);
++                this.active = new_active;
+                 GLib.SignalHandler.unblock (this, this.handler_id);
+-            } catch (RegexError e) {
+-                warning ("RegexError: %s", e.message);
+             }
+         }
+     }
