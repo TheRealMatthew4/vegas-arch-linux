@@ -698,6 +698,21 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         osk_sw.connect("notify::active", on_osk)
         grp.add(osk_sw)
 
+        mm_flag = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"), "vegas-move-mode")
+        mm_sw = Adw.SwitchRow(
+            title="Move Windows (Experimental)",
+            subtitle="Drag, resize, pinch and snap windows. Tap the X at the bottom to turn it off",
+        )
+        mm_sw.set_active(os.path.exists(mm_flag))
+
+        def on_mm(sw, _p):
+            if sw.get_active() != os.path.exists(mm_flag):
+                sh(["wtype", "-M", "alt", "-k", "F12", "-m", "alt"])
+            self.toast("Move mode " + ("ON: tap X to leave" if sw.get_active() else "OFF"))
+
+        mm_sw.connect("notify::active", on_mm)
+        grp.add(mm_sw)
+
         man_row = Adw.ActionRow(
             title="Manual Orientation", subtitle="Force Portrait or Landscape"
         )
