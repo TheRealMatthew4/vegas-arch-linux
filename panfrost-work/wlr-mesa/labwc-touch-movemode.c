@@ -215,8 +215,8 @@ static void mm_ov_draw(struct view *v)
 		for (int i = 0; i < 9; i++) o->r[i] = mm_mk(o->tree, orange);
 	}
 	o->w = w; o->h = h; o->pinned = pinned;
-	mm_set(o->r[0], 0, 0, w, b, orange); mm_set(o->r[1], 0, h - b, w, b, orange);
-	mm_set(o->r[2], 0, 0, b, h, orange); mm_set(o->r[3], w - b, 0, b, h, orange);
+	(void)b; /* no gold outline any more: only the pin button is drawn */
+	for (int k = 0; k < 4; k++) wlr_scene_node_set_enabled(&o->r[k]->node, false);
 	int px = w - MM_PIN_SZ - MM_PIN_PAD, py = MM_PIN_PAD, cx = px + MM_PIN_SZ / 2;
 	const float *g = pinned ? ink : white;
 	mm_set(o->r[4], px, py, MM_PIN_SZ, MM_PIN_SZ, pinned ? orange : dark);
@@ -288,7 +288,8 @@ struct mm_wob {
 	struct view *view; bool used; bool init, on;
 	struct wl_listener destroy;
 	float ox[WN], vx[WN];
-	int px, py;
+	float oy[WN + 1], vy[WN + 1];
+	int px, py, py0;
 	struct wlr_scene_tree *tree;
 	struct wlr_scene_buffer *sb[WN];
 };
@@ -343,8 +344,10 @@ static void mm_wob_render(struct mm_wob *w)
 		struct wlr_fbox src = { 0, by0, bw, by1 - by0 };
 		wlr_scene_buffer_set_buffer(w->sb[i], &surf->buffer->base);
 		wlr_scene_buffer_set_source_box(w->sb[i], &src);
-		wlr_scene_buffer_set_dest_size(w->sb[i], sw, y1 - y0);
-		wlr_scene_node_set_position(&w->sb[i]->node, ox + (int)lroundf(w->ox[i]), oy + y0);
+		int ty0 = y0 + (int)lroundf(w->oy[i]), ty1 = y1 + (int)lroundf(w->oy[i + 1]);
+		if (ty1 <= ty0) ty1 = ty0 + 1;
+		wlr_scene_buffer_set_dest_size(w->sb[i], sw, ty1 - ty0);
+		wlr_scene_node_set_position(&w->sb[i]->node, ox + (int)lroundf(w->ox[i]), oy + ty0);
 	}
 }
 /* one animation step for every window; returns true while anything is still swinging */
@@ -357,7 +360,7 @@ static bool mm_wob_step(void)
 		if (!v->mapped || !v->scene_tree) continue;
 		struct mm_wob *w = mm_wob_get(v);
 		if (!w) continue;
-		if (!w->init) { w->px = v->current.x; w->py = v->current.y; w->init = true; }
+		if (!w->init) { w->px = v->current.x; w->py = v->current.y; w->py0 = v->current.y; w->init = true; }
 		double dx = mm_on ? (v->current.x - w->px) : 0;
 		w->px = v->current.x; w->py = v->current.y;
 		if (dx > 120) dx = 120;
@@ -374,9 +377,25 @@ static bool mm_wob_step(void)
 			if (fabsf(w->ox[i]) > mx) mx = fabsf(w->ox[i]);
 			if (fabsf(w->vx[i]) > mv) mv = fabsf(w->vx[i]);
 		}
+		double dy = mm_on ? (v->current.y - w->py0) : 0;
+		w->py0 = v->current.y;
+		if (dy > 120) dy = 120;
+		if (dy < -120) dy = -120;
+		for (int i = 1; i <= WN; i++) w->oy[i] -= dy * 0.5 * ((float)i / WN);
+		for (int i = 1; i <= WN; i++) {
+			float prev = w->oy[i - 1], next = i < WN ? w->oy[i + 1] : w->oy[i];
+			float a = -0.06f * w->oy[i] + 0.08f * (prev - w->oy[i]) + 0.08f * (next - w->oy[i]);
+			w->vy[i] = (w->vy[i] + a) * 0.85f;
+			w->oy[i] += w->vy[i];
+			if (w->oy[i] > 22) { w->oy[i] = 22; w->vy[i] = 0; }
+			if (w->oy[i] < -22) { w->oy[i] = -22; w->vy[i] = 0; }
+			if (fabsf(w->oy[i]) > mx) mx = fabsf(w->oy[i]);
+			if (fabsf(w->vy[i]) > mv) mv = fabsf(w->vy[i]);
+		}
 		if (mx > 0.4f || mv > 0.08f) { mm_wob_render(w); any = true; }
 		else if (w->on || w->tree) {
 			for (int i = 0; i < WN; i++) w->ox[i] = w->vx[i] = 0;
+			for (int i = 0; i <= WN; i++) w->oy[i] = w->vy[i] = 0;
 			mm_wob_off(w);
 		}
 	}
