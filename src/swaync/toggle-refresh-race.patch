@@ -1,0 +1,41 @@
+--- a/src/controlCenter/widgets/shared/toggleButton.vala
++++ b/src/controlCenter/widgets/shared/toggleButton.vala
+@@ -36,20 +36,31 @@
+             }
+         }
+ 
++        // vegas: every refresh gets a number; a refresh that is no longer the newest throws its
++        // result away, so a slow older one can never write stale text or colour over a newer one
++        private uint refresh_gen = 0;
++
+         public async void on_update () {
++            uint gen = ++refresh_gen;
++            string lmsg = "";
+             if (label_command != "") {
+-                string lmsg = "";
+                 yield Functions.execute_command (label_command, {}, out lmsg);
+-                if (lmsg.strip () != "") {
+-                    this.label = lmsg.strip ();
+-                }
++            }
++            string msg = "";
++            if (update_command != "") {
++                string[] env_additions = { "SWAYNC_TOGGLE_STATE=" + this.active.to_string () };
++                yield Functions.execute_command (this.update_command, env_additions, out msg);
++            }
++            if (gen != refresh_gen) {
++                return;
++            }
++            // text and colour are applied together, from the same refresh
++            if (label_command != "" && lmsg.strip () != "") {
++                this.label = lmsg.strip ();
+             }
+             if (update_command == "") {
+                 return;
+             }
+-            string msg = "";
+-            string[] env_additions = { "SWAYNC_TOGGLE_STATE=" + this.active.to_string () };
+-            yield Functions.execute_command (this.update_command, env_additions, out msg);
+ 
+             try {
+                 // remove trailing whitespaces
