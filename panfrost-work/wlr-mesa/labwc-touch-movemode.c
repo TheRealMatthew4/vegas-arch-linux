@@ -99,7 +99,9 @@ static struct {
 	double sx, sy;
 	struct wlr_box start;
 	double lx, ly;
-	bool pinch;
+	bool pinch, pend;
+	struct wlr_box pg;
+	uint32_t last_cfg;
 	int32_t id2;
 	double p1x, p1y, p2x, p2y, d0;
 	uint32_t t_down;
@@ -162,7 +164,7 @@ static void mm_unmax(struct view *v)
 #define MM_PIN_SZ 38
 #define MM_PIN_PAD 6
 struct mm_ov { struct view *view; struct wlr_scene_tree *tree; struct wl_listener destroy; bool used;
-	int w, h; bool pinned; struct wlr_scene_rect *r[9]; };
+	int w, h; bool pinned; struct wlr_scene_rect *r[24]; };
 static struct mm_ov mm_ovs[48];
 static void mm_ov_destroy(struct wl_listener *l, void *d);
 static void mm_ov_destroy(struct wl_listener *l, void *d)
@@ -212,7 +214,7 @@ static void mm_ov_draw(struct view *v)
 	if (o->tree && o->w == w && o->h == h && o->pinned == pinned) return; /* nothing changed */
 	if (!o->tree) {
 		o->tree = wlr_scene_tree_create(v->scene_tree);
-		for (int i = 0; i < 9; i++) o->r[i] = mm_mk(o->tree, orange);
+		for (int i = 0; i < 24; i++) o->r[i] = mm_mk(o->tree, orange);
 	}
 	o->w = w; o->h = h; o->pinned = pinned;
 	(void)b; /* no gold outline any more: only the pin button is drawn */
@@ -224,6 +226,14 @@ static void mm_ov_draw(struct view *v)
 	mm_set(o->r[6], cx - 5, py + 12, 10, 10, g);
 	mm_set(o->r[7], cx - 10, py + 21, 20, 3, g);
 	mm_set(o->r[8], cx - 1, py + 24, 3, 8, g);
+	{ /* close button, left of the pin: dark square with a drawn X */
+		int xx = px - MM_PIN_SZ - 8;
+		mm_set(o->r[9], xx, py, MM_PIN_SZ, MM_PIN_SZ, dark);
+		for (int k = 0; k < 7; k++) {
+			mm_set(o->r[10 + k], xx + 8 + 3 * k, py + 8 + 3 * k, 3, 3, white);
+			mm_set(o->r[17 + k], xx + 8 + 3 * k, py + 26 - 3 * k, 3, 3, white);
+		}
+	}
 }
 static void mm_ov_all(void)
 {
@@ -239,6 +249,12 @@ static int mm_timer_cb(void *d)
 	if (mm_on && ++tick % 12 == 0) mm_ov_all();
 	if (mm_on || any) wl_event_source_timer_update(mm_timer, 16);
 	return 0;
+}
+static bool mm_close_hit(struct view *v, double lx, double ly)
+{
+	double rx = lx - v->current.x, ry = ly - v->current.y;
+	int xx = v->current.width - MM_PIN_SZ - MM_PIN_PAD - MM_PIN_SZ - 8;
+	return rx >= xx - 6 && rx <= xx + MM_PIN_SZ + 6 && ry >= 0 && ry <= MM_PIN_PAD + MM_PIN_SZ + 6;
 }
 static bool mm_pin_hit(struct view *v, double lx, double ly)
 {
@@ -434,12 +450,16 @@ static bool mm_down(struct seat *seat, struct wlr_touch_down_event *ev)
 		return true; /* home screen, edge-swipe catchers, quick menu: ignored in move mode */
 	}
 	view_move_to_front(v); /* raise only: focusing would pop up the on-screen keyboard */
+	if (mm_close_hit(v, lx, ly)) {
+		view_close(v);
+		return true;
+	}
 	if (mm_pin_hit(v, lx, ly)) {
 		view_toggle_always_on_top(v);
 		mm_ov_draw(v);
 		return true;
 	}
-	mm.active = true; mm.moved = false; mm.pinch = false; mm.lx = 0; mm.ly = 0; mm.id = ev->touch_id; mm.view = v;
+	mm.active = true; mm.moved = false; mm.pinch = false; mm.pend = false; mm.last_cfg = 0; mm.lx = 0; mm.ly = 0; mm.id = ev->touch_id; mm.view = v;
 	mm.sx = lx; mm.sy = ly; mm.start = v->current; mm.t_down = ev->time_msec;
 	mm.was_max = v->maximized != VIEW_AXIS_NONE;
 	double rx = lx - v->current.x, ry = ly - v->current.y;
@@ -469,8 +489,12 @@ static bool mm_motion(struct seat *seat, struct wlr_touch_motion_event *ev)
 		if (g.y < ua.y) g.y = ua.y;
 		if (g.x + g.width > ua.x + ua.width) g.x = ua.x + ua.width - g.width;
 		if (g.y + g.height > ua.y + ua.height) g.y = ua.y + ua.height - g.height;
-		view_move_resize(pv, g);
-		mm_ov_draw(pv);
+		mm.pg = g; mm.pend = true;
+		if (ev->time_msec - mm.last_cfg >= 50) {
+			mm.last_cfg = ev->time_msec; mm.pend = false;
+			view_move_resize(pv, g);
+			mm_ov_draw(pv);
+		}
 		return true;
 	}
 	if (!mm.active || ev->touch_id != mm.id) return false;
@@ -507,8 +531,12 @@ static bool mm_motion(struct seat *seat, struct wlr_touch_motion_event *ev)
 		g.x = x1; g.y = y1; g.width = x2 - x1; g.height = y2 - y1;
 	}
 	if (mm.ex_l || mm.ex_r || mm.ex_t || mm.ex_b) {
-		view_move_resize(v, g);
-		mm_ov_draw(v);
+		mm.pg = g; mm.pend = true;
+		if (ev->time_msec - mm.last_cfg >= 40) {
+			mm.last_cfg = ev->time_msec; mm.pend = false;
+			view_move_resize(v, g);
+			mm_ov_draw(v);
+		}
 	} else {
 		view_move(v, g.x, g.y);
 		mm_prev_show(v, lx, ly);
@@ -519,6 +547,7 @@ static bool mm_up(struct wlr_touch_up_event *ev)
 {
 	if (mm_swallowed(ev->touch_id, true)) return true;
 	if (mm.active && mm.pinch && (ev->touch_id == mm.id || ev->touch_id == mm.id2)) {
+		if (mm.pend) { view_move_resize(mm.view, mm.pg); mm_ov_draw(mm.view); mm.pend = false; }
 		int32_t other = ev->touch_id == mm.id ? mm.id2 : mm.id;
 		if (mm_nsw < 10) mm_sw[mm_nsw++] = other; /* ignore the finger still down */
 		mm.active = false; mm.pinch = false;
@@ -526,6 +555,7 @@ static bool mm_up(struct wlr_touch_up_event *ev)
 	}
 	if (!mm.active || ev->touch_id != mm.id) return false;
 	struct view *v = mm.view;
+	if (mm.pend) { view_move_resize(v, mm.pg); mm_ov_draw(v); mm.pend = false; }
 	mm.active = false;
 	mm_prev_hide();
 	if (mm.moved && !(mm.ex_l || mm.ex_r || mm.ex_t || mm.ex_b)) {
