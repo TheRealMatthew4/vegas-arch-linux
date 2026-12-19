@@ -1,0 +1,34 @@
+--- a/src/controlCenter/widgets/shared/toggleButton.vala
++++ b/src/controlCenter/widgets/shared/toggleButton.vala
+@@ -6,6 +6,7 @@
+         private string label_command;
+         private string state_class = "";
+         private ulong handler_id;
++        private uint poll_id = 0;
+ 
+         public ToggleButton (string label, string command, string update_command, bool active,
+                              string label_command = "") {
+@@ -14,6 +15,23 @@
+             this.label_command = label_command;
+             if (label_command != "") {
+                 this.add_css_class ("cycle");
++                // vegas: while the panel is showing, re-read the mode every 1.5 s so any text or
++                // colour that got out of step (a tap flips the toggle, a heat-guard step-down, a
++                // refresh that lost a race) corrects itself without another tap
++                this.map.connect (() => {
++                    if (poll_id == 0) {
++                        poll_id = GLib.Timeout.add (1500, () => {
++                            on_update.begin ();
++                            return true;
++                        });
++                    }
++                });
++                this.unmap.connect (() => {
++                    if (poll_id != 0) {
++                        GLib.Source.remove (poll_id);
++                        poll_id = 0;
++                    }
++                });
+             }
+             this.label = label;
+ 
