@@ -50,3 +50,7 @@ Non-destructive Arch Linux ARM bring-up for the **Motorola Moto G Power 2026** (
 - Compiled & zero-warning validated DTB: `$HOME/mt6835-mainline/build/mt6835-motorola-vegas.dtb`
 - Source DTS: `dts/mediatek/mt6835.dtsi` + `dts/mediatek/mt6835-motorola-vegas.dts`
 - GPL reference drivers for upstream porting: `gpl-reference/` (`clk-mt6835*.c`, `pinctrl-mt6835.c`, `mt6835-clk.h`, `mt6835-pinfunc.h`)
+
+## License
+
+MIT for the original code, with upstream patches and GPL-marked files keeping their own licences. See [`LICENSE`](LICENSE) and [`NOTICE.md`](NOTICE.md).
