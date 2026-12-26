@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Messages
+Comment=Send and receive texts
+Exec=/usr/local/bin/vegas-gpu messages /usr/local/bin/vegas-messages
+Icon=mail-unread-symbolic
+Terminal=false
+Categories=Utility;Telephony;
+X-Purism-FormFactor=Workstation;Mobile;

@@ -1,0 +1,15 @@
+#!/bin/sh
+# vegas-usb-rescue: root shell on the USB serial port (/dev/ttyGS0) that runs
+# entirely from RAM, so it still works if the root filesystem (SD card) is gone.
+# Only runs while /etc/vegas-usb-rescue exists (development aid).
+R=/run/vegas-rescue
+mkdir -p $R/bin
+cp /usr/local/lib/vegas-rescue/busybox $R/busybox
+$R/busybox --install -s $R/bin
+for i in $(seq 1 30); do [ -c /dev/ttyGS0 ] && break; sleep 1; done
+exec $R/busybox sh -c "
+export PATH=$R/bin HOME=/run PS1='vegas-rescue# '
+while true; do
+	$R/busybox setsid -c $R/busybox sh -i </dev/ttyGS0 >/dev/ttyGS0 2>&1
+	$R/busybox sleep 1
+done"

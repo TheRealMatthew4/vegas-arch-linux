@@ -1,0 +1,13 @@
+[Unit]
+Description=Phone GPS for GeoClue (NMEA socket, GPS powered only while in use)
+After=vegas74-wifi.service
+Requires=vegas74-wifi.service
+
+[Service]
+ExecStartPre=/usr/local/sbin/vegas-android-mount
+ExecStart=/usr/local/sbin/vegas-gps-share
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+#!/bin/sh
+# GPU speed mode: saver | normal | turbo | ultra (no argument: print the current mode)
+case "${1:-get}" in
+  saver|normal|turbo|ultra|get) a=${1:-get} ;;
+  *) echo "usage: vegas-gpu-turbo [saver|normal|turbo|ultra]" >&2; exit 2 ;;
+esac
+if [ "$(id -u)" -eq 0 ]; then exec /usr/local/sbin/vegas-gpu-turbo-ctl $a; fi
+exec sudo -n /usr/local/sbin/vegas-gpu-turbo-ctl $a

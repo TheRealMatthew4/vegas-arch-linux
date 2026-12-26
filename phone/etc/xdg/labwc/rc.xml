@@ -1,0 +1,61 @@
+<?xml version="1.0"?>
+<labwc_config>
+  <touch deviceName="fts_ts" mapToOutput="DSI-1" mouseEmulation="no" />
+  <touch deviceName="vegas-touch-proxy" mapToOutput="DSI-1" mouseEmulation="no" />
+  <keyboard>
+    <default />
+    <keybind key="XF86AudioRaiseVolume">
+      <action name="Execute" command="sh -c &apos;wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 5%+&apos;" />
+    </keybind>
+    <keybind key="XF86AudioLowerVolume">
+      <action name="Execute" command="wpctl set-volume @DEFAULT_AUDIO_SINK@ 5%-" />
+    </keybind>
+    <keybind key="XF86AudioMute">
+      <action name="Execute" command="wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle" />
+    </keybind>
+    <keybind key="W-d">
+      <action name="ToggleShowDesktop" />
+    </keybind>
+    <keybind key="A-F12">
+      <action name="ToggleMoveMode" />
+    </keybind>
+    <keybind key="A-F4">
+      <action name="Close" />
+    </keybind>
+  </keyboard>
+  <mouse>
+    <default />
+    <context name="Frame">
+      <mousebind button="A-Left" action="Drag"><action name="None" /></mousebind>
+      <mousebind button="A-Right" action="Drag"><action name="None" /></mousebind>
+    </context>
+    <context name="Client">
+      <mousebind button="A-Left" action="Drag"><action name="None" /></mousebind>
+      <mousebind button="A-Right" action="Drag"><action name="None" /></mousebind>
+    </context>
+    <context name="Root">
+      <mousebind button="Left" action="Press"><action name="None" /></mousebind>
+      <mousebind button="Right" action="Press"><action name="None" /></mousebind>
+      <mousebind button="Middle" action="Press"><action name="None" /></mousebind>
+    </context>
+  </mouse>
+  <windowRules>
+    <windowRule identifier="chrome-www.google.com__maps*" serverDecoration="no" />
+    <windowRule identifier="org.archvegas.Camera" serverDecoration="no" />
+    <windowRule identifier="io.github.rinigus.PureMaps" serverDecoration="no" />
+    <windowRule identifier="chrome-m.youtube.com__*" serverDecoration="no" />
+    <windowRule identifier="chrome-discord.com__*" serverDecoration="no" />
+    <windowRule identifier="onboard" serverDecoration="no" skipTaskbar="yes">
+      <action name="ToggleAlwaysOnTop" />
+    </windowRule>
+    <windowRule identifier="Onboard" serverDecoration="no" skipTaskbar="yes">
+      <action name="ToggleAlwaysOnTop" />
+    </windowRule>
+    <windowRule identifier="*" type="normal" serverDecoration="no">
+      <action name="Maximize" />
+    </windowRule>
+    <windowRule identifier="hdos*" fixedPosition="yes" serverDecoration="no">
+      <action name="Maximize" />
+    </windowRule>
+  </windowRules>
+</labwc_config>

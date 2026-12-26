@@ -1,0 +1,8 @@
+#!/bin/sh
+eval "$(sed -n '/^d=/,/^}$/p' /usr/local/sbin/vegas-load-modules)"
+load aw862x_haptic_nv_v1.ko
+load flashlight.ko
+load flashlights-orlando-ocp8135-pwm.ko
+# Allow alarm/wheel to trigger vibration and read flashlight safely via helper
+chmod 664 /sys/class/leds/vibrator/duration /sys/class/leds/vibrator/activate 2>/dev/null || true
+chgrp input /sys/class/leds/vibrator/duration /sys/class/leds/vibrator/activate 2>/dev/null || true

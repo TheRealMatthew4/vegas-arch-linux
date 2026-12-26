@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Desktop Mode
+Comment=Switch to XFCE Desktop Mode
+Exec=/usr/local/bin/vegas-ui-mode desktop
+Icon=preferences-desktop
+Terminal=false
+Categories=System;Settings;

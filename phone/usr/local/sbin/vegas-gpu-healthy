@@ -1,0 +1,13 @@
+#!/bin/sh
+# After a Panfrost boot: once the desktop has been up for 40 s the boot counts as good. If it never comes up,
+# reboot: the marker left by vegas-gpu-select makes the next boot use the Arm driver.
+[ -e /dev/mali0 ] && exit 0
+[ -e /var/lib/vegas-gpu-attempt ] || exit 0
+ok=0
+for i in $(seq 90); do
+  if pgrep -x labwc >/dev/null; then ok=$((ok+1)); else ok=0; fi
+  if [ $ok -ge 20 ]; then rm -f /var/lib/vegas-gpu-attempt; logger -t vegas-gpu-healthy "Panfrost desktop is up"; exit 0; fi
+  sleep 2
+done
+logger -t vegas-gpu-healthy "the Panfrost desktop did not come up: rebooting into the Arm driver"
+systemctl reboot

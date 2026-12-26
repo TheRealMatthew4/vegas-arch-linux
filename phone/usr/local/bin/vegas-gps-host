@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+"""Chromium native-messaging host: stream the phone's position from GeoClue while the browser listens."""
+import json, struct, sys
+import gi
+gi.require_version("Geoclue", "2.0")
+from gi.repository import Geoclue, GLib
+
+loop = GLib.MainLoop()
+
+
+def send(location):
+    speed, heading = location.get_property("speed"), location.get_property("heading")
+    data = json.dumps({"lat": location.get_property("latitude"), "lon": location.get_property("longitude"),
+                       "acc": max(location.get_property("accuracy"), 3),
+                       "speed": speed if speed >= 0 else None, "heading": heading if heading >= 0 else None}).encode()
+    sys.stdout.buffer.write(struct.pack("=I", len(data)) + data)
+    sys.stdout.buffer.flush()
+
+
+def ready(_source, result):
+    global client
+    try:
+        client = Geoclue.Simple.new_finish(result)
+    except GLib.Error as e:
+        print(e.message, file=sys.stderr)
+        return loop.quit()
+    client.connect("notify::location", lambda *_: send(client.get_location()))
+    if client.get_location():
+        send(client.get_location())
+
+
+def stdin_closed(channel, condition):
+    if condition & GLib.IOCondition.HUP or not sys.stdin.buffer.raw.read(4096):
+        loop.quit()
+        return False
+    return True
+
+
+GLib.io_add_watch(GLib.IOChannel.unix_new(0), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, stdin_closed)
+Geoclue.Simple.new("org.archvegas.Maps", Geoclue.AccuracyLevel.EXACT, None, ready)
+loop.run()

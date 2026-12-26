@@ -1,0 +1,239 @@
+#!/usr/bin/python3
+"""Mobile data on the eSIM.  vegas-cell run | down | status
+run    (vegas-cell.service) connect, then keep /run/vegas-cell/state current and reconnect if the link is lost
+down   drop the connection and switch the radios off (the modem itself stays up)
+The eSIM lives inside the NXP SN220 NFC chip, so the NFC driver has to be loaded first."""
+import json, os, re, struct, subprocess, sys, time
+
+STATE = "/run/vegas-cell/state"
+DEV = "ccmni1"
+APN_FILE = "/etc/vegas-phone/apn"
+TEMPLATE = "/var/lib/vegas-modem/mipc-frames.txt"
+FRAMES = "/run/vegas-cell/frames.txt"
+OPERATORS = {"310410": "AT&T", "311480": "Verizon", "310260": "T-Mobile"}
+
+
+def log(msg):
+    print("vegas-cell:", msg, flush=True)
+
+
+def run(*cmd, timeout=60):
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout).stdout
+    except subprocess.TimeoutExpired:
+        return ""
+
+
+def put(state, **extra):
+    os.makedirs(os.path.dirname(STATE), mode=0o755, exist_ok=True)
+    with open(STATE + ".new", "w") as f:
+        json.dump(dict(state=state, **extra), f)
+    os.chmod(STATE + ".new", 0o644)
+    os.replace(STATE + ".new", STATE)
+
+
+def at(*cmds, slot2=True):
+    if slot2:
+        cmds = ("AT+ESUO=5",) + cmds + ("AT+ESUO=4",)
+    return run("vegas-at", *cmds, timeout=90)
+
+
+def apn_frame(frame, apn):
+    """The captured data-call request with its two copies of the access point name replaced."""
+    name, out, i = apn.encode(), b"", 16
+    while i + 4 <= len(frame):
+        t, n = struct.unpack_from("<HH", frame, i)
+        v = frame[i + 4:i + 4 + n]
+        i += 4 + ((n + 3) & ~3)
+        if t == 0x101:
+            v = name + b"\0"
+        elif t == 0x10d:        # byte 1 = name length, name from byte 4 in a 100 byte field
+            v = v[:1] + bytes([len(name)]) + v[2:4] + name.ljust(100, b"\0") + v[104:]
+        out += struct.pack("<HH", t, len(v)) + v + b"\0" * (-len(v) % 4)
+    return frame[:14] + struct.pack("<H", len(out)) + out
+
+
+def write_frames():
+    with open(TEMPLATE) as f:
+        frames = dict(line.split() for line in f if line.strip())
+    try:
+        with open(APN_FILE) as f:
+            apn = f.read().strip()
+    except FileNotFoundError:
+        apn = ""
+    if apn:
+        frames["DATA_ACT_CALL_REQ"] = apn_frame(bytes.fromhex(frames["DATA_ACT_CALL_REQ"]), apn).hex()
+    os.makedirs(os.path.dirname(FRAMES), exist_ok=True)
+    with open(FRAMES, "w") as f:
+        f.writelines(f"{k} {v}\n" for k, v in frames.items())
+
+
+def md_ready():
+    try:
+        with open("/sys/kernel/ccci/boot") as f:
+            return "md1:4" in f.read()
+    except FileNotFoundError:     # modem modules not loaded yet
+        return False
+
+
+def start_modem():
+    mainline = not os.uname().release.startswith("5.")
+    if mainline:
+        run("/usr/local/sbin/vegas-nfc-up")
+    elif subprocess.run(["grep", "-q", "^nxp_i2c ", "/proc/modules"]).returncode:
+        run("insmod", f"/usr/lib/modules/{os.uname().release}/archvegas/second-stage/nxp_i2c.ko")
+    if subprocess.run(["systemctl", "is-active", "-q", "vegas-modem"]).returncode:
+        log("starting the modem")
+        if mainline:    # the modem start needs the Android chroot mounted; it can start once per boot
+            run("bash", "/usr/local/sbin/vegas-android-mount")
+        run("systemd-run", "--unit=vegas-modem", "--collect", "-p", "KillMode=control-group",
+            "/usr/local/sbin/vegas-modem-start619" if mainline else "/usr/local/sbin/vegas-modem-start")
+    for _ in range(60):
+        if md_ready():
+            time.sleep(8)
+            return
+        time.sleep(2)
+    raise RuntimeError("modem did not start")
+
+
+def registered():
+    return bool(re.search(r"\+CEREG: \d,(1|5)\b", at("AT+CEREG?")))
+
+
+def address():
+    m = re.search(r'\+CGPADDR: 0,"(\d+\.\d+\.\d+\.\d+)"', at("AT+CGPADDR=0"))
+    return m.group(1) if m and m.group(1) != "0.0.0.0" else None
+
+
+def signal():
+    """(bars 0-4, operator, technology)"""
+    out = at("AT+CESQ", "AT+COPS?")
+    bars = 0
+    m = re.search(r"\+CESQ: ([\d,]+)", out)
+    if m:
+        v = [int(x) for x in m.group(1).split(",")]
+        rsrp = v[5] if len(v) > 5 and v[5] != 255 else (v[7] if len(v) > 7 else 255)
+        if rsrp != 255:
+            dbm = rsrp - 141
+            bars = sum(dbm >= t for t in (-124, -115, -105, -95))
+    operator, tech = "", ""
+    m = re.search(r'\+COPS: \d,\d,"([^"]*)",(\d+)', out)
+    if m:
+        operator = OPERATORS.get(m.group(1), m.group(1))
+        act = int(m.group(2))
+        tech = "5G" if act in (11, 12, 13) else "LTE" if act in (7, 10) else "3G" if act >= 2 else "2G"
+    return bars, operator, tech
+
+
+def connect():
+    put("connecting", note="switching the radio on")
+    at("AT+CMEE=2", "AT+EFUN=3", slot2=False)
+    time.sleep(8)
+    if "READY" not in at("AT+CPIN?"):
+        at("AT+ESIMPOWER=0", "AT+ESIMPOWER=1")
+        time.sleep(12)
+    if "READY" not in at("AT+CPIN?"):
+        raise RuntimeError("eSIM not ready")
+    put("connecting", note="looking for the network")
+    for _ in range(30):
+        if registered():
+            break
+        time.sleep(5)
+    else:
+        raise RuntimeError("no network")
+    put("connecting", note="setting up data")
+    write_frames()
+    run("vegas-mipc", FRAMES,
+        "DATA_SET_DATA_ALLOW_REQ", "DATA_ACT_CALL_REQ", timeout=90)
+    addr = address()
+    if not addr:
+        raise RuntimeError("no IP address")
+    run("ip", "addr", "flush", "dev", DEV)
+    run("ip", "link", "set", DEV, "up")
+    run("ip", "addr", "add", addr + "/32", "dev", DEV)
+    run("ip", "route", "replace", "default", "dev", DEV, "metric", "700")   # Wi-Fi (600) stays preferred
+    run("resolvectl", "dns", DEV, "8.8.8.8", "8.8.4.4")
+    log("mobile data is up")
+    return addr
+
+
+def online():
+    """True if anything answers over the mobile link."""
+    for host in ("8.8.8.8", "1.1.1.1"):
+        if "bytes from" in run("ping", "-I", DEV, "-c1", "-W5", host, timeout=10):
+            return True
+    return False
+
+
+def reset():
+    """Drop the old data call completely; reconnecting on top of it can leave a dead link."""
+    unlink()
+    at("AT+EFUN=0", slot2=False)
+    time.sleep(3)
+
+
+def unlink():
+    run("ip", "addr", "flush", "dev", DEV)          # takes the routes with it
+    run("ip", "link", "set", DEV, "down")
+
+
+def down():
+    unlink()
+    if md_ready():
+        at("AT+EFUN=0", slot2=False)
+    put("off")
+    log("off")
+
+
+def serve():
+    addr, misses, checked = None, 0, 0
+    put("connecting", note="starting the modem")
+    while True:
+        try:
+            if not addr:
+                start_modem()
+                addr = connect()
+                misses, checked = 0, time.monotonic()
+            elif not md_ready():
+                raise RuntimeError("the modem stopped")
+            elif not registered():
+                put("connecting", note="no signal")
+                time.sleep(10)
+                continue
+            elif address() != addr:
+                log("address changed, reconnecting")
+                reset()
+                addr = None
+                continue
+            elif time.monotonic() - checked >= 30:
+                misses = 0 if online() else misses + 1
+                # after a miss, look again on the next pass instead of in 30 s
+                checked = time.monotonic() if not misses else 0
+                if misses >= 3:
+                    log("no traffic, reconnecting")
+                    reset()
+                    addr = None
+                    continue
+            bars, operator, tech = signal()
+            put("on", bars=bars, operator=operator, tech=tech)
+            time.sleep(10)
+        except RuntimeError as e:
+            log(str(e))
+            addr = None
+            unlink()
+            put("error", note=str(e))
+            time.sleep(30)
+
+
+if __name__ == "__main__":
+    what = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if what == "run":
+        serve()
+    elif what == "down":
+        down()
+    else:
+        try:
+            with open(STATE) as f:
+                print(f.read())
+        except FileNotFoundError:
+            print('{"state": "off"}')

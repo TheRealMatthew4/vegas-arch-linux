@@ -1,0 +1,31 @@
+#!/usr/bin/python3
+"""Power up the NXP SN220E NFC chip (the eSIM lives inside it) on the mainline kernel."""
+import os, socket, struct, subprocess, sys, time
+subprocess.run(["modprobe", "nxp-nci_i2c"], check=False)
+for _ in range(30):
+    if os.path.exists("/sys/class/nfc/nfc0"):
+        break
+    time.sleep(0.5)
+else:
+    sys.exit("no nfc0")
+for r in os.listdir("/sys/class/rfkill"):
+    p = f"/sys/class/rfkill/{r}"
+    if open(p + "/name").read().startswith("nfc"):
+        open(p + "/soft", "w").write("0")
+def attr(t, v):
+    n = 4 + len(v); return struct.pack("HH", n, t) + v + b"\0" * (-n % 4)
+def msg(typ, flags, cmd, attrs, seq):
+    ga = struct.pack("BBH", cmd, 1, 0) + attrs
+    return struct.pack("IHHII", 16 + len(ga), typ, flags, seq, os.getpid()) + ga
+s = socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, 16); s.bind((0, 0))
+s.send(msg(0x10, 1, 3, attr(2, b"nfc\0"), 1))
+d = s.recv(4096); fid = None; off = 20
+while off < len(d):
+    l, t = struct.unpack_from("HH", d, off)
+    if t == 1: fid = struct.unpack_from("H", d, off + 4)[0]
+    off += (l + 3) & ~3
+s.send(msg(fid, 5, 2, attr(1, struct.pack("I", 0)), 2))   # NFC_CMD_DEV_UP
+r = s.recv(4096)
+err = struct.unpack_from("i", r, 16)[0] if struct.unpack_from("H", r, 4)[0] == 2 else 0
+if err not in (0, -16):   # -EBUSY: already up
+    sys.exit(f"nfc up failed {err}")

@@ -1,0 +1,11 @@
+[Unit]
+Description=Load Moto G Power 2026 haptics (aw862x) and flashlight (ocp8135) drivers
+After=vegas-load-modules.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vegas-hw-extras-load
+
+[Install]
+WantedBy=multi-user.target

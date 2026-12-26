@@ -1,0 +1,25 @@
+#!/bin/sh
+# Quick Settings "Camera Services" toggle.  is-on prints true/false.
+if [ "${1:-}" = is-on ]; then
+    # "activating" counts as on so the button stays lit while the services start
+    if systemctl is-active -q vegas-webcam || [ -e "${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-camsvc-starting" ]; then
+        echo true
+    else
+        echo false
+    fi
+    exit 0
+fi
+mark=${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-camsvc-starting
+if [ "${SWAYNC_TOGGLE_STATE:-false}" = true ]; then
+    : > "$mark"
+    notify-send -t 4000 "Camera Services" "Starting…" 2>/dev/null
+    if sudo -n /usr/local/sbin/vegas-camsvc on >/dev/null 2>&1; then
+        notify-send -t 3000 "Camera Services" "On: programs can use “Phone camera”" 2>/dev/null
+    else
+        notify-send "Camera Services" "Could not start the camera" 2>/dev/null
+    fi
+    rm -f "$mark"
+else
+    rm -f "$mark"
+    sudo -n /usr/local/sbin/vegas-camsvc off >/dev/null 2>&1
+fi

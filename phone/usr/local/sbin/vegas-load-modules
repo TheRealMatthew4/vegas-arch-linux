@@ -1,0 +1,20 @@
+#!/bin/sh
+d=/usr/lib/modules/$(uname -r)/archvegas
+SEEN=" "
+modname() { n=${1##*/}; n=${n%.ko}; echo "$n" | tr - _; }
+find_ko() { for s in second-stage first-stage; do [ -f "$d/$s/$1" ] && { echo "$d/$s/$1"; return; }; done; }
+load() {
+  local m=$1 x p f
+  case "$SEEN" in *" $m "*) return 0 ;; esac
+  SEEN="$SEEN$m "
+  grep -q "^$(modname "$m") " /proc/modules && return 0
+  for p in $(cat "$d"/*/modules.softdep 2>/dev/null | grep "^softdep $(modname "$m") pre:" | sed 's/.*pre://'); do load "${p%.ko}.ko"; done
+  for x in $(cat "$d"/*/modules.dep 2>/dev/null | grep -m1 "/$m:" | cut -d: -f2); do load "${x##*/}"; done
+  f=$(find_ko "$m"); [ -n "$f" ] || { echo "missing: $m"; return 1; }
+  insmod "$f" 2>/run/vegas-insmod.err || { echo "failed: $m: $(cat /run/vegas-insmod.err)"; return 1; }
+}
+for stage in first-stage second-stage; do
+  [ -f "$d/$stage.list" ] || continue
+  while read -r m; do [ -n "$m" ] && load "${m##*/}"; done < "$d/$stage.list"
+done
+echo "vegas-load-modules: $(wc -l < /proc/modules) modules loaded"

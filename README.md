@@ -14,6 +14,12 @@ Non-destructive Arch Linux ARM bring-up for the **Motorola Moto G Power 2026** (
   - `out/boot-archvegas.img` — Android boot image header v4 (`Image.gz` + embedded non-destructive `/archinit`), for **RAM-only `fastboot boot`**
   - `out/archvegas-sdcard.img` — `ext4` (`LABEL=archvegas`) Arch Linux ARM rootfs pre-loaded with all `399` stock `vegas` `.ko` modules, `hci_vhci.ko`, `17 MB` stock `vegas` firmware, USB-C Ethernet (`10.55.0.1` + DHCP), and SSH key login (`out/archvegas_ed25519`)
 
+## Phone software on Linux 7.4
+
+[`src/phone/`](src/phone/) has the Phone and Messages apps and the cellular service (calls, texts, mobile data).
+[`phone/`](phone/) has the system scripts, services and desktop settings. The sections below describe the
+earlier Linux 5.15 bring-up.
+
 ## Safety Guarantees
 
 - **NEVER flash `lk`, `logo`, `preloader`, `seccfg`, `frp`, `nvram`, `nvdata`, `persist`, or `md1img`.**

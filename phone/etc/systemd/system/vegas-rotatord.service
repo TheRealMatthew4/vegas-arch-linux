@@ -1,0 +1,12 @@
+[Unit]
+Description=Moto G Power 2026 auto-rotation daemon (MT6835 hf_manager accelerometer)
+After=multi-user.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/vegas-rotatord
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

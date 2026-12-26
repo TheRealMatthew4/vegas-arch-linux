@@ -1,0 +1,11 @@
+# no "vegas-" prefix: the 7.4 initramfs holds those units back unless they are on its keep list
+[Unit]
+Description=Calls and call audio for the vegas phone
+After=vegas74-wifi.service phone-gps.service
+
+[Service]
+ExecStart=/usr/local/sbin/vegas-phoned
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

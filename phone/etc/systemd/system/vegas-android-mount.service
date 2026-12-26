@@ -1,0 +1,9 @@
+[Unit]
+Description=Mount Android runtime at /opt/android-full and binderfs
+After=local-fs.target vegas-modules.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/bash /usr/local/sbin/vegas-android-mount
+[Install]
+WantedBy=vegas-android.target

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Chromium Mobile
+Comment=Chromium (GPU) with Mobile User-Agent & Viewport
+Exec=/usr/local/bin/chromium-mobile %U
+Icon=chromium
+Terminal=false
+Categories=Network;WebBrowser;

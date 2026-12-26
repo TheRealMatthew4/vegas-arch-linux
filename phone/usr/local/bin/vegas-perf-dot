@@ -1,0 +1,18 @@
+#!/bin/sh
+# Top-bar performance dot. Green in Battery Saver. In Turbo/Ultra Turbo it is yellow/red
+# only while the auto-boost has the CPU overclock engaged (/run/vegas-cpu-boost holds
+# the clock in force: "turbo" or "ultra"); otherwise the bar's normal colour.
+m=$(cat /etc/vegas-gpu-turbo 2>/dev/null)
+b=$(cat /run/vegas-cpu-boost 2>/dev/null)
+case "$m" in
+  saver) c=saver; t="Battery Saver" ;;
+  turbo|ultra)
+    [ "$m" = ultra ] && t="Ultra Turbo" || t="Turbo"
+    case "$b" in
+      ultra) c=ultra; t="$t: overclock on (3.0 GHz)" ;;
+      turbo) c=turbo; t="$t: overclock on (2.7 GHz)" ;;
+      *) c=normal; t="$t: waiting for load" ;;
+    esac ;;
+  *) c=normal; t="Normal" ;;
+esac
+printf '{"text":"󰝥","class":"%s","tooltip":"Performance: %s"}\n' "$c" "$t"

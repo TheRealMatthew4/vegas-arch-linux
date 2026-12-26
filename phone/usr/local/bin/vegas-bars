@@ -1,0 +1,26 @@
+#!/bin/bash
+SOCK="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/vegas-bars.sock"
+CMD="${1:-status}"
+if [ "$CMD" = "set-manual" ]; then
+  if [ "${2:-false}" = "true" ] || [ "${2:-0}" = "1" ]; then
+    CMD="manual-on"
+  else
+    CMD="manual-off"
+  fi
+fi
+python3 - "$SOCK" "$CMD" << "PYEOF"
+import socket, sys
+sock_path, cmd = sys.argv[1], sys.argv[2]
+try:
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.0)
+    s.connect(sock_path)
+    s.sendall((cmd + "\n").encode())
+    out = s.recv(1024).decode("utf-8", "replace")
+    s.close()
+    sys.stdout.write(out)
+except Exception:
+    if cmd == "is-manual":
+        print("false")
+    sys.exit(0)
+PYEOF

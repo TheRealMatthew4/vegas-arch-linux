@@ -23,13 +23,19 @@ reset_display() {
 }
 [ "$(cat /run/vegas-screen/state)" = off ] || { echo "screen is on, not sleeping"; exit 2; }
 async=$(cat /sys/power/pm_async)
+# 7.4: the kernel brings the display back itself, and Wi-Fi has to be off (we bypass systemd's sleep hooks)
+v7=0; case $(uname -r) in 7.*) v7=1 ;; esac
 bt=0
+wifi=
 
 restore() {
     udevadm control --start-exec-queue
     rmmod vegas_btif_delay 2>/dev/null
     echo "$async" > /sys/power/pm_async
-    [ -e $CHK/pd-chk-mt6835 ] || echo pd-chk-mt6835 > $CHK/bind
+    [ ! -d $CHK ] || [ -e $CHK/pd-chk-mt6835 ] || echo pd-chk-mt6835 > $CHK/bind
+    [ $v7 = 0 ] || /usr/local/sbin/vegas74-wifi on
+    # NetworkManager loops in the password handshake unless it is switched off across the sleep
+    [ "$wifi" != enabled ] || nmcli radio wifi on
     [ $bt = 1 ] && systemctl start --no-block vegas-bt
 }
 trap restore EXIT
@@ -40,23 +46,38 @@ trap 'exit 1' INT TERM
 # the Bluetooth bridge keeps the chip link (btif) busy
 systemctl is-active -q vegas-bt && bt=1 && systemctl stop vegas-bt && sleep 3
 # the radio's "screen off" message has to drain before the chip link sleeps
-grep -q '^vegas_btif_delay ' /proc/modules || insmod /usr/local/lib/vegas-sleep/vegas_btif_delay.ko || exit 1
+# (on 6.19 the ported btif driver waits for the link itself)
+case $(uname -r) in 5.*) grep -q '^vegas_btif_delay ' /proc/modules || insmod /usr/local/lib/vegas-sleep/vegas_btif_delay.ko || exit 1;; esac
 # going to sleep makes udev run v4l_id on the video devices, which then cannot be frozen
 udevadm settle --timeout=10
 udevadm control --stop-exec-queue
 echo 0 > /sys/power/pm_async
+if [ $v7 = 1 ]; then
+    wifi=$(nmcli radio wifi); [ "$wifi" != enabled ] || nmcli radio wifi off
+    /usr/local/sbin/vegas74-wifi off
+fi
 
 # the power button may have been pressed while we were getting ready
 [ "$(cat /run/vegas-screen/state)" = off ] || { echo "screen turned on, not sleeping"; exit 2; }
+# the light goes out in deep sleep anyway: switch it off so the button does not claim otherwise
+[ ! -e /sys/class/leds/white:torch ] || /usr/local/bin/vegas-torch off >/dev/null
 echo 0 > /sys/class/rtc/rtc0/wakealarm
-[ -n "$1" ] && echo "+$1" > /sys/class/rtc/rtc0/wakealarm
+# wake 30 s before the next alarm of the Clocks app, so that everything runs again when it rings
+wake=$1
+next=$(timeout 10 /usr/local/sbin/vegas-next-alarm)
+if [ -n "$next" ]; then
+    next=$((next - 30))
+    [ $next -ge 20 ] || { echo "an alarm is about to ring, not sleeping"; exit 2; }
+    [ -n "$wake" ] && [ "$wake" -le $next ] || wake=$next
+fi
+[ -n "$wake" ] && echo "+$wake" > /sys/class/rtc/rtc0/wakealarm
 sync
 echo mem > /sys/power/state
 rc=$?
 # undo the pre-sleep changes first: with them still in place the display reset had no effect
 trap - EXIT INT TERM
 restore
-reset_display
+[ $v7 = 1 ] || reset_display
 # the reset closes the app switcher's surfaces: USR1 makes its start script run a new one
 for p in $(ps -eo pid=,args= | awk 'NF==3 && $3=="/usr/local/bin/vegas-switcher"{print $1}'); do kill -USR1 "$p"; done
 exit $rc

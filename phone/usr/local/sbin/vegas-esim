@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+"""Read-only: state of the second SIM slot and whether it holds an eUICC. Never prints the EID."""
+import re, runpy, sys, time
+
+sys.argv = ["vegas-at"]                      # reuse vegas-at's port handling, send nothing
+at = runpy.run_path("/usr/local/sbin/vegas-at")
+fd, read_reply = at["fd"], at["read_reply"]
+import os
+
+def cmd(c, wait=8):
+    os.write(fd, (c + "\r").encode())
+    return read_reply(wait)
+
+def show(label, text):
+    text = re.sub(r"[0-9A-Fa-f]{10,}", "<hidden>", text)
+    print(label, "->", " | ".join(l for l in text.splitlines() if l.strip() and not l.startswith("AT")))
+
+try:
+    cmd("AT+CMEE=2")
+    show("select slot 2", cmd("AT+ESUO=5"))
+    for _ in range(8):
+        r = cmd("AT+CPIN?")
+        if "busy" not in r:
+            break
+        time.sleep(5)
+    show("slot 2 PIN state", r)
+    show("slot 2 inserted", cmd("AT+ESIMS?"))
+    r = cmd('AT+CCHO="A0000005591010FFFFFFFF8900000100"', 15)
+    m = re.search(r"^(?:\+CCHO:\s*)?(\d+)\s*$", r, re.M)
+    if not m:
+        show("eSIM chip (ISD-R)", r)
+    else:
+        ch = m.group(1)
+        print("eSIM chip (ISD-R) -> present, channel opened")
+        apdu = "81E2910006BF3E035C015A"       # ES10c GetEID
+        r = cmd('AT+CGLA=%s,%d,"%s"' % (ch, len(apdu), apdu), 15)
+        print("EID read ->", "ok (32 digits, not shown)" if re.search(r"BF3E125A10[0-9A-F]{32}9000", r, re.I)
+              else re.sub(r"[0-9A-Fa-f]{10,}", "<hidden>", r).split())
+        cmd("AT+CCHC=%s" % ch)
+finally:
+    cmd("AT+ESUO=4")

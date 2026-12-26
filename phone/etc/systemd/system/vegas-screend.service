@@ -1,0 +1,9 @@
+[Unit]
+Description=Moto G Power 2026 power-button screen sleep/wake daemon
+After=vegas-modules.service
+[Service]
+ExecStart=/usr/local/sbin/vegas-screend
+Restart=always
+RestartSec=2
+[Install]
+WantedBy=multi-user.target

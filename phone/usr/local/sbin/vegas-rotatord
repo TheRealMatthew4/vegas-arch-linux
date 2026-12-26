@@ -1,0 +1,163 @@
+#!/usr/bin/python3
+import os, select, signal, struct, subprocess, sys, time
+
+LOCK_FILE = "/tmp/vegas-rotate-lock"
+BL_PATH = "/sys/class/backlight/aw99703-bl/brightness"
+USER_UID = 1000
+USER_GID = 1000
+WAYLAND_SOCK = f"/run/user/{USER_UID}/wayland-0"
+
+running = True
+def stop(_sig, _frm):
+    global running
+    running = False
+
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+
+def screen_on():
+    try:
+        return int(open(BL_PATH).read().strip()) > 0
+    except Exception:
+        return True
+
+def apply_transform(t):
+    if not os.path.exists(WAYLAND_SOCK):
+        return False
+    env = {
+        "PATH": "/usr/local/bin:/usr/bin",
+        "XDG_RUNTIME_DIR": f"/run/user/{USER_UID}",
+        "WAYLAND_DISPLAY": "wayland-0",
+    }
+    def drop_privs():
+        os.setgid(USER_GID)
+        os.setuid(USER_UID)
+    r = subprocess.run(
+        ["wlr-randr", "--output", "DSI-1", "--transform", t],
+        env=env, preexec_fn=drop_privs,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5
+    )
+    return r.returncode == 0
+
+IIO = "/sys/bus/iio/devices"
+
+def find_iio_accel():
+    try:
+        for d in sorted(os.listdir(IIO)):
+            try:
+                if open(f"{IIO}/{d}/name").read().strip() == "lsm6dso_accel":
+                    return f"{IIO}/{d}"
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return None
+
+def wait_for_sensor():
+    for _ in range(90):
+        if os.path.exists("/dev/hf_manager"):
+            return "hf", None
+        d = find_iio_accel()
+        if d:
+            return "iio", d
+        if not running:
+            sys.exit(0)
+        time.sleep(1)
+    return None, None
+
+kind, iiodir = wait_for_sensor()
+if not kind:
+    sys.exit("vegas-rotatord: no accelerometer found (/dev/hf_manager or lsm6dso_accel)")
+
+fd = None
+cmd_off = None
+if kind == "hf":
+    fd = os.open("/dev/hf_manager", os.O_RDWR)
+    cmd_on = struct.pack("<BBBBqq32s", 1, 1, 0, 0, 200_000_000, 0, b"")
+    cmd_off = struct.pack("<BBBBqq32s", 1, 0, 0, 0, 0, 0, b"")
+    os.write(fd, cmd_on)
+else:
+    # Mainline: LSM6DSO on SPI via the st_lsm6dsx driver. Readings are scaled to mm/s^2 so the
+    # thresholds below (about 9800 = 1 g) stay the same as with the old hub.
+    scale = float(open(f"{iiodir}/in_accel_scale").read())
+    # The chip sleeps between sysfs reads and a read waits for a fresh sample, so a slow sample rate makes
+    # every read take seconds. 416 Hz brings a 3-axis read down to about 35 ms.
+    try:
+        open(f"{iiodir}/sampling_frequency", "w").write("416")
+    except OSError:
+        pass
+    def read_axis(n):
+        return int(open(f"{iiodir}/in_accel_{n}_raw").read()) * scale * 1000.0
+
+def next_sample():
+    """Return (x, y, z) or None when nothing new arrived."""
+    if kind == "hf":
+        r, _, _ = select.select([fd], [], [], 1.0)
+        if not r:
+            return None
+        buf = os.read(fd, 76 * 8)
+        if not buf or len(buf) < 76:
+            return None
+        off = (len(buf) // 76 - 1) * 76
+        ev = buf[off:off+76]
+        _, stype, _, _, _ = struct.unpack("<qBBBB", ev[:12])
+        if stype != 1:
+            return None
+        return struct.unpack("<3i", ev[12:24])
+    time.sleep(0.06)
+    try:
+        return (read_axis("x"), read_axis("y"), read_axis("z"))
+    except (OSError, ValueError):
+        return None
+
+current = "normal"
+pending = None
+pending_cnt = 0
+
+try:
+    while running:
+        smp = next_sample()
+        if smp is None:
+            continue
+        x, y, z = smp
+
+        if os.path.exists(LOCK_FILE) or not screen_on():
+            pending = None
+            pending_cnt = 0
+            continue
+
+        # Ignore nearly-flat orientations so phone stays stable on a table
+        if abs(z) > 8400:
+            pending = None
+            pending_cnt = 0
+            continue
+
+        want = None
+        if y > 5800 and abs(y) > abs(x) * 1.25:
+            want = "normal"
+        elif x > 5800 and abs(x) > abs(y) * 1.25:
+            want = "270"
+        elif x < -5800 and abs(x) > abs(y) * 1.25:
+            want = "90"
+
+        if want and want != current:
+            if want == pending:
+                pending_cnt += 1
+            else:
+                pending = want
+                pending_cnt = 1
+            if pending_cnt >= 3:  # 3 reads in a row, about a third of a second
+                if apply_transform(want):
+                    current = want
+                pending = None
+                pending_cnt = 0
+        else:
+            pending = None
+            pending_cnt = 0
+finally:
+    if fd is not None:
+        try:
+            os.write(fd, cmd_off)
+            os.close(fd)
+        except Exception:
+            pass

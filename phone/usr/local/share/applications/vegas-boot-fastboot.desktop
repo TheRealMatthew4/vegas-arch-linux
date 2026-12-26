@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Fastboot
+Comment=Reboot to bootloader
+Exec=sudo /usr/local/sbin/reboot-bootloader
+Icon=utilities-terminal
+Terminal=false
+Categories=System;

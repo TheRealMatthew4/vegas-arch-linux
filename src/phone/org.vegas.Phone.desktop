@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Phone
+Comment=Make and answer calls
+Exec=/usr/local/bin/vegas-gpu dialer /usr/local/bin/vegas-dialer
+Icon=call-start-symbolic
+Terminal=false
+Categories=Utility;Telephony;
+X-Purism-FormFactor=Workstation;Mobile;

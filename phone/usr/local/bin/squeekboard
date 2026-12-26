@@ -1,0 +1,20 @@
+#!/bin/sh
+# Keyboard chooser behind the "squeekboard" name that the session and the bar button start.
+# ~/.config/osk-choice holds: tuxosk (default), stevia or squeekboard. Switch with: vegas-osk <name>
+choice=$(cat "$HOME/.config/osk-choice" 2>/dev/null)
+[ -e "$HOME/.config/use-squeekboard" ] && choice=squeekboard
+running() { pgrep -u "$(id -u)" -x "$1" >/dev/null; }
+case ${choice:-tuxosk} in
+  stevia)
+    if [ -x /opt/stevia/usr/bin/phosh-osk-stevia ]; then
+        running phosh-osk-stevi && exit 0
+        exec env GTK_THEME=Adwaita:dark POS_DEBUG=force-completion \
+            GSETTINGS_SCHEMA_DIR=/opt/stevia/usr/share/glib-2.0/schemas /opt/stevia/usr/bin/phosh-osk-stevia
+    fi ;;
+  tuxosk)
+    if [ -x /usr/local/bin/tuxosk ]; then
+        running tuxosk && exit 0
+        exec /usr/local/bin/tuxosk
+    fi ;;
+esac
+exec env GTK_THEME=Adwaita:dark /usr/bin/squeekboard "$@"

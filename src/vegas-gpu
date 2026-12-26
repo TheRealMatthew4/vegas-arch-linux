@@ -7,4 +7,6 @@ export VEGAS_GPU="$name"
 if [ -e "$XDG_RUNTIME_DIR/$name.software" ]; then
   GSK_RENDERER=cairo exec "$@"
 fi
+# Panfrost: Mesa draws on the GPU directly
+[ -e /dev/mali0 ] || GSK_RENDERER=gl exec "$@"
 GSK_RENDERER=gl exec /usr/local/bin/hybris-run "$@"

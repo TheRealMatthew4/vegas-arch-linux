@@ -1,0 +1,9 @@
+#!/bin/sh
+# top bar: missed calls and unread texts. "open" opens the matching app.
+if [ "$1" = open ]; then
+  case "$(cat /run/vegas-phone-badge 2>/dev/null)" in
+    *'"open": "messages"'*) exec gtk-launch org.vegas.Messages ;;
+    *) exec gtk-launch org.vegas.Phone ;;
+  esac
+fi
+cat /run/vegas-phone-badge 2>/dev/null || echo '{"text": ""}'

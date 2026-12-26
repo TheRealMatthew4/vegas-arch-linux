@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Phone Mode
+Comment=Switch to Mobile Phone Shell
+Exec=/usr/local/bin/vegas-ui-mode phone
+Icon=phone
+Terminal=false
+Categories=System;Settings;

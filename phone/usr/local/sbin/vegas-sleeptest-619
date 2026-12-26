@@ -1,0 +1,27 @@
+#!/bin/bash
+# vegas-sleeptest-619 [seconds] [cycles]: suspend/resume test for the 6.19 kernel.
+# Unplugs the USB gadget in software (mtu3 refuses to suspend while a PC is
+# connected), runs vegas-sleep with an RTC alarm, plugs USB back, and logs.
+# Run detached (systemd-run); follow /root/sleeptest.log over Wi-Fi.
+S=${1:-20}; N=${2:-1}
+LOG=/root/sleeptest.log
+G=/sys/kernel/config/usb_gadget/g1/UDC
+UDC=$(cat $G)
+exec >>$LOG 2>&1
+echo "=== $(date +%T) start: $N cycle(s) of ${S}s, udc=$UDC"
+replug() { [ -n "$UDC" ] && [ -z "$(cat $G)" ] && echo "$UDC" > $G; }
+trap replug EXIT
+echo off > /run/vegas-screen/ctl; sleep 2
+echo "" > $G; sleep 1
+for i in $(seq 1 $N); do
+	ok0=$(cat /sys/power/suspend_stats/success); f0=$(cat /sys/power/suspend_stats/fail)
+	t0=$(date +%s)
+	/usr/local/sbin/vegas-sleep "$S"; rc=$?
+	t1=$(date +%s)
+	echo "cycle $i: rc=$rc slept_for=$((t1 - t0))s success=$(( $(cat /sys/power/suspend_stats/success) - ok0 )) fail=$(( $(cat /sys/power/suspend_stats/fail) - f0 )) last_failed=$(cat /sys/power/suspend_stats/last_failed_dev 2>/dev/null)"
+	echo "  root fs ok: $(touch /root/.sleeptest-rw && echo yes || echo NO)  mmc: $(ls /sys/class/mmc_host/mmc0/ | grep -c mmc0:)"
+	sleep 5
+done
+replug
+echo "=== $(date +%T) done"
+dmesg | grep -E "PM: suspend|failed to suspend|failed to resume|error -|Card stuck|card .* removed|btif.*waits|s2idle|Wakeup|wakeup" | tail -25

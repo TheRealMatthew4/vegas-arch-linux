@@ -1,0 +1,25 @@
+#!/usr/bin/env python3
+# Size the swaync quick settings panel to fit the current display scale.
+# Usage: vegas-qs-fit [SCALE]   (default: ~/.vegas-scale)
+import json, os, subprocess, sys
+from pathlib import Path
+
+home = Path.home()
+try:
+    scale = float(sys.argv[1] if len(sys.argv) > 1 else (home / ".vegas-scale").read_text())
+except (OSError, ValueError):
+    scale = 2.0
+# Short side of the 1080x2388 panel, so the width fits in any orientation.
+avail = int(1080 / scale)
+
+cfg = json.loads(Path("/etc/xdg/swaync/config.json").read_text())
+margins = cfg["control-center-margin-left"] + cfg["control-center-margin-right"]
+cfg["control-center-width"] = min(cfg["control-center-width"], avail - margins)
+cfg["notification-window-width"] = min(cfg["notification-window-width"], avail - margins)
+
+out = home / ".config/swaync/config.json"
+out.parent.mkdir(parents=True, exist_ok=True)
+out.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n")
+
+if subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "swaync"], capture_output=True).returncode == 0:
+    subprocess.run(["swaync-client", "-R", "-sw"], timeout=10, capture_output=True)

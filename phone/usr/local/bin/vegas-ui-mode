@@ -1,0 +1,50 @@
+#!/bin/bash
+# Escape the caller's systemd cgroup (e.g. swaync.service) so killing
+# swaync does not get this script and its children killed by cgroup cleanup.
+# Do not hand a GPU app's library setup on to the desktop we start
+if [ -n "$VEGAS_GPU" ]; then
+  unset VEGAS_GPU LD_LIBRARY_PATH LD_PRELOAD HYBRIS_LD_LIBRARY_PATH EGL_PLATFORM
+  export GSK_RENDERER=cairo
+fi
+if [ -z "$VEGAS_UI_ESCAPED" ]; then
+  exec systemd-run --user --scope --collect --quiet --setenv=VEGAS_UI_ESCAPED=1 /usr/local/bin/vegas-ui-mode "$@"
+fi
+MODE="${1:-phone}"
+echo "$MODE" > "$HOME/.vegas-ui-mode"
+export XDG_RUNTIME_DIR="/run/user/$(id -u)"
+export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+export WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+if [ -f "$XDG_RUNTIME_DIR/vegas-bard.pid" ]; then
+  kill "$(cat "$XDG_RUNTIME_DIR/vegas-bard.pid")" 2>/dev/null || true
+fi
+pkill -u "$USER" -x waybar 2>/dev/null || true
+pkill -u "$USER" -x swaybg 2>/dev/null || true
+pkill -u "$USER" -x nwg-drawer 2>/dev/null || true
+pkill -u "$USER" -x vegas-drawer 2>/dev/null || true
+pkill -u "$USER" -f vegas-switcher 2>/dev/null || true
+pkill -u "$USER" -x xfce4-panel 2>/dev/null || true
+pkill -u "$USER" -x xfdesktop 2>/dev/null || true
+pkill -u "$USER" -x nm-applet 2>/dev/null || true
+pkill -u "$USER" -x blueman-applet 2>/dev/null || true
+sleep 0.3
+if [ "$MODE" = "desktop" ]; then
+  systemctl --user stop swaync.service 2>/dev/null || true
+  nohup xfce4-panel </dev/null >/dev/null 2>&1 &
+  nohup xfdesktop </dev/null >/dev/null 2>&1 &
+  (sleep 1 && nohup nm-applet </dev/null >/dev/null 2>&1 & nohup blueman-applet </dev/null >/dev/null 2>&1 &) &
+else
+  WP=$(ls "$HOME/.config/vegas-wallpaper".* /usr/local/share/backgrounds/vegas-wallpaper.* /usr/share/backgrounds/xfce/*.jpg /usr/share/backgrounds/xfce/*.png /usr/share/backgrounds/xfce/*.svg 2>/dev/null | head -n1 || true)
+  if [ -n "$WP" ]; then
+    nohup swaybg -i "$WP" -m fill </dev/null >/dev/null 2>&1 &
+    # On the Panfrost driver (no /dev/mali0) the wallpaper drawn this early stays black: draw it again once the desktop has settled
+    [ -e /dev/mali0 ] || (sleep 6 && pkill -u "$USER" -x swaybg; nohup swaybg -i "$WP" -m fill </dev/null >/dev/null 2>&1 &) &
+  else
+    nohup swaybg -c "#101826" </dev/null >/dev/null 2>&1 &
+  fi
+  nohup waybar -c /etc/vegas-phone/waybar-top.jsonc -s /etc/vegas-phone/waybar.css </dev/null >/tmp/waybar-top.log 2>&1 &
+  nohup waybar -c /etc/vegas-phone/waybar-bottom.jsonc -s /etc/vegas-phone/waybar.css </dev/null >/tmp/waybar-bottom.log 2>&1 &
+  nohup /usr/local/bin/vegas-drawer-start </dev/null >/tmp/vegas-drawer.log 2>&1 &
+  nohup /usr/local/bin/vegas-switcher-start </dev/null >/tmp/vegas-switcher.log 2>&1 &
+  systemctl --user start swaync.service 2>/dev/null || GSK_RENDERER=cairo nohup swaync </dev/null >/tmp/swaync.log 2>&1 &
+  (sleep 0.6 && nohup /usr/local/bin/vegas-bard </dev/null >/tmp/vegas-bard.log 2>&1 &) &
+fi

@@ -1,0 +1,33 @@
+#!/bin/sh
+# Bottom bar close button: closes the drawer if it is open, otherwise the focused window (Alt+F4).
+# One tap used to fire this several times in the same second, and every extra Alt+F4 would close
+# the next window too. Presses within 0.8 s of the last accepted one are ignored.
+# Each press is logged to /tmp/vegas-close.log so a button that "does nothing" can be diagnosed.
+F=${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-drawer-open
+LOG=/tmp/vegas-close.log
+LAST=${XDG_RUNTIME_DIR:-/tmp}/vegas-close-last
+[ "$(stat -c %s "$LOG" 2>/dev/null || echo 0)" -gt 100000 ] && : > "$LOG"
+now=$(date +%s%N | cut -c1-13)
+last=$(cat "$LAST" 2>/dev/null || echo 0)
+if [ $((now - last)) -lt 800 ]; then
+  echo "$(date +%T.%3N) press ignored (repeat within 0.8 s)" >> "$LOG"
+  exit 0
+fi
+echo "$now" > "$LAST"
+echo "$(date +%T.%3N) press: flag=$([ -e "$F" ] && echo yes || echo no)" >> "$LOG"
+MM=${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-move-mode
+if [ -e "$MM" ]; then
+  # move mode is on (experimental): the X just leaves it
+  wtype -M alt -k F12 -m alt 2>>"$LOG"
+  echo "$(date +%T.%3N)  -> left move mode" >> "$LOG"
+  exit 0
+fi
+if [ -e "$F" ]; then
+  gapplication action org.archvegas.Drawer close 2>>"$LOG"
+  sleep 0.6
+  rm -f "$F"
+  echo "$(date +%T.%3N)  -> closed the drawer" >> "$LOG"
+else
+  wtype -M alt -k F4 -m alt 2>>"$LOG"
+  echo "$(date +%T.%3N)  -> sent Alt+F4, wtype exit=$?" >> "$LOG"
+fi

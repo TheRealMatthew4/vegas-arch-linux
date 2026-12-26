@@ -1,0 +1,71 @@
+{
+  "layer": "overlay",
+  "position": "top",
+  "height": 36,
+  "spacing": 5,
+  "on-sigusr1": "hide",
+  "on-sigusr2": "show",
+  "modules-left": ["clock", "custom/cell", "custom/phonebadge"],
+  "modules-center": ["custom/notch"],
+  "modules-right": ["network", "bluetooth", "wireplumber", "custom/battery", "custom/perf"],
+  // Empty block reserving the camera hole. Keep it the only centre module.
+  "custom/notch": { "format": " ", "tooltip": false },
+  "clock": {
+    "format": "{:%I:%M %p}",
+    "tooltip-format": "{:%A, %B %d}",
+    "on-click": "swaync-client -t -sw"
+  },
+  "custom/phonebadge": {
+    "exec": "/usr/local/bin/vegas-phone-bar",
+    "return-type": "json",
+    "interval": 3,
+    "on-click": "/usr/local/bin/vegas-phone-bar open"
+  },
+  "custom/cell": {
+    "exec": "/usr/local/bin/vegas-cell-bar",
+    "return-type": "json",
+    "interval": 4,
+    "on-click": "/usr/local/bin/vegas-settings"
+  },
+  "network": {
+    "format-wifi": "󰖩",
+    "format-ethernet": "󰈀",
+    "format-disconnected": "󰖪",
+    "format-disabled": "󰖪",
+    "tooltip-format-wifi": "{essid} ({signalStrength}%)",
+    "on-click": "/usr/local/bin/vegas-settings"
+  },
+  "bluetooth": {
+    "format": "󰂯",
+    "format-connected": "󰂱",
+    "format-disabled": "󰂲",
+    "format-off": "󰂲",
+    "on-click": "/usr/local/bin/vegas-settings"
+  },
+  "wireplumber": {
+    "format": "{icon}",
+    "tooltip-format": "{volume}%",
+    "format-muted": "󰝟",
+    "format-icons": ["󰕿", "󰖀", "󰕾"],
+    "on-click": "wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle",
+    "on-click-right": "pavucontrol"
+  },
+  "custom/battery": {
+    "exec": "/usr/local/bin/vegas-battery",
+    "return-type": "json",
+    "interval": 15,
+    "on-click": "swaync-client -t -sw"
+  },
+  // performance mode dot: bar colour Normal, green Saver, yellow Turbo, red Ultra Turbo
+  "custom/perf": {
+    "exec": "/usr/local/bin/vegas-perf-dot",
+    "return-type": "json",
+    "interval": 2,
+    "on-click": "swaync-client -t -sw"
+  },
+  "custom/quicksettings": {
+    "format": "󰒓",
+    "tooltip": false,
+    "on-click": "swaync-client -t -sw"
+  }
+}

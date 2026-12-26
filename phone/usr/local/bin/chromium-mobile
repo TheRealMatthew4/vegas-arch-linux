@@ -1,0 +1,7 @@
+#!/bin/bash
+exec /usr/local/bin/chromium-gpu \
+  --user-data-dir="$HOME/.config/chromium-mobile" \
+  --user-agent="Mozilla/5.0 (Linux; Android 15; Moto G Power 2026) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36" \
+  --enable-viewport \
+  --hide-scrollbars \
+  "$@"

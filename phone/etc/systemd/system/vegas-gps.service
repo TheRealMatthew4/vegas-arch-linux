@@ -1,0 +1,12 @@
+[Unit]
+Description=Load MediaTek MT6835 GPS drivers (/dev/stpgps)
+After=vegas-wifi.service vegas-android-mount.service
+Requires=vegas-wifi.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vegas-gps-load
+
+[Install]
+WantedBy=multi-user.target

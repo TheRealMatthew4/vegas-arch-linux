@@ -1,0 +1,11 @@
+[Unit]
+Description=Phone GPS for GeoClue (NMEA socket, GPS powered only while in use)
+Requires=vegas-gps.service
+After=vegas-gps.service
+
+[Service]
+ExecStart=/usr/local/sbin/vegas-gps-share
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

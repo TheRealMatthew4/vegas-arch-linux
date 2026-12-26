@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+"""Minimal MIPC client: send prepared request frames to the modem and print the replies.
+usage: vegas-mipc frames.txt NAME...   (frames.txt: "NAME hexframe" per line; INTERNAL_OPEN_REQ is sent first)
+Frame: magic u32, pad u32, psid u16, msgid u16, txid u16, len u16, then TLVs (type u16, len u16, padded to 4)."""
+import os, re, select, struct, sys, termios, time, tty
+
+fd = os.open("/dev/ttyCMIPC1", os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+try:
+    tty.setraw(fd)
+except termios.error:
+    pass
+frames = dict(l.split() for l in open(sys.argv[1]) if l.strip())
+buf = b""
+MAGIC = bytes.fromhex("84195424")
+
+def show(frame):
+    psid, mid, txid, n = struct.unpack_from("<HHHH", frame, 8)
+    print(f"  <- msg {mid:04x} psid {psid:x} txid {txid:x} len {n}")
+    i = 16
+    while i + 4 <= len(frame):
+        t, ln = struct.unpack_from("<HH", frame, i); v = frame[i+4:i+4+ln]; i += 4 + ((ln + 3) & ~3)
+        s = v.rstrip(b"\0")
+        if len(s) > 3 and s.isascii() and s.decode().isprintable():
+            x = "'" + re.sub(r"[0-9]{10,}", "<n>", s.decode()) + "'"
+        elif ln <= 20:
+            x = v.hex()
+        else:
+            x = f"<{ln} bytes> {v[:24].hex()}.."
+        print(f"       {t:04x} = {x}")
+
+def pump(want, wait):
+    global buf
+    end = time.time() + wait
+    while time.time() < end:
+        while True:
+            k = buf.find(MAGIC)
+            if k < 0 or len(buf) < k + 16:
+                break
+            n = 16 + struct.unpack_from("<H", buf, k + 14)[0]
+            if len(buf) < k + n:
+                break
+            frame, buf = buf[k:k+n], buf[k+n:]
+            mid = struct.unpack_from("<H", frame, 10)[0]
+            if mid == want:
+                show(frame)
+                if os.environ.get("RAW"): print("  raw", frame.hex())
+                return True
+        if select.select([fd], [], [], 0.3)[0]:
+            buf += os.read(fd, 8192)
+    return False
+
+for name in ["INTERNAL_OPEN_REQ"] + sys.argv[2:]:
+    f = bytes.fromhex(frames[name])
+    mid = struct.unpack_from("<H", f, 10)[0]
+    print("->", name)
+    os.write(fd, f)
+    if not pump(mid + 1, 25):
+        print("  (no reply)")
+os.write(fd, bytes.fromhex("8419542400000000FF00030303000000"))   # INTERNAL_CLOSE

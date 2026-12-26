@@ -1,0 +1,4 @@
+#!/bin/sh
+MS="${1:-80}"
+echo "$MS" > /sys/class/leds/vibrator/duration
+echo 1 > /sys/class/leds/vibrator/activate

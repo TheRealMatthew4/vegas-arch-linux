@@ -1,0 +1,7 @@
+#!/bin/sh
+# Wrapper for /usr/bin/nwg-drawer: one layout for both orientations. -c is the *maximum* number of columns;
+# the grid reflows by itself on rotation (4 columns portrait, 7 landscape), so the menu never has to restart.
+case " $* " in *" -close "*|*" -open "*|*" -r "*|*" -h "*) exec /usr/bin/nwg-drawer "$@" ;; esac
+L=/usr/local/lib/vegas-drawer/nwg-wrap.so
+[ -e $L ] && export LD_PRELOAD="$L${LD_PRELOAD:+:$LD_PRELOAD}"
+exec /usr/bin/nwg-drawer -k -closebtn right -nocats -c 7 -is 48 -spacing 12 -mt 2 -mb 2 -ml 2 -mr 2 -s drawer-phone.css

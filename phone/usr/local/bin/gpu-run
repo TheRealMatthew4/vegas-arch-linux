@@ -1,0 +1,18 @@
+#!/bin/sh
+# gpu-run CMD [ARGS...]: run one program on the Mali-G57 through Mesa Zink -> hybris Vulkan.
+# Uses XWayland + GLX; the Vulkan layer presents by CPU upload because this XWayland has no DRI3.
+# The environment applies to CMD and its children only. labwc and /usr/local/hybris are untouched.
+# Known limits: EGL/GLES windows stay black; some geometry-shader paths are stripped by the layer.
+# HYBRIS_VK_LOG=1 turns on the layer's stderr logging.
+[ $# -gt 0 ] || { echo "usage: gpu-run command [args...]" >&2; exit 2; }
+# Panfrost: Mesa draws on the GPU directly, no Zink/hybris
+if [ ! -e /dev/mali0 ]; then export DISPLAY="${DISPLAY:-:0}" XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"; exec "$@"; fi
+unset WAYLAND_DISPLAY
+export DISPLAY="${DISPLAY:-:0}"
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+export LD_PRELOAD="/usr/local/hybris/lib/bionic-tls-pad.so${LD_PRELOAD:+:$LD_PRELOAD}"
+export LD_LIBRARY_PATH="/usr/local/hybris-vk/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export HYBRIS_LD_LIBRARY_PATH=/vendor/lib64:/vendor/lib64/hw:/vendor/lib64/egl:/system/lib64:/system_ext/lib64:/odm/lib64:/usr/local/hybris/compat
+export GALLIUM_DRIVER=zink
+export LIBGL_KOPPER_DRI2=1
+exec "$@"

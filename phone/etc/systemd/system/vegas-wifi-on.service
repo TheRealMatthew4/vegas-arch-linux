@@ -1,0 +1,11 @@
+[Unit]
+Description=Switch Wi-Fi on at every boot, even if it was switched off before
+After=NetworkManager.service vegas-wifi.service
+Requires=NetworkManager.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/nmcli radio wifi on
+
+[Install]
+WantedBy=multi-user.target

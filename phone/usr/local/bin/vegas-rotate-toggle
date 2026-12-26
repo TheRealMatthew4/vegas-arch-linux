@@ -1,0 +1,17 @@
+#!/bin/bash
+# Quick Settings "Rotate".
+# With the accelerometer daemon present (old kernel, /dev/hf_manager) this is the auto-rotate lock.
+# Without it (mainline) there is no sensor, so it turns the screen by hand: portrait <-> landscape.
+if [ -e /dev/hf_manager ] || [ -e /sys/bus/spi/drivers/st_lsm6dsx_spi ]; then
+  LOCK=/tmp/vegas-rotate-lock
+  if [ -e "$LOCK" ]; then
+    rm -f "$LOCK"; notify-send -t 2000 "Auto-Rotate" "Enabled" 2>/dev/null || true
+  else
+    touch "$LOCK"; notify-send -t 2000 "Auto-Rotate" "Locked" 2>/dev/null || true
+  fi
+  exit 0
+fi
+OUT=$(wlr-randr | awk '/^[^ ]/{print $1; exit}')
+CUR=$(wlr-randr | awk '/Transform:/{print $2; exit}')
+if [ "$CUR" = "normal" ]; then NEW=90; else NEW=normal; fi
+wlr-randr --output "$OUT" --transform "$NEW"

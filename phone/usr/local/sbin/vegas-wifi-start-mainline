@@ -1,0 +1,38 @@
+#!/bin/sh
+# Wi-Fi bring-up for mainline 6.x kernels (called by vegas-wifi-start).
+D=/usr/local/lib/vegas-wifi/$(uname -r); A=/opt/android
+P="env LD_PRELOAD=/system/lib64/libpropshim.so chroot $A"
+# Debug: with /etc/vegas-wifi-trace present, record the Android helpers' system calls.
+T=""; [ -e /etc/vegas-wifi-trace ] && command -v strace >/dev/null && T="strace -f -tt -s 512 -x -X verbose -o"
+wait_for() { n=0; while [ ! -e "$1" ] && [ $n -lt "$2" ]; do sleep 1; n=$((n + 1)); done; [ -e "$1" ]; }
+ins() { [ -d /sys/module/$1 ] || insmod $D/$1.ko $2 || { echo "vegas-wifi: cannot load $1"; exit 1; }; }
+[ -d "$D" ] || { echo "vegas-wifi: no modules for $(uname -r)"; exit 1; }
+# The radio needs its power domain controller, which can appear ~20 s into boot.
+wait_for "/sys/bus/platform/drivers/mtk-power-controller/1c001000.syscon:power-controller" 60 || echo "vegas-wifi: power controller not ready, trying anyway"
+if [ -e /etc/vegas-wifi-android-helpers ]; then
+	# Fallback: MediaTek's Android helpers in the /opt/android chroot.
+	for m in dev proc sys; do mountpoint -q $A/$m || mount --bind /$m $A/$m; done
+	ins rfkill; ins cfg80211; ins connadp; ins btif_drv; ins wmt_drv
+	[ -e /dev/stpwmt ] || timeout 45 ${T:+$T /var/log/wmt-trace-loader.txt} chroot $A /vendor/bin/wmt_loader </dev/null >/dev/null 2>&1
+	wait_for /dev/stpwmt 20 || { echo "vegas-wifi: /dev/stpwmt never appeared"; exit 1; }
+	ps -eo args | grep -q '[f]ake-logd.py' || nohup python3 /usr/local/bin/fake-logd.py </dev/null >>/var/log/android-helpers.log 2>&1 &
+	sleep 1
+	ps -eo args | grep -q '^/vendor/bin/wmt_launche[r]' || nohup ${T:+$T /var/log/wmt-trace-launcher.txt} $P /vendor/bin/wmt_launcher -p /vendor/firmware/ -o 1 </dev/null >/var/log/wmt-launcher.log 2>&1 &
+	sleep 4
+else
+	# Native: vegas-wmtd does what wmt_loader + wmt_launcher did.
+	ins rfkill; ins cfg80211; ins connadp; ins btif_drv; ins wmt_drv
+	systemctl start --no-block vegas-wmtd.service
+	wait_for /run/vegas-wmt-ready 60 || { echo "vegas-wifi: radio did not power on (see journalctl -u vegas-wmtd)"; exit 1; }
+fi
+ins wmt_chrdev_wifi; ins wlan_drv_gen4m_6835 "$(sed 's/^/mac=/' /etc/vegas-wifi-mac 2>/dev/null)"
+wait_for /dev/wmtWifi 20 || { echo "vegas-wifi: /dev/wmtWifi never appeared"; exit 1; }
+# Driver logs ~900 lines a minute by default; keep warnings and errors only.
+echo 0xff:0x03 > /proc/net/wlan/dbgLevel 2>/dev/null
+for try in 1 2 3 4 5; do echo 1 > /dev/wmtWifi 2>/dev/null && break; sleep 3; done
+wait_for /sys/class/net/wlan0 25 && echo "vegas-wifi: wlan0 ready" || { echo "vegas-wifi: no wlan0"; exit 1; }
+echo 0xff:0x03 > /proc/net/wlan/dbgLevel 2>/dev/null || true
+# Bluetooth shares the radio: native HCI driver over the same link (no Android helpers).
+if [ ! -e /etc/vegas-wifi-android-helpers ] && [ ! -d /sys/module/vegas_btstp ]; then
+	modprobe bluetooth && insmod $D/vegas_btstp.ko && echo "vegas-wifi: Bluetooth hci0 ready" || echo "vegas-wifi: Bluetooth failed to load"
+fi

@@ -1,0 +1,8 @@
+#!/bin/sh
+# vegas-osk tuxosk|stevia|squeekboard : switch the on-screen keyboard (run as the desktop user).
+case $1 in tuxosk|stevia|squeekboard) ;; *) echo "usage: vegas-osk tuxosk|stevia|squeekboard" >&2; exit 2 ;; esac
+rm -f "$HOME/.config/use-squeekboard"
+echo "$1" > "$HOME/.config/osk-choice"
+pkill -u "$(id -u)" -x 'tuxosk|phosh-osk-stevi|squeekboard'
+sleep 1
+setsid -f squeekboard >/dev/null 2>&1 </dev/null

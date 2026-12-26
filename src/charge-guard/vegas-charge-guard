@@ -17,7 +17,8 @@ import os, time
 
 C = "/sys/class/power_supply/bq25890-charger-0/"
 B = "/sys/class/power_supply/battery/"
-REGS = "/sys/kernel/debug/regmap/2-006a/registers"
+# the i2c bus number differs between kernels (2 on 6.19, 10 on 7.4)
+REGS = next(iter(__import__("glob").glob("/sys/kernel/debug/regmap/*-006a/registers")), "")
 FULL_I = None            # chip maximum from the device tree, read at start
 CV_NORMAL, CV_LOW = 4_336_000, 4_240_000      # 16 mV steps: 4.336 is the step at or under stock 4.34
 SLOW_I = 1_024_000

@@ -1,0 +1,29 @@
+#!/usr/bin/python3
+"""vegas-xkey-helper: runs as the desktop user; reads "<evdev code> <0|1>" lines on stdin and sends
+exactly that key event to the game's X server. Used by vegas-hdos-camera. Never repeats anything."""
+import ctypes
+import sys
+
+x11 = ctypes.CDLL("libX11.so.6")
+xtst = ctypes.CDLL("libXtst.so.6")
+x11.XOpenDisplay.restype = ctypes.c_void_p
+x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+x11.XFlush.argtypes = [ctypes.c_void_p]
+xtst.XTestFakeKeyEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_int, ctypes.c_ulong]
+dpy = x11.XOpenDisplay(b":0")
+if not dpy:
+    sys.exit(1)
+held = set()
+try:
+    for line in sys.stdin:
+        code, down = line.split()
+        code, down = int(code), int(down)
+        if code not in (103, 105, 106, 108):
+            continue
+        xtst.XTestFakeKeyEvent(dpy, code + 8, down, 0)
+        x11.XFlush(dpy)
+        (held.add if down else held.discard)(code)
+finally:
+    for code in held:
+        xtst.XTestFakeKeyEvent(dpy, code + 8, 0, 0)
+    x11.XFlush(dpy)

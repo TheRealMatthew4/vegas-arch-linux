@@ -1,0 +1,139 @@
+{
+  "positionX": "center",
+  "positionY": "top",
+  "layer": "overlay",
+  "control-center-layer": "overlay",
+  "layer-shell": true,
+  "control-center-margin-top": 42,
+  "control-center-margin-bottom": 60,
+  "control-center-margin-right": 14,
+  "control-center-margin-left": 14,
+  "control-center-width": 500,
+  "notification-window-width": 480,
+  "timeout": 5,
+  "timeout-low": 3,
+  "fit-to-screen": true,
+  "widgets": [
+    "title",
+    "buttons-grid",
+    "slider#zoom",
+    "slider#torch",
+    "volume",
+    "backlight",
+    "mpris",
+    "notifications"
+  ],
+  "widget-config": {
+    "title": {
+      "text": "Quick Settings",
+      "clear-all-button": true,
+      "button-text": "Clear"
+    },
+    "volume": {
+      "label": "󰕾",
+      "show-per-app": false
+    },
+    "backlight": {
+      "label": "󰃠",
+      "device": "aw99703-bl",
+      "subsystem": "backlight",
+      "min": 5
+    },
+    "mpris": {
+      "image-size": 56,
+      "image-radius": 10
+    },
+    "buttons-grid": {
+      "buttons-per-row": 3,
+      "actions": [
+        {
+          "label": "󰖩  Wi-Fi",
+          "command": "swaync-client -cp; /usr/local/bin/vegas-settings &"
+        },
+        {
+          "label": "󰒢  Mobile Data",
+          "type": "toggle",
+          "active": false,
+          "command": "/usr/local/bin/vegas-phonectl data-toggle",
+          "update-command": "/usr/local/bin/vegas-phonectl data-is-on"
+        },
+        {
+          "label": "󰀝  Airplane",
+          "type": "toggle",
+          "active": false,
+          "command": "/usr/local/bin/vegas-phonectl airplane-toggle",
+          "update-command": "/usr/local/bin/vegas-phonectl airplane-is-on"
+        },
+        {
+          "label": "󰒓  Settings",
+          "command": "swaync-client -cp; /usr/local/bin/vegas-settings &"
+        },
+        {
+          "label": "󰑵  Rotate",
+          "command": "swaync-client -cp; /usr/local/bin/vegas-rotate-toggle"
+        },
+        {
+          "label": "󰊓  Hide Bars",
+          "type": "toggle",
+          "active": false,
+          "command": "/usr/local/bin/vegas-bars-qs",
+          "update-command": "/usr/local/bin/vegas-bars is-manual"
+        },
+        {
+          "label": "󰉁  Torch",
+          "type": "toggle",
+          "active": false,
+          "command": "/usr/local/bin/vegas-torch-qs",
+          "update-command": "/usr/local/bin/vegas-torch is-on"
+        },
+        {
+          "label": "󰓅  GPU Normal",
+          "type": "toggle",
+          "active": false,
+          "command": "/usr/local/bin/vegas-gpu-qs",
+          "update-command": "/usr/local/bin/vegas-gpu-qs is-on",
+          "label-command": "/usr/local/bin/vegas-gpu-qs label"
+        },
+        {
+          "label": "󰊗  HDOS Camera",
+          "type": "toggle",
+          "active": false,
+          "command": "/usr/local/bin/vegas-hdos-camera-qs",
+          "update-command": "/usr/local/bin/vegas-hdos-camera-qs is-on"
+        },
+        {
+          "label": "󰄀  Camera Off",
+          "type": "toggle",
+          "active": false,
+          "command": "/usr/local/bin/vegas-camera-qs",
+          "update-command": "/usr/local/bin/vegas-camera-qs is-on",
+          "label-command": "/usr/local/bin/vegas-camera-qs label"
+        },
+        {
+          "label": "󰌾  Sleep",
+          "command": "swaync-client -cp; /usr/local/bin/vegas-screen off"
+        }
+      ]
+    },
+    "slider#zoom": {
+      "label": "󰍉",
+      "cmd_getter": "/usr/local/bin/vegas-cam-zoom get",
+      "cmd_setter": "/usr/local/bin/vegas-cam-zoom set $value",
+      "min": 0,
+      "max": 100,
+      "min_limit": 0,
+      "max_limit": 100,
+      "value_scale": 0
+    },
+    "slider#torch": {
+      "label": "󰉁",
+      "cmd_getter": "/usr/local/bin/vegas-torch-level get",
+      "cmd_setter": "/usr/local/bin/vegas-torch-level set $value",
+      "min": 20,
+      "max": 100,
+      "min_limit": 20,
+      "max_limit": 100,
+      "value_scale": 0
+    }
+  }
+}

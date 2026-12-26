@@ -1,0 +1,25 @@
+#!/bin/bash
+set -u
+R=/opt/android-full
+mkdir -p /var/lib/android-data/local /dev/binderfs
+mountpoint -q "$R/data" || mount --bind /var/lib/android-data "$R/data"
+mountpoint -q /dev/binderfs || mount -t binder binder /dev/binderfs
+for b in binder hwbinder vndbinder; do
+  [ -e /dev/$b ] || ln -sf /dev/binderfs/$b /dev/$b
+done
+chmod 666 /dev/binderfs/binder /dev/binderfs/hwbinder /dev/binderfs/vndbinder
+for d in dev proc sys; do
+  mountpoint -q "$R/$d" || mount --rbind "/$d" "$R/$d"
+done
+# Expose Android dirs at host root for libhybris dynamic loader (non-destructive: Arch uses /usr/lib, /usr/bin)
+for p in system vendor apex system_ext; do
+  if [ "$p" = "vendor" ]; then
+    # Preserve /vendor/firmware -> /usr/lib/firmware; /opt/android-full/vendor already has firmware!
+    if [ -d /vendor ] && [ ! -L /vendor ]; then
+      rm -rf /vendor
+    fi
+  fi
+  [ -L "/$p" ] || ln -sfn "$R/$p" "/$p"
+done
+[ -e /odm ] || ln -sfn "$R/odm" /odm
+chmod 666 /dev/mali0 /dev/dma_heap/* /dev/ion 2>/dev/null || true

@@ -1,0 +1,71 @@
+#!/bin/sh
+case "$(uname -r)" in 6.*|7.*) exec /usr/local/bin/vegas-cam-ctl "$@" ;; esac
+# Root helper for the Camera app: vegas-camera-ctl run 0|1 | stop-later | stop
+# "run" loads the camera drivers and Android camera services if needed, then becomes the preview/photo process.
+L=/usr/local/lib/vegas-camera
+A=/opt/android-full
+D=/var/lib/android-data/local
+UNITS="vegas-camstubs vegas-campower vegas-camhal vegas-camc2 vegas-camdolby vegas-camswc vegas-camsrv"
+chr() { chroot $A /system/bin/env LD_PRELOAD=/data/local/libpropshim-cam.so \
+        LD_LIBRARY_PATH=/system/lib64:/system_ext/lib64:/apex/com.android.i18n/lib64 "$@"; }
+ready() {
+    for u in $UNITS; do systemctl is-active -q $u || return 1; done
+    timeout 10 chroot $A /system/bin/env LD_PRELOAD=/data/local/libpropshim.so /system/bin/service list 2>/dev/null |
+        grep -q "media.camera:"
+}
+stop() { for u in $UNITS; do systemctl stop $u 2>/dev/null; systemctl reset-failed $u 2>/dev/null; done; }
+unit() { u=$1; shift; systemd-run -q --unit=$u --collect "$@"; }
+part() { u=$1; shift; unit $u /usr/bin/unshare -m /bin/sh $L/camhal-run.sh "$@"; }
+start() {
+    eval "$(sed -n "/^d=/,/^}$/p" /usr/local/sbin/vegas-load-modules)"
+    for m in cam_qos camera_mem camera_isp mainaf main2af main3af subaf sub2af camera_eeprom imgsensor_isp6s \
+             camera_dip_isp6s camera_fdvt_isp51; do load $m.ko >&2 || exit 1; done
+    stop
+    unit vegas-camstubs /usr/bin/chroot $A /system/bin/env LD_PRELOAD=/data/local/libpropshim-cam.so /data/local/camstubs
+    sleep 1
+    part vegas-campower /vendor/bin/hw/vendor.mediatek.hardware.mtkpower@1.0-service
+    part vegas-camc2 /vendor/bin/hw/android.hardware.media.c2@1.2-mediatek-64b
+    part vegas-camdolby /vendor/bin/hw/vendor.dolby.media.c2@1.0-service
+    part vegas-camswc /apex/com.android.media.swcodec/bin/mediaswcodec
+    part vegas-camhal
+    sleep 6
+    part vegas-camsrv /system/bin/cameraserver
+    for i in $(seq 60); do sleep 2; ready && return 0; done
+    echo "camera service did not come up" >&2
+    return 1
+}
+exec 9>/run/vegas-camera.lock
+# while Camera Services is on (virtual webcam), the services stay up when the Camera app closes
+held() { systemctl is-active -q vegas-webcam; }
+case "$1" in
+start)        # bring the services up and leave them running
+    flock 9
+    systemctl stop vegas-camidle.timer 2>/dev/null
+    ready || start || exit 1 ;;
+webcam)       # full-size frames for the virtual webcam: camera id, screen rotation
+    case "$2" in 0|1) ;; *) exit 2 ;; esac
+    case "$3" in 0|90|180|270) ;; *) exit 2 ;; esac
+    flock 9
+    systemctl stop vegas-camidle.timer 2>/dev/null
+    ready || start || { echo "E the camera services did not start (0)"; exit 1; }
+    exec 9>&-
+    exec chroot $A /system/bin/env LD_PRELOAD=/data/local/libpropshim-cam.so \
+        LD_LIBRARY_PATH=/system/lib64:/system_ext/lib64:/apex/com.android.i18n/lib64 /data/local/camv "$2" "$3" ;;
+run)
+    case "$2" in 0|1) ;; *) exit 2 ;; esac
+    flock 9
+    systemctl stop vegas-camidle.timer 2>/dev/null
+    ready || start || { echo "E the camera services did not start (0)"; exit 1; }
+    install -d -o alarm -g alarm -m 755 $D/camera-out
+    exec 9>&-
+    umask 022
+    exec chroot $A /system/bin/env LD_PRELOAD=/data/local/libpropshim-cam.so \
+        LD_LIBRARY_PATH=/system/lib64:/system_ext/lib64:/apex/com.android.i18n/lib64 /data/local/camd "$2" /data/local/camera-out
+    ;;
+stop-later)   # keep the services for a few minutes so reopening is quick, then free the battery
+    held && exit 0
+    systemctl stop vegas-camidle.timer 2>/dev/null; systemctl reset-failed vegas-camidle.service 2>/dev/null
+    systemd-run -q --unit=vegas-camidle --collect --on-active=180 /usr/local/sbin/vegas-camera-ctl stop ;;
+stop) held && exit 0; flock 9; stop ;;
+*) exit 2 ;;
+esac

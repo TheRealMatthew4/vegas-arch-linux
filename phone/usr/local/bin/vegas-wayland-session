@@ -1,0 +1,79 @@
+#!/bin/bash
+LOG=~/.vegas-wayland.log
+# Mainline simpledrm (6.x): pin card0 (simpledrm) + pixman so renderD128 (panfrost) does not steal KMS
+case "$(uname -r)" in
+  6.*|7.*)
+    unset HYBRIS_LD_LIBRARY_PATH EGL_PLATFORM LD_PRELOAD GALLIUM_DRIVER
+    KMS=/dev/dri/card0; [ -e /dev/dri/by-path/platform-14004000.display-card ] && KMS=/dev/dri/by-path/platform-14004000.display-card
+    # 7.4: with panfrost loaded the display is no longer card0
+    [ -e /dev/dri/by-path/platform-mediatek-drm.2.auto-card ] && KMS=$(readlink -f /dev/dri/by-path/platform-mediatek-drm.2.auto-card)
+    export WLR_BACKENDS=drm,libinput WLR_DRM_DEVICES=$KMS WLR_RENDERER=pixman WLR_NO_HARDWARE_CURSORS=1
+    if [ -e /etc/vegas-gles ] && [ -e /dev/dri/renderD128 ]; then export WLR_RENDERER=gles2 WLR_RENDER_DRM_DEVICE=/dev/dri/renderD128; fi
+    export XDG_CURRENT_DESKTOP=XFCE:labwc XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 XKB_DEFAULT_LAYOUT=us
+    if [ -e /etc/vegas-gtk-gl ]; then unset GSK_RENDERER; else export GSK_RENDERER=cairo; fi
+    # Off-mode charging: the bootloader booted us because a charger was plugged in while
+    # the phone was off (kernel reports its boot mode 8 or 9). Show the charging screen
+    # first; unplugging powers off. Any other exit continues to the normal desktop.
+    BM=$(cat /sys/kernel/vegas_bootmode 2>/dev/null)
+    if { [ "$BM" = 8 ] || [ "$BM" = 9 ]; } && [ ! -e "$XDG_RUNTIME_DIR/vegas-charger-done" ]; then
+      touch "$XDG_RUNTIME_DIR/vegas-charger-done"
+      echo "$(date) boot mode $BM: charging screen" >> "$LOG"
+      labwc -C /usr/local/share/vegas-charger/labwc -s /usr/local/bin/vegas-charger-run > ~/.vegas-charger.log 2>&1
+      echo "$(date) charging screen ended, starting the desktop" >> "$LOG"
+    fi
+    echo "$(date) starting labwc (mainline simpledrm pixman)" >> "$LOG"
+    for n in 4 3 2 1; do mv -f ~/.vegas-wayland-labwc.log.$n ~/.vegas-wayland-labwc.log.$((n+1)) 2>/dev/null; done; mv -f ~/.vegas-wayland-labwc.log ~/.vegas-wayland-labwc.log.1 2>/dev/null
+    case "$(uname -r)" in
+      6.*) exec labwc > ~/.vegas-wayland-labwc.log 2>&1 ;;
+    esac
+    # 7.4 (no GPU yet): if labwc dies at once, use Xorg rather than loop on the login
+    start=$(date +%s)
+    labwc > ~/.vegas-wayland-labwc.log 2>&1
+    rc=$?
+    if [ $(( $(date +%s) - start )) -lt 15 ]; then
+      echo "$(date) labwc exited after <15s (rc $rc) - falling back to Xorg" >> "$LOG"
+      exec startx -- /usr/local/bin/Xvegas :0 vt1 -keeptty > /tmp/xvegas.log 2>&1
+    fi
+    exit $rc
+    ;;
+esac
+# Panfrost (Mesa) driver: no /dev/mali0 but a DRM render node. Plain Mesa desktop, no libhybris.
+if [ ! -e /dev/mali0 ] && [ -e /dev/dri/renderD128 ]; then
+  unset HYBRIS_LD_LIBRARY_PATH EGL_PLATFORM WLR_RENDERER LD_PRELOAD GALLIUM_DRIVER
+  export PAD_TRANSFORM=0 WLR_BACKENDS=pad,libinput WLR_NO_HARDWARE_CURSORS=1 WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
+  export LD_LIBRARY_PATH=/usr/local/pad-mesa/lib WLR_XWAYLAND=/usr/bin/Xwayland.real
+  export PAD_REFRESH="$(cat ~/.vegas-refresh 2>/dev/null)"
+  export XDG_CURRENT_DESKTOP=XFCE:labwc XDG_SESSION_TYPE=wayland MOZ_ENABLE_WAYLAND=1 XKB_DEFAULT_LAYOUT=us GSK_RENDERER=cairo
+  echo "$(date) starting labwc (Panfrost Mesa)" >> "$LOG"
+  for n in 4 3 2 1; do mv -f ~/.vegas-wayland-labwc.log.$n ~/.vegas-wayland-labwc.log.$((n+1)) 2>/dev/null; done; mv -f ~/.vegas-wayland-labwc.log ~/.vegas-wayland-labwc.log.1 2>/dev/null
+  exec labwc > ~/.vegas-wayland-labwc.log 2>&1
+fi
+if ! pgrep -f "graphics.allocator@4.0-service" >/dev/null; then
+  echo "$(date) Android allocator not running - falling back to Xorg" >> "$LOG"
+  exec startx -- /usr/local/bin/Xvegas :0 vt1 -keeptty > /tmp/xvegas.log 2>&1
+fi
+export PAD_TRANSFORM=0
+export WLR_RENDERER=hybris
+export WLR_BACKENDS=pad,libinput
+export WLR_NO_HARDWARE_CURSORS=1
+# The pad backend can only show GPU (dma-buf) buffers, but claims it can scan out any. Without this, a
+# full-screen software-drawn window (the lock screen) is dropped and the panel keeps the previous frame.
+export WLR_SCENE_DISABLE_DIRECT_SCANOUT=1
+export LD_LIBRARY_PATH=/usr/local/pad/lib
+export HYBRIS_LD_LIBRARY_PATH=/vendor/lib64:/vendor/lib64/egl:/system/lib64:/system_ext/lib64:/odm/lib64:/usr/local/hybris/compat
+export EGL_PLATFORM=null
+export XDG_CURRENT_DESKTOP=XFCE:labwc
+export XDG_SESSION_TYPE=wayland
+export MOZ_ENABLE_WAYLAND=1
+export XKB_DEFAULT_LAYOUT=us
+export GSK_RENDERER=cairo
+start=$(date +%s)
+echo "$(date) starting labwc (Mali-G57 GPU Wayland)" >> "$LOG"
+for n in 4 3 2 1; do mv -f ~/.vegas-wayland-labwc.log.$n ~/.vegas-wayland-labwc.log.$((n+1)) 2>/dev/null; done; mv -f ~/.vegas-wayland-labwc.log ~/.vegas-wayland-labwc.log.1 2>/dev/null
+LD_PRELOAD=/usr/local/hybris/lib/bionic-tls-pad.so labwc > ~/.vegas-wayland-labwc.log 2>&1
+rc=$?
+if [ $(( $(date +%s) - start )) -lt 15 ]; then
+  echo "$(date) labwc exited after <15s (rc $rc) - disabling Wayland and falling back to Xorg" >> "$LOG"
+  rm -f ~/.vegas-wayland
+  exec startx -- /usr/local/bin/Xvegas :0 vt1 -keeptty > /tmp/xvegas.log 2>&1
+fi

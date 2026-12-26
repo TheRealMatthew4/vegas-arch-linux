@@ -1,0 +1,63 @@
+#!/bin/sh
+# Camera Services for ordinary Linux programs: vegas-camsvc on [front|main|wide] | switch [front|main|wide] | off   (root)
+K=$(uname -r)
+exec 8>/run/vegas-camsvc.lock; flock 8     # one at a time: a quick on-then-off must end up off
+
+case "$K" in
+6.*|7.*)
+    pick_cam() {
+        f="${1:-$(cat /run/user/1000/vegas-webcam-facing 2>/dev/null)}"
+        case "$f" in
+            front|1) echo front ;;
+            wide|2)  echo wide ;;
+            *)       echo rear ;;
+        esac
+    }
+    case "${1:-}" in
+    on|switch)
+        CAM=$(pick_cam "${2:-}")
+        echo 1.0 > /run/vegas-cam-zoom && chmod 666 /run/vegas-cam-zoom
+        systemctl stop vegas-webcam 2>/dev/null || true
+        systemctl reset-failed vegas-webcam 2>/dev/null || true
+        /usr/local/bin/vegas-cam-ctl stop >/dev/null 2>&1 || true
+        systemd-run -q --unit=vegas-webcam --collect -p Restart=on-failure -p RestartSec=2 \
+            /usr/local/bin/vegas-cam-up "$CAM" || exit 1
+        # Wait briefly for /dev/video10 to start streaming
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+            if [ -e /dev/video10 ] && pgrep -f "/usr/local/bin/[v]egas-cam-stream" >/dev/null 2>&1; then
+                exit 0
+            fi
+            sleep 0.25
+        done
+        systemctl is-active -q vegas-webcam
+        exit $? ;;
+    off)
+        systemctl stop vegas-webcam 2>/dev/null || true
+        systemctl reset-failed vegas-webcam 2>/dev/null || true
+        /usr/local/bin/vegas-cam-ctl stop >/dev/null 2>&1 || true
+        rmmod v4l2loopback 2>/dev/null || true
+        exit 0 ;;
+    *)  echo "usage: vegas-camsvc on|switch|off [front|main|wide]" >&2; exit 2 ;;
+    esac
+    ;;
+esac
+
+case "${1:-}" in
+on)
+    grep -q "^v4l2loopback " /proc/modules ||
+        insmod /usr/local/lib/vegas-webcam/v4l2loopback-$K.ko video_nr=10 'card_label="Phone camera"' \
+               exclusive_caps=1 max_buffers=4 || exit 1
+    udevadm settle
+    /usr/local/sbin/vegas-camera-ctl start || exit 1
+    systemctl is-active -q vegas-webcam && exit 0
+    systemctl reset-failed vegas-webcam 2>/dev/null
+    exec systemd-run -q --unit=vegas-webcam --collect -p Restart=on-failure -p RestartSec=2 -p User=alarm \
+         -p SupplementaryGroups=video -E XDG_RUNTIME_DIR=/run/user/1000 -E WAYLAND_DISPLAY=wayland-0 \
+         /usr/local/bin/vegas-webcam ;;
+off)
+    systemctl stop vegas-webcam 2>/dev/null
+    /usr/local/sbin/vegas-camera-ctl stop
+    rmmod v4l2loopback 2>/dev/null     # stays loaded while a program still has it open
+    exit 0 ;;
+*)  echo "usage: vegas-camsvc on|off" >&2; exit 2 ;;
+esac

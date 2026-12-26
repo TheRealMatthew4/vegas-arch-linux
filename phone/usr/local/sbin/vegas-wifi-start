@@ -1,0 +1,25 @@
+#!/bin/sh
+case $(uname -r) in 6.*) exec /usr/local/sbin/vegas-wifi-start-mainline;; esac
+A=/opt/android
+P="env LD_PRELOAD=/system/lib64/libpropshim.so chroot $A"
+eval "$(sed -n "/^d=/,/^}$/p" /usr/local/sbin/vegas-load-modules)"
+wait_for() { n=0; while [ ! -e "$1" ] && [ $n -lt "$2" ]; do sleep 1; n=$((n + 1)); done; [ -e "$1" ]; }
+for mnt in dev proc sys; do mountpoint -q $A/$mnt || mount --bind /$mnt $A/$mnt; done
+if ! pgrep -f fake-logd.py >/dev/null; then
+  nohup python3 /usr/local/bin/fake-logd.py </dev/null >>/var/log/android-helpers.log 2>&1 &
+fi
+sleep 1
+load connfem.ko; load wmt_drv.ko
+timeout 25 chroot $A /vendor/bin/wmt_loader </dev/null >/dev/null 2>&1 || true
+wait_for /dev/stpwmt 20 || { echo "vegas-wifi: /dev/stpwmt never appeared"; exit 1; }
+if ! pgrep -f wmt_launcher >/dev/null; then
+  nohup $P /vendor/bin/wmt_launcher -p /vendor/firmware/ -o 1 </dev/null >/var/log/wmt-launcher.log 2>&1 &
+fi
+sleep 4
+load wmt_chrdev_wifi.ko; load wlan_drv_gen4m_6835.ko
+wait_for /dev/wmtWifi 20 || { echo "vegas-wifi: /dev/wmtWifi never appeared"; exit 1; }
+for try in 1 2 3 4 5; do
+  if echo 1 > /dev/wmtWifi 2>/dev/null; then echo "vegas-wifi: radio on (try $try)"; break; fi
+  sleep 3
+done
+wait_for /sys/class/net/wlan0 25 && echo "vegas-wifi: wlan0 ready" || { echo "vegas-wifi: no wlan0"; exit 1; }

@@ -1,0 +1,17 @@
+#!/bin/bash
+# DEV launcher for the Fenix-style Firefox: a throwaway copy of the profile, so your real tabs and logins are untouched.
+PROF="$HOME/.mozilla/firefox-fenix-dev"
+mkdir -p "$PROF/chrome"
+{
+  cat <<UJS
+user_pref("general.useragent.override", "Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0");
+user_pref("dom.w3c_touch_events.enabled", 1);
+user_pref("dom.meta-viewport.enabled", true);
+user_pref("apz.allow_zooming", true);
+user_pref("ui.pointerCapabilities", 2);
+user_pref("ui.hoverCapabilities", 0);
+UJS
+  cat /usr/local/lib/vegas-firefox/fenix-prefs.js 2>/dev/null
+} > "$PROF/user.js"
+export VEGAS_FENIX=1
+exec /usr/local/bin/firefox-gpu --profile "$PROF" --no-remote "$@"

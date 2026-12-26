@@ -1,0 +1,61 @@
+{
+  "layer": "overlay",
+  "position": "bottom",
+  "height": 54,
+  "spacing": 8,
+  "on-sigusr1": "hide",
+  "on-sigusr2": "show",
+  "modules-left": ["custom/apps", "custom/home"],
+  "modules-center": ["image#recent1", "custom/switcher", "image#recent2"],
+  "modules-right": ["custom/keyboard", "custom/close"],
+  "custom/apps": {
+    "format": "󰀻",
+    "tooltip": false,
+    "on-click": "gapplication action org.archvegas.Drawer toggle"
+  },
+  "custom/home": {
+    "format": "󰋜",
+    "tooltip": false,
+    "on-click": "sh -c \"gapplication action org.archvegas.Drawer close; wtype -M logo -k d -m logo\""
+  },
+  "image#recent1": {
+    "exec": "cat $XDG_RUNTIME_DIR/vegas-recent-1 2>/dev/null || echo /usr/local/share/vegas-switcher/blank.png",
+    "signal": 8,
+    "size": 30,
+    "tooltip": false,
+    "on-click": "gapplication action org.archvegas.Switcher recent1"
+  },
+  "image#recent2": {
+    "exec": "cat $XDG_RUNTIME_DIR/vegas-recent-2 2>/dev/null || echo /usr/local/share/vegas-switcher/blank.png",
+    "signal": 9,
+    "size": 30,
+    "tooltip": false,
+    "on-click": "gapplication action org.archvegas.Switcher recent2"
+  },
+  "custom/switcher": {
+    "exec": "/usr/local/bin/vegas-switcher --count",
+    "return-type": "json",
+    "restart-interval": 2,
+    "format": "{}",
+    "tooltip": false,
+    "on-click": "gapplication action org.archvegas.Switcher toggle"
+  },
+  "wlr/taskbar": {
+    "format": "{icon}",
+    "icon-size": 28,
+    "tooltip-format": "{title}",
+    "on-click": "minimize-raise",
+    "on-click-middle": "close",
+    "ignore-list": ["squeekboard", "nwg-drawer", "vegas-drawer"]
+  },
+  "custom/keyboard": {
+    "format": "󰌌",
+    "tooltip": false,
+    "on-click": "/usr/local/bin/toggle-osk"
+  },
+  "custom/close": {
+    "format": "󰅖",
+    "tooltip": false,
+    "on-click": "/usr/local/bin/vegas-close"
+  }
+}

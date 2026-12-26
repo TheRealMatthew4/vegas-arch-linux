@@ -1,0 +1,33 @@
+#!/bin/sh
+c() { amixer -q -c 0 cset name="$1" "$2" 2>/dev/null || echo "vegas-audio: skip $1"; }
+# Dual I2S3 smart speakers (aw883xx)
+c "I2S3_CH1 DL1_CH1" on
+c "I2S3_CH2 DL1_CH2" on
+c "I2S3_HD_Mux" "Low_Jitter"
+c "aw_dev_0_switch" "Enable"
+c "aw_dev_1_switch" "Enable"
+c "aw_dev_0_prof" "Bypass"
+c "aw_dev_1_prof" "Bypass"
+c "aw_dev_0_prof" "Music"
+c "aw_dev_1_prof" "Music"
+c "Ext_Speaker_Amp Switch" on
+c "aw_dev_2_switch" "Disable"
+c "aw_dev_0_rx_volume" 48
+c "aw_dev_1_rx_volume" 48
+# Analog DAC + Headphone path
+c "ADDA_DL_CH1 DL1_CH1" on
+c "ADDA_DL_CH2 DL1_CH2" on
+c "DAC In Mux" "Normal Path"
+c "LOL Mux" "Playback"
+c "HPL Mux" "Audio Playback"
+c "HPR Mux" "Audio Playback"
+# Main microphone capture path (UL1)
+c "UL1_CH1 ADDA_UL_CH1" on
+c "UL1_CH2 ADDA_UL_CH2" on
+c "ADC_L_Mux" "Left Preamplifier"
+c "ADC_R_Mux" "Right Preamplifier"
+c "PGA_L_Mux" "AIN0"
+c "PGA_R_Mux" "AIN2"
+c "PGA1 Volume" 4
+c "PGA2 Volume" 4
+echo "vegas-audio: stereo speakers, headphones, and mic routed"

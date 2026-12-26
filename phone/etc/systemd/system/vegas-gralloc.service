@@ -1,0 +1,13 @@
+[Unit]
+Description=Android MediaTek MT6835 gralloc allocator HAL
+Requires=vegas-android-mount.service vegas-hwservicemanager.service
+After=vegas-android-mount.service vegas-servicemanager.service vegas-hwservicemanager.service vegas-vndservicemanager.service
+PartOf=vegas-android.target
+[Service]
+ExecStart=/usr/bin/chroot /opt/android-full /system/bin/env LD_PRELOAD=/data/local/libpropshim.so /vendor/bin/hw/android.hardware.graphics.allocator@4.0-service-mediatek.mt6835
+Restart=on-failure
+RestartSec=2
+ExecStartPost=/usr/local/sbin/vegas-gralloc-wait
+TimeoutStartSec=45
+[Install]
+WantedBy=vegas-android.target

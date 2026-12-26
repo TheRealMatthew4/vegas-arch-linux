@@ -1,0 +1,9 @@
+#!/bin/sh
+# Which camera "Phone camera" shows: vegas-webcam-facing switch | label
+f=${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-webcam-facing
+now=$(cat "$f" 2>/dev/null)
+case "${1:-}" in
+switch) if [ "$now" = back ]; then echo front > "$f"; else echo back > "$f"; fi ;;
+label)  if [ "$now" = back ]; then echo Rear; else echo Front; fi ;;
+*)      echo "usage: vegas-webcam-facing switch|label" >&2; exit 2 ;;
+esac

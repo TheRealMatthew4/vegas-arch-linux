@@ -1,0 +1,4 @@
+[Unit]
+Description=Moto G Power 2026 Android HAL services (Mali GPU / gralloc)
+[Install]
+WantedBy=multi-user.target

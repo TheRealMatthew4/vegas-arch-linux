@@ -1,0 +1,2 @@
+#!/bin/sh
+/usr/local/bin/vegas-torch "${SWAYNC_TOGGLE_STATE:-false}" >/dev/null 2>&1

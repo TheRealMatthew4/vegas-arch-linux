@@ -1,0 +1,9 @@
+[Unit]
+Description=Disarm archvegas boot-loop breaker after clean boot
+After=multi-user.target
+[Service]
+Type=oneshot
+ExecStartPre=/usr/bin/sleep 90
+ExecStart=/usr/bin/rm -f /var/lib/archvegas/boot-pending
+[Install]
+WantedBy=multi-user.target

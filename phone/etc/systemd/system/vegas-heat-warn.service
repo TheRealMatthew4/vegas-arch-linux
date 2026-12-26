@@ -1,0 +1,10 @@
+[Unit]
+Description=Warn before the critical-temperature power-off
+
+[Service]
+ExecStart=/usr/local/sbin/vegas-heat-warn
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
