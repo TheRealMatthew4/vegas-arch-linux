@@ -23,8 +23,8 @@ Those were recorded from one phone and are **not** published. The service looks 
 | `frames-volte.txt` | `NAME hexframe` per line: MIPC requests, including `DATA_SET_DATA_ALLOW_REQ`, `DATA_ACT_CALL_REQ` and any `PRE<n>` set-up requests |
 | `sph-on.hex` | Two hex strings written to `/dev/ccci_aud` to switch speech on |
 
-You need to record your own, on your own rooted phone, for example by tracing Android's radio and audio
-services. There is no script for this yet.
+You make your own from your own rooted phone: [`modem-setup/`](../../modem-setup/SETUP.md) records them
+and sets everything up. Tested on one phone and one carrier.
 
 ## Licence
 
