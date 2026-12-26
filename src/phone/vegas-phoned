@@ -1304,6 +1304,21 @@ class Phone:
         except OSError as e:
             log("top bar:", e)
 
+    def esim_at(self, what, ident):
+        """The eSIM is slot 2 of the modem, reached by pointing this AT channel at it for a moment."""
+        send = {"state": ["AT+CPIN?"], "reload": ["AT+ESIMPOWER=0", "AT+ESIMPOWER=1"], "imei": ["AT+CGSN"]}.get(what)
+        if not send or self.state["radio"] != "on":
+            self.send_all({"esim": ident, "ok": False, "text": ""})
+            return
+        with self.at.lock:                                  # nothing else may talk while the channel points at slot 2
+            old = re.search(r"\+ESUO:\s*(\d+)", "\n".join(self.at.cmd("AT+ESUO?")))
+            try:
+                self.at.cmd("AT+ESUO=5")
+                text = "\n".join(l for c in send for l in self.at.cmd(c, 15))
+            finally:
+                self.at.cmd("AT+ESUO=%s" % (old[1] if old else 4))
+        self.send_all({"esim": ident, "ok": True, "text": text})
+
     def command(self, m):
         cmd = m.get("cmd")
         if cmd == "airplane":
@@ -1315,6 +1330,9 @@ class Phone:
         if cmd == "identity":                               # Settings asks; only ever sent on request
             got = [x for l in self.at.cmd("AT+CGSN") for x in re.findall(r"(?<!\d)\d{15}(?!\d)", l)]
             self.send_all({"imei": got[0] if got else ""})
+            return
+        if cmd == "esim_at":                                # the eSIM manager: only these, only on slot 2
+            self.esim_at(m.get("what"), m.get("id"))
             return
         if cmd == "read":
             ids = set(m.get("ids", []))

@@ -4,16 +4,17 @@ this program carries its commands to the chip over the modem's MIPC port.
 
   vegas-esim-ctl list
   vegas-esim-ctl info         (IMEIs and EID; saved after the first read)
-  vegas-esim-ctl switch ID | rename ID NAME | remove ID
+  vegas-esim-ctl switch ID | off ID | rename ID NAME | remove ID
   vegas-esim-ctl add          (stdin: activation code, then confirmation code or empty line)
 
 ID is the profile's AID as printed by list.  Output is one JSON object per line: any number of
 {"progress": text}, then {"ok": true, ...} or {"ok": false, "error": text}."""
-import fcntl, json, os, re, runpy, select, signal, struct, subprocess, sys, tempfile, threading, time, tty
+import fcntl, json, os, re, select, signal, socket, struct, subprocess, sys, tempfile, threading, time, tty
 
 LPAC = "/opt/vegas-esim/bin/lpac"
-TEMPLATE = "/var/lib/vegas-modem/mipc-frames.txt"
-PORT = "/dev/ttyCMIPC2"             # vegas-cell uses CMIPC1
+TEMPLATE = "/etc/vegas-phone/private/frames-volte.txt"
+SOCK = "/run/vegas-phone.sock"      # the phone service owns the modem's command port
+PORT = "/dev/ttyCMIPC2"             # the phone service uses CMIPC1
 ISD_R = bytes.fromhex("A0000005591010FFFFFFFF8900000100")
 MAGIC = bytes.fromhex("84195424")
 PSID = 2                            # the eSIM's slot
@@ -129,45 +130,48 @@ class Mipc:
 
 
 class Modem:
-    """The AT side, borrowed from the mobile data program."""
+    """Slot 2 (the eSIM) through the phone service, which runs the modem."""
 
     def __init__(self):
-        cell = runpy.run_path("/usr/local/sbin/vegas-cell", run_name="vegas_cell")
-        self.at = cell["at"]
-        cell["start_modem"]()
+        subprocess.run(["/usr/local/sbin/vegas-nfc-up"], stderr=subprocess.DEVNULL)    # powers the chip
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.settimeout(60)
+        try:
+            self.sock.connect(SOCK)
+        except OSError:
+            raise Fail("the phone service is not running")
+        self.lines = self.sock.makefile("r")
+        self.lines.readline()
+        self.count = 0
 
-    def ready(self):
-        return "READY" in self.at("AT+CPIN?")
+    def ask(self, what):
+        self.count += 1
+        ident = "%d-%d" % (os.getpid(), self.count)
+        self.sock.sendall((json.dumps({"cmd": "esim_at", "what": what, "id": ident}) + "\n").encode())
+        while True:
+            line = self.lines.readline()
+            if not line:
+                raise Fail("the phone service stopped")
+            msg = json.loads(line)
+            if msg.get("esim") == ident:
+                if not msg["ok"]:
+                    raise Fail("cellular is off (turn off airplane mode and try again)")
+                return msg["text"]
 
     def wake(self):
-        """The chip answers once the radio has been on; it stays awake after the radio is off again."""
-        if self.ready():
-            return
-        progress("Waking the eSIM (radio on for a few seconds)")
-        was_off = "+EFUN: 0" in self.at("AT+EFUN?", slot2=False)
-        try:
-            self.at("AT+EFUN=3", slot2=False)
-            for attempt in range(12):
-                time.sleep(4)
-                if self.ready():
-                    return
-                if attempt == 2:
-                    self.at("AT+ESIMPOWER=0", "AT+ESIMPOWER=1")
-            raise Fail("the eSIM did not wake up")
-        finally:
-            if was_off and not cell_active():
-                self.at("AT+EFUN=0", slot2=False)
+        """Ready, or empty (no profile switched on): either way the chip answers."""
+        for attempt in range(12):
+            state = self.ask("state")
+            if "READY" in state or "EMPTY_EUICC" in state:
+                return
+            if attempt == 2 or "not inserted" in state and attempt == 0:
+                self.ask("reload")
+            time.sleep(4)
+        raise Fail("the eSIM did not wake up")
 
     def reload_sim(self):
         """Make the modem read the newly selected profile."""
-        self.at("AT+ESIMPOWER=0", "AT+ESIMPOWER=1")
-        if cell_active():
-            subprocess.run(["systemctl", "restart", "--no-block", "vegas-cell"])
-
-
-def cell_active():
-    state = subprocess.run(["systemctl", "is-active", "vegas-cell"], capture_output=True, text=True).stdout
-    return state.strip() in ("active", "activating")
+        self.ask("reload")
 
 
 # ---------------------------------------------------------------- lpac
@@ -265,29 +269,25 @@ def report(mipc, before):
 
 # ---------------------------------------------------------------- identity
 
-def read_imeis():
-    """IMEI of each slot.  vegas-at masks long numbers, so talk to the port directly."""
-    saved, sys.argv = sys.argv, ["vegas-at"]
-    try:
-        port = runpy.run_path("/usr/local/sbin/vegas-at")
-    finally:
-        sys.argv = saved
-    fd, read_reply = port["fd"], port["read_reply"]
-
-    def ask(command):
-        os.write(fd, (command + "\r").encode())
-        return read_reply(8)
-
+def read_imeis(modem):
+    """IMEI of the eSIM's slot, and of the physical SIM slot."""
     found = {}
-    try:
-        for protocol, key in ((4, "imei_sim"), (5, "imei_esim")):
-            ask("AT+ESUO=%d" % protocol)
-            m = re.search(r"(?<!\d)\d{15}(?!\d)", ask("AT+CGSN"))
-            if m:
-                found[key] = m.group(0)
-        ask("AT+ESUO=4")
-    finally:
-        os.close(fd)            # also gives up the lock on the port
+    m = re.search(r"(?<!\d)\d{15}(?!\d)", modem.ask("imei"))
+    if m:
+        found["imei_esim"] = m.group(0)
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(30)
+    s.connect(SOCK)
+    f = s.makefile("r")
+    f.readline()
+    s.sendall(b'{"cmd": "identity"}\n')
+    for line in f:
+        msg = json.loads(line)
+        if "imei" in msg:
+            if msg["imei"]:
+                found["imei_sim"] = msg["imei"]
+            break
+    s.close()
     return found
 
 
@@ -300,9 +300,8 @@ def saved_ids():
 
 
 def read_ids():
-    progress("Starting the modem")
     modem = Modem()
-    ids = read_imeis()
+    ids = read_imeis(modem)
     modem.wake()
     mipc = Mipc()
     try:
@@ -337,6 +336,22 @@ def do_switch(mipc, modem, args):
     before = notices(mipc)
     progress("Switching")
     lpac(mipc, "profile", "enable", p["id"])
+    modem.reload_sim()
+    time.sleep(6)
+    modem.wake()
+    report(mipc, before)
+    return {}
+
+
+def do_off(mipc, modem, args):
+    p = pick(mipc, args[0])
+    if p["class"] != "operational":
+        raise Fail("that profile is built into the eSIM")
+    if not p["enabled"]:
+        return {}
+    before = notices(mipc)
+    progress("Turning it off")
+    lpac(mipc, "profile", "disable", p["id"])
     modem.reload_sim()
     time.sleep(6)
     modem.wake()
@@ -380,7 +395,7 @@ def do_add(mipc, modem, args):
     return {"added": [p["id"] for p in profiles(mipc) if p["id"] not in before_ids]}
 
 
-COMMANDS = {"list": (do_list, 0), "switch": (do_switch, 1), "rename": (do_rename, 2),
+COMMANDS = {"list": (do_list, 0), "switch": (do_switch, 1), "rename": (do_rename, 2), "off": (do_off, 1),
             "remove": (do_remove, 1), "add": (do_add, 0)}
 
 
@@ -403,7 +418,7 @@ def main():
         if sys.argv[1] == "info":
             emit(dict(ok=True, **read_ids()))
             return
-        progress("Starting the modem")
+        progress("Waking the eSIM")
         modem = Modem()
         modem.wake()
         mipc = Mipc()
