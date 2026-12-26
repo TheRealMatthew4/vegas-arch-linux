@@ -20,6 +20,11 @@ Non-destructive Arch Linux ARM bring-up for the **Motorola Moto G Power 2026** (
 [`phone/`](phone/) has the system scripts, services and desktop settings. The sections below describe the
 earlier Linux 5.15 bring-up.
 
+## Calls, texts and mobile data
+
+[`modem-setup/SETUP.md`](modem-setup/SETUP.md) sets these up with files taken from your own phone, step by step,
+for a person or an AI assistant. No Motorola or MediaTek files are included. Tested on one phone and one carrier.
+
 ## Safety Guarantees
 
 - **NEVER flash `lk`, `logo`, `preloader`, `seccfg`, `frp`, `nvram`, `nvdata`, `persist`, or `md1img`.**
