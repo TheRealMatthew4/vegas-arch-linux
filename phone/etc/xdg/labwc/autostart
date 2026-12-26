@@ -1,0 +1,12 @@
+dbus-update-activation-environment --systemd DISPLAY WAYLAND_DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_TYPE GSK_RENDERER
+SCALE=$(cat "$HOME/.vegas-scale" 2>/dev/null || echo 2)
+OUT=$(wlr-randr | awk 'NR==1{print $1}'); wlr-randr --output "${OUT:-DSI-1}" --scale "$SCALE"
+/usr/local/bin/vegas-qs-fit "$SCALE"
+systemctl --user restart vegas-lock.service
+sleep 0.5
+squeekboard &
+# alarms only ring while Clocks runs, so start it in the background at login
+/usr/local/bin/vegas-gpu clocks gnome-clocks --gapplication-service >/dev/null 2>&1 &
+MODE=$(cat "$HOME/.vegas-ui-mode" 2>/dev/null || echo phone)
+/usr/local/bin/vegas-ui-mode "$MODE"
+/usr/lib/geoclue-2.0/demos/agent >/dev/null 2>&1 &

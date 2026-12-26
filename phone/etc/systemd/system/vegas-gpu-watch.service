@@ -1,0 +1,10 @@
+[Unit]
+Description=Log and report GPU (Panfrost) faults
+
+[Service]
+ExecStart=/usr/local/sbin/vegas-gpu-watch
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

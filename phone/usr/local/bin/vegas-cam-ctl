@@ -1,0 +1,226 @@
+#!/usr/bin/env python3
+"""Mainline 6.19 backend for /usr/local/sbin/vegas-camera-ctl."""
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+OUT_DIR = "/var/lib/android-data/local/camera-out"
+W, H = 768, 1024
+RGB_SIZE = W * H * 3
+YUV_SIZE = W * H * 3 // 2
+# blur only the colour planes: removes the rainbow speckle of dim light and keeps the edges
+CLEAN = "format=yuv420p,gblur=sigma=4:planes=6,hqdn3d=2.5:0:0:0,unsharp=5:5:%s:5:5:0.0"
+
+
+def is_streaming():
+    return subprocess.run(["pgrep", "-f", "/usr/local/bin/vegas-cam-stream"], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def active_cam():
+    try:
+        return open("/run/vegas-cam-active").read().strip()
+    except OSError:
+        return ""
+
+
+def ensure_stream(cam="rear"):
+    s = str(cam)
+    want = "front" if s in ("1", "front") else ("wide" if s in ("2", "wide") else "rear")
+    if is_streaming() and active_cam() != want:
+        subprocess.run(["pkill", "-f", "/usr/local/bin/[v]egas-cam-stream"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        for _ in range(20):
+            if not is_streaming():
+                break
+            time.sleep(0.05)
+    if not is_streaming():
+        log = open("/tmp/cam-stream.log", "ab")
+        subprocess.Popen(["/usr/local/bin/vegas-cam-up", want], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    for _ in range(120):
+        if is_streaming():
+            r = subprocess.run(["v4l2-ctl", "-d", "/dev/video10", "--info"], capture_output=True, text=True)
+            if "Video Capture" in r.stdout:
+                return True
+        time.sleep(0.1)
+    return False
+
+
+def save_jpeg(rgb_bytes, path, w=W, h=H):
+    p = subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+         "-s", f"{w}x{h}", "-i", "-", "-vf", CLEAN % "0.5", "-q:v", "2", path],
+        input=rgb_bytes,
+    )
+    if p.returncode == 0:
+        shutil.chown(path, "alarm", "alarm")
+        return True
+    return False
+
+
+def save_fullres_jpeg(path):
+    snap = "/run/vegas-cam-snap.rgb"
+    try:
+        os.unlink(snap)
+    except OSError:
+        pass
+    if subprocess.run(["pkill", "-USR1", "-f", "/usr/local/bin/[v]egas-cam-stream"], stdout=subprocess.DEVNULL).returncode != 0:
+        return False
+    for _ in range(200):
+        if os.path.exists(snap):
+            dim = "2448x3264"
+            try:
+                sw, sh = open("/run/vegas-cam-snap.size").read().strip().split()
+                dim = f"{int(sw)}x{int(sh)}"
+            except Exception:
+                pass
+            p = subprocess.run(
+                ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                 "-s", dim, "-i", snap, "-vf", CLEAN % "0.4", "-q:v", "2", path],
+            )
+            try:
+                os.unlink(snap)
+            except OSError:
+                pass
+            if p.returncode == 0:
+                shutil.chown(path, "alarm", "alarm")
+                return True
+            return False
+        time.sleep(0.05)
+    return False
+
+
+def cmd_run(cam="0"):
+    try:
+        with open("/run/vegas-cam-zoom", "w") as f:
+            f.write("1.0\n")
+    except OSError:
+        pass
+    if not ensure_stream(cam):
+        sys.stdout.write("E Mainline camera stream failed to start\n")
+        sys.stdout.flush()
+        return 1
+
+    os.makedirs(OUT_DIR, exist_ok=True)
+    shutil.chown(OUT_DIR, "alarm", "alarm")
+
+    ff = subprocess.Popen(
+        ["ffmpeg", "-loglevel", "error", "-f", "v4l2", "-i", "/dev/video10",
+         "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+        stdout=subprocess.PIPE,
+    )
+
+    state = {"running": True, "frame": None, "lock": threading.Lock()}
+
+    def stdin_loop():
+        while state["running"]:
+            raw = sys.stdin.readline()
+            if not raw:
+                state["running"] = False
+                ff.kill()
+                break
+            parts = raw.strip().split()
+            if not parts:
+                continue
+            op = parts[0]
+            if op == "quit":
+                state["running"] = False
+                ff.kill()
+                break
+            elif op == "shot" and len(parts) >= 2:
+                name = os.path.basename(parts[1])
+                dst = os.path.join(OUT_DIR, name)
+                ok = save_fullres_jpeg(dst)
+                if not ok:
+                    with state["lock"]:
+                        f = state["frame"]
+                    ok = bool(f and save_jpeg(f, dst))
+                if ok:
+                    sys.stdout.write(f"S {name}\n")
+                    sys.stdout.flush()
+            elif op == "zoom" and len(parts) >= 2:
+                try:
+                    z = max(1.0, min(4.0, float(parts[1])))
+                    with open("/run/vegas-cam-zoom.tmp", "w") as f:
+                        f.write(f"{z:.3f}\n")
+                    os.replace("/run/vegas-cam-zoom.tmp", "/run/vegas-cam-zoom")
+                except Exception:
+                    pass
+            # display acknowledged
+
+    threading.Thread(target=stdin_loop, daemon=True).start()
+
+    sys.stdout.write("R 1.0 4.0\n")
+    sys.stdout.flush()
+
+    out = sys.stdout.buffer
+    header = f"F {W} {H}\n".encode()
+    try:
+        while state["running"]:
+            data = ff.stdout.read(RGB_SIZE)
+            if len(data) < RGB_SIZE:
+                break
+            with state["lock"]:
+                state["frame"] = data
+            out.write(header)
+            out.write(data)
+            out.flush()
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        ff.terminate()
+        ff.wait()
+    return 0
+
+
+def cmd_webcam(cam="0"):
+    if not ensure_stream(cam):
+        sys.stdout.write("E Mainline camera stream failed to start\n")
+        sys.stdout.flush()
+        return 1
+    ff = subprocess.Popen(
+        ["ffmpeg", "-loglevel", "error", "-f", "v4l2", "-i", "/dev/video10",
+         "-f", "rawvideo", "-pix_fmt", "yuv420p", "-"],
+        stdout=subprocess.PIPE,
+    )
+    out = sys.stdout.buffer
+    header = f"F {W} {H}\n".encode()
+    try:
+        while True:
+            data = ff.stdout.read(YUV_SIZE)
+            if len(data) < YUV_SIZE:
+                break
+            out.write(header)
+            out.write(data)
+            out.flush()
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        ff.terminate()
+        ff.wait()
+    return 0
+
+
+def main():
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+    cmd = sys.argv[1] if len(sys.argv) > 1 else ""
+    arg = sys.argv[2] if len(sys.argv) > 2 else "0"
+    if cmd == "start":
+        return 0 if ensure_stream(arg) else 1
+    if cmd == "run":
+        return cmd_run(arg)
+    if cmd == "webcam":
+        return cmd_webcam(arg)
+    if cmd in ("stop", "stop-later"):
+        # "stop-later" comes when the app is in the background or the screen is off. A sensor left
+        # powered keeps the phone out of deep sleep, so stop at once unless the webcam is on.
+        if subprocess.run(["systemctl", "is-active", "-q", "vegas-webcam"]).returncode != 0:
+            subprocess.run(["pkill", "-f", "/usr/local/bin/[v]egas-cam-stream"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return 0
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

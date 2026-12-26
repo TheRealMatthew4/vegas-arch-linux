@@ -1,0 +1,7 @@
+[Unit]
+Description=MediaTek radio control for mainline kernels (replaces Android wmt_loader/wmt_launcher)
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/vegas-wmtd
+Restart=no

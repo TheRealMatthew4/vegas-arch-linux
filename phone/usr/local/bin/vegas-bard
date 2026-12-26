@@ -1,0 +1,761 @@
+#!/usr/bin/python3
+"""
+vegas-bard: Auto-hide top/bottom Waybar in fullscreen, reveal on top/bottom
+edge swipes (orientation-aware), and support manual toggle from Quick Settings.
+"""
+import fcntl
+import glob
+import json
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+from gi.repository import Gio, GLib
+
+UID = os.getuid()
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{UID}")
+WAYLAND_DISPLAY = os.environ.get("WAYLAND_DISPLAY", "wayland-0")
+WL_SOCK_PATH = os.path.join(RUNTIME_DIR, WAYLAND_DISPLAY)
+CTL_SOCK_PATH = os.path.join(RUNTIME_DIR, "vegas-bars.sock")
+PID_FILE = os.path.join(RUNTIME_DIR, "vegas-bard.pid")
+
+# Display physical dimensions (Moto G Power 2026 DSI-1)
+PHYS_W = 1080.0
+PHYS_H = 2388.0
+
+# Gesture thresholds (in physical pixels; 2.0x scale => 2px = 1 logical dp)
+EDGE_PX = 82.0          # touch must begin within 82px (~41dp) of top/bottom edge
+REVEAL_SWIPE_PX = 100.0 # inward travel required to reveal bars
+HIDE_SWIPE_PX = 85.0    # outward travel required to dismiss peeking bars
+SWIPE_MAX_SEC = 0.9     # max duration for swipe gesture
+TOP_BAR_ZONE = 92.0     # top bar hit zone while peeking
+BOT_BAR_ZONE = 132.0    # bottom bar hit zone while peeking
+QS_PULL_ZONE = 130.0    # pull-down for Quick Settings must begin on/near the top bar
+QS_PUSH_ZONE = 150.0    # push-up to close it must begin below the panel
+QS_SLOP_PX = 20.0       # travel before the panel starts following the finger
+QS_FLING_PX_S = 700.0   # release speed that opens/closes regardless of position
+QS_OPEN_FRACTION = 0.4  # otherwise: open if released lower than this
+PEEK_SEC = 4.5          # auto-hide timeout after edge-swipe reveal
+# While one of these has the focus, edge swipes leave the bars hidden (games that swipe to play).
+NO_PEEK_APPS = set()
+POST_OVERLAY_SEC = 2.2  # grace period after Quick Settings / drawer closes
+
+# Linux input event constants (64-bit arm64: struct input_event = 24 bytes: qqHHi)
+EV_SYN = 0x00
+EV_ABS = 0x03
+SYN_REPORT = 0x00
+ABS_MT_SLOT = 0x2F
+ABS_MT_POSITION_X = 0x35
+ABS_MT_POSITION_Y = 0x36
+ABS_MT_TRACKING_ID = 0x39
+
+running = True
+
+
+def on_term(_sig, _frm):
+    global running
+    running = False
+
+
+signal.signal(signal.SIGTERM, on_term)
+signal.signal(signal.SIGINT, on_term)
+
+
+def find_touch_device():
+    for name_path in sorted(glob.glob("/sys/class/input/event*/device/name")):
+        try:
+            name = open(name_path).read().strip()
+        except OSError:
+            continue
+        if name == "fts_ts":
+            ev = os.path.basename(os.path.dirname(os.path.dirname(name_path)))
+            return f"/dev/input/{ev}"
+    return "/dev/input/event3"
+
+
+def get_abs_max(fd, code, default):
+    # EVIOCGABS(axis) = _IOR("E", 0x40 + axis, struct input_absinfo[24 bytes])
+    req = (2 << 30) | (24 << 16) | (ord("E") << 8) | (0x40 + code)
+    buf = bytearray(24)
+    try:
+        fcntl.ioctl(fd, req, buf)
+        _val, _mn, mx, _fuzz, _flat, _res = struct.unpack("6i", buf)
+        return float(mx) if mx > 0 else default
+    except OSError:
+        return default
+
+
+def nwg_drawer_open():
+    """True while vegas-drawer is showing."""
+    return os.path.exists(os.path.join(RUNTIME_DIR, "vegas-drawer-open"))
+
+
+def catches(pid, sig):
+    """True once the process has its own handler for sig. Before that, SIGUSR1/2 would kill it,
+    which is what happened to Waybar while it was still starting up on a slow boot."""
+    try:
+        with open(f"/proc/{pid}/status") as f:
+            for ln in f:
+                if ln.startswith("SigCgt:"):
+                    return bool(int(ln.split()[1], 16) >> (sig - 1) & 1)
+    except OSError:
+        pass
+    return False
+
+
+def signal_waybars(show: bool):
+    sig = signal.SIGUSR2 if show else signal.SIGUSR1
+    try:
+        out = subprocess.check_output(
+            ["pgrep", "-u", str(UID), "-x", "waybar"],
+            stderr=subprocess.DEVNULL,
+            timeout=1,
+        )
+        for line in out.decode().splitlines():
+            line = line.strip()
+            if line.isdigit() and catches(int(line), sig):
+                try:
+                    os.kill(int(line), sig)
+                except ProcessLookupError:
+                    pass
+    except subprocess.CalledProcessError:
+        pass
+    except Exception:
+        pass
+
+
+class WaylandWatcher:
+    """Minimal zero-dependency Wayland client watching wl_output transform &
+    zwlr_foreign_toplevel_manager_v1 fullscreen/activated/minimized states."""
+
+    def __init__(self, path):
+        self.path = path
+        self.sock = None
+        self.buf = b""
+        self.next_id = 2
+        self.reg_id = None
+        self.output_id = None
+        self.mgr_id = None
+        self.transform = 0  # 0=normal, 1=90, 2=180, 3=270
+        self.handles = {}   # oid -> {"states": set(), "pending_states": None}
+        self.fullscreen = False
+        self.connect()
+
+    def connect(self):
+        self.close()
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(self.path)
+        s.setblocking(False)
+        self.sock = s
+        self.buf = b""
+        self.next_id = 2
+        self.output_id = None
+        self.mgr_id = None
+        self.handles = {}
+        self.reg_id = self.alloc_id()
+        self.send_msg(1, 1, struct.pack("<I", self.reg_id))  # wl_display.get_registry
+
+    def close(self):
+        if self.sock is not None:
+            try:
+                self.sock.close()
+            except OSError:
+                pass
+            self.sock = None
+
+    def fileno(self):
+        return self.sock.fileno() if self.sock else -1
+
+    def alloc_id(self):
+        oid = self.next_id
+        self.next_id += 1
+        return oid
+
+    @staticmethod
+    def pack_str(st):
+        b = st.encode("utf-8") + b"\x00"
+        pad = (-len(b)) & 3
+        return struct.pack("<I", len(b)) + b + (b"\x00" * pad)
+
+    def send_msg(self, oid, op, payload=b""):
+        if not self.sock:
+            return
+        sz = 8 + len(payload)
+        try:
+            self.sock.sendall(struct.pack("<II", oid, (sz << 16) | op) + payload)
+        except OSError:
+            pass
+
+    def peek_blocked(self):
+        # state 2 = activated
+        return any(2 in h["states"] and h.get("app_id") in NO_PEEK_APPS for h in self.handles.values())
+
+    def _recompute_fullscreen(self):
+        # State values: 0=maximized, 1=minimized, 2=activated, 3=fullscreen
+        any_activated = False
+        act_fullscreen = False
+        any_visible_fullscreen = False
+        for h in self.handles.values():
+            st = h["states"]
+            minimized = 1 in st
+            activated = 2 in st
+            fs = 3 in st
+            if activated:
+                any_activated = True
+                if fs and not minimized:
+                    act_fullscreen = True
+            if fs and not minimized:
+                any_visible_fullscreen = True
+        if any_activated:
+            self.fullscreen = act_fullscreen
+        else:
+            # No toplevel activated (e.g. Quick Settings, drawer, OSK, or Home)
+            if not any_visible_fullscreen:
+                self.fullscreen = False
+            # If a non-minimized fullscreen window still exists behind an overlay,
+            # keep previous fullscreen state.
+
+    def process(self):
+        """Read available Wayland events. Returns (fs_changed, new_fs)."""
+        old_fs = self.fullscreen
+        try:
+            chunk = self.sock.recv(16384)
+            if not chunk:
+                raise ConnectionResetError("Wayland socket closed")
+            self.buf += chunk
+        except BlockingIOError:
+            return (False, self.fullscreen)
+
+        while len(self.buf) >= 8:
+            oid, sz_op = struct.unpack_from("<II", self.buf, 0)
+            sz = sz_op >> 16
+            op = sz_op & 0xFFFF
+            if sz < 8 or len(self.buf) < sz:
+                break
+            body = self.buf[8:sz]
+            self.buf = self.buf[sz:]
+
+            if oid == self.reg_id and op == 0:
+                name, slen = struct.unpack_from("<II", body, 0)
+                iface = body[8 : 8 + slen - 1].decode("utf-8", "replace")
+                ver = struct.unpack_from("<I", body, 8 + ((slen + 3) & ~3))[0]
+                if iface == "wl_output" and self.output_id is None:
+                    self.output_id = self.alloc_id()
+                    self.send_msg(
+                        self.reg_id,
+                        0,
+                        struct.pack("<I", name)
+                        + self.pack_str(iface)
+                        + struct.pack("<II", min(ver, 4), self.output_id),
+                    )
+                elif iface == "zwlr_foreign_toplevel_manager_v1" and self.mgr_id is None:
+                    self.mgr_id = self.alloc_id()
+                    self.send_msg(
+                        self.reg_id,
+                        0,
+                        struct.pack("<I", name)
+                        + self.pack_str(iface)
+                        + struct.pack("<II", min(ver, 3), self.mgr_id),
+                    )
+            elif oid == self.output_id and op == 0:
+                # wl_output.geometry: x, y, pw, ph, subpixel (20 bytes), make(s), model(s), transform(i)
+                try:
+                    off = 20
+                    mlen = struct.unpack_from("<I", body, off)[0]
+                    off += 4 + ((mlen + 3) & ~3)
+                    modlen = struct.unpack_from("<I", body, off)[0]
+                    off += 4 + ((modlen + 3) & ~3)
+                    tr = struct.unpack_from("<i", body, off)[0]
+                    self.transform = tr & 3
+                except struct.error:
+                    pass
+            elif oid == self.mgr_id and op == 0:
+                hid = struct.unpack_from("<I", body, 0)[0]
+                self.handles[hid] = {"states": set(), "pending": None}
+            elif oid in self.handles:
+                if op in (0, 1):  # title, app_id (used by vegas-hdos-camera)
+                    n = struct.unpack_from("<I", body, 0)[0]
+                    self.handles[oid]["title" if op == 0 else "app_id"] = body[4 : 4 + n - 1].decode("utf-8", "replace")
+                elif op == 4:  # state
+                    alen = struct.unpack_from("<I", body, 0)[0]
+                    if alen <= len(body) - 4:
+                        st = set(struct.unpack_from(f"<{alen // 4}I", body, 4))
+                        self.handles[oid]["pending"] = st
+                elif op == 5:  # done
+                    h = self.handles[oid]
+                    if h["pending"] is not None:
+                        h["states"] = h["pending"]
+                        h["pending"] = None
+                    self._recompute_fullscreen()
+                elif op == 6:  # closed
+                    self.handles.pop(oid, None)
+                    self.send_msg(oid, 7)  # zwlr_foreign_toplevel_handle_v1.destroy
+                    self._recompute_fullscreen()
+
+        return (self.fullscreen != old_fs, self.fullscreen)
+
+
+class TouchWatcher:
+    """Passively watches fts_ts multi-touch events for edge swipes."""
+
+    def __init__(self):
+        self.path = find_touch_device()
+        self.fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK)
+        self.max_x = get_abs_max(self.fd, ABS_MT_POSITION_X, 4320.0)
+        self.max_y = get_abs_max(self.fd, ABS_MT_POSITION_Y, 9552.0)
+        self.slot = 0
+        self.slots = {}  # slot -> dict
+
+    def fileno(self):
+        return self.fd
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+    def _to_visual(self, rx, ry, transform):
+        nx = max(0.0, min(1.0, rx / self.max_x))
+        ny = max(0.0, min(1.0, ry / self.max_y))
+        if transform == 0:      # normal (portrait)
+            return nx * PHYS_W, ny * PHYS_H, PHYS_W, PHYS_H
+        elif transform == 1:    # 90 (landscape, camera right)
+            return (1.0 - ny) * PHYS_H, nx * PHYS_W, PHYS_H, PHYS_W
+        elif transform == 2:    # 180 (upside-down portrait)
+            return (1.0 - nx) * PHYS_W, (1.0 - ny) * PHYS_H, PHYS_W, PHYS_H
+        else:                   # 270 (landscape, camera left)
+            return ny * PHYS_H, (1.0 - nx) * PHYS_W, PHYS_H, PHYS_W
+
+    def _should_open(self, trail):
+        t1, y1, frac = trail[-1]
+        t0, y0, _ = trail[0]
+        speed = (y1 - y0) / (t1 - t0) if t1 - t0 > 0.01 else 0.0
+        if time.monotonic() - t1 > 0.1:
+            speed = 0.0  # finger rested before lifting
+        if abs(speed) >= QS_FLING_PX_S:
+            return speed > 0
+        return frac >= QS_OPEN_FRACTION
+
+    def process(self, transform, bars_hidden, peeking, cc_open):
+        """Returns list of actions: reveal, dismiss, touch_bar,
+        ("drag", y) and ("drag_end", open) with y as a fraction of screen height."""
+        actions = []
+        try:
+            data = os.read(self.fd, 24 * 64)
+        except BlockingIOError:
+            return actions
+        except OSError:
+            return actions
+
+        now = time.monotonic()
+        n = len(data) // 24
+        for i in range(n):
+            _sec, _usec, ev_type, code, value = struct.unpack_from("<qqHHi", data, i * 24)
+            if ev_type == EV_ABS:
+                if code == ABS_MT_SLOT:
+                    self.slot = value
+                elif code == ABS_MT_TRACKING_ID:
+                    if value == -1:
+                        gone = self.slots.pop(self.slot, None)
+                        if gone and gone.get("dragging"):
+                            actions.append(("drag_end", self._should_open(gone["trail"])))
+                    else:
+                        self.slots[self.slot] = {
+                            "x": None, "y": None,
+                            "sx": None, "sy": None,
+                            "t0": now, "fired": False,
+                            "bar_touched": False,
+                        }
+                elif code == ABS_MT_POSITION_X:
+                    s = self.slots.setdefault(self.slot, {
+                        "x": None, "y": None, "sx": None, "sy": None,
+                        "t0": now, "fired": False, "bar_touched": False,
+                    })
+                    s["x"] = value
+                elif code == ABS_MT_POSITION_Y:
+                    s = self.slots.setdefault(self.slot, {
+                        "x": None, "y": None, "sx": None, "sy": None,
+                        "t0": now, "fired": False, "bar_touched": False,
+                    })
+                    s["y"] = value
+            elif ev_type == EV_SYN and code == SYN_REPORT:
+                for s in self.slots.values():
+                    if s["x"] is None or s["y"] is None:
+                        continue
+                    px, py, _w, h = self._to_visual(s["x"], s["y"], transform)
+                    if s["sx"] is None:
+                        s["sx"] = px
+                        s["sy"] = py
+                        s["t0"] = now
+                        if peeking and (py <= TOP_BAR_ZONE or py >= h - BOT_BAR_ZONE):
+                            s["bar_touched"] = True
+                            actions.append("touch_bar")
+                        if cc_open:
+                            s["qs"] = -1  # an upward swipe anywhere on the panel drags Quick Settings up and away
+                        elif (not cc_open and not bars_hidden and py <= QS_PULL_ZONE
+                              and not os.path.exists(os.path.join(RUNTIME_DIR, "vegas-locked"))):
+                            s["qs"] = 1   # may pull Quick Settings down
+                        continue
+
+                    if s.get("qs"):
+                        dx, dy = px - s["sx"], py - s["sy"]
+                        if (not s.get("dragging") and dy * s["qs"] >= QS_SLOP_PX
+                                and abs(dy) > abs(dx) * 1.25):
+                            s["dragging"] = s["fired"] = True
+                            s["trail"] = []
+                        if s.get("dragging"):
+                            # (time, pixels, fraction) over the last 100 ms, for the fling speed
+                            s["trail"] = [t for t in s["trail"] if now - t[0] <= 0.1]
+                            s["trail"].append((now, py, py / h))
+                            actions.append(("drag", py / h))
+                            continue
+
+                    if s["fired"]:
+                        continue
+                    if now - s["t0"] > SWIPE_MAX_SEC:
+                        continue
+
+                    dx = px - s["sx"]
+                    dy = py - s["sy"]
+
+                    if bars_hidden:
+                        # Swipe DOWN from top edge -> reveal
+                        if s["sy"] <= EDGE_PX and dy >= REVEAL_SWIPE_PX and dy > abs(dx) * 1.25:
+                            s["fired"] = True
+                            actions.append("reveal")
+                        # Swipe UP from bottom edge -> reveal
+                        elif s["sy"] >= (h - EDGE_PX) and (-dy) >= REVEAL_SWIPE_PX and (-dy) > abs(dx) * 1.25:
+                            s["fired"] = True
+                            actions.append("reveal")
+                    elif peeking:
+                        # Swipe UP near top bar -> dismiss immediately
+                        if s["sy"] <= (TOP_BAR_ZONE + 40) and (-dy) >= HIDE_SWIPE_PX and (-dy) > abs(dx) * 1.25:
+                            s["fired"] = True
+                            actions.append("dismiss")
+                        # Swipe DOWN near bottom bar -> dismiss immediately
+                        elif s["sy"] >= (h - BOT_BAR_ZONE - 40) and dy >= HIDE_SWIPE_PX and dy > abs(dx) * 1.25:
+                            s["fired"] = True
+                            actions.append("dismiss")
+        return actions
+
+
+class QuickSettingsDrag:
+    """Streams the finger position to the patched swaync over D-Bus. With a stock
+    swaync the calls fail, and the panel just opens or closes on release."""
+
+    def __init__(self):
+        self.bus = None
+        self.following = None  # None until the first move of a drag
+
+    def _call(self, method, sig, value, wait=False):
+        if self.bus is None:
+            self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        args = ("org.erikreider.swaync.cc", "/org/erikreider/swaync/cc",
+                "org.erikreider.swaync.cc", method, GLib.Variant(sig, (value,)),
+                None, Gio.DBusCallFlags.NONE, 1000, None)
+        if wait:
+            self.bus.call_sync(*args)
+        else:
+            self.bus.call(*args, None, None)
+
+    def move(self, y):
+        try:
+            if self.following is None:
+                self._call("Drag", "(d)", y, wait=True)
+                self.following = True
+            elif self.following:
+                self._call("Drag", "(d)", y)
+        except GLib.Error as e:
+            print(f"quick settings drag unavailable: {e}", file=sys.stderr, flush=True)
+            self.following = False
+
+    def end(self, open_):
+        try:
+            if self.following:
+                self._call("DragEnd", "(b)", open_)
+            else:
+                subprocess.Popen(["swaync-client", "-op" if open_ else "-cp", "-sw"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except GLib.Error as e:
+            print(f"quick settings drag end failed: {e}", file=sys.stderr, flush=True)
+        self.following = None
+
+
+class SwayncWatcher:
+    """Watches swaync-client -s to track whether Quick Settings is open."""
+
+    def __init__(self):
+        self.proc = None
+        self.buf = b""
+        self.cc_open = False
+        self.last_try = 0.0
+        self.start()
+
+    def start(self):
+        self.stop()
+        self.last_try = time.monotonic()
+        try:
+            self.proc = subprocess.Popen(
+                ["swaync-client", "-s"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            os.set_blocking(self.proc.stdout.fileno(), False)
+        except Exception:
+            self.proc = None
+
+    def stop(self):
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=0.5)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+        self.buf = b""
+        self.cc_open = False
+
+    def fileno(self):
+        if self.proc and self.proc.stdout:
+            return self.proc.stdout.fileno()
+        return -1
+
+    def process(self):
+        """Returns (changed, cc_open)."""
+        old = self.cc_open
+        if not self.proc or not self.proc.stdout:
+            return (False, self.cc_open)
+        try:
+            chunk = os.read(self.proc.stdout.fileno(), 4096)
+            if not chunk:
+                self.stop()
+                return (old != self.cc_open, self.cc_open)
+            self.buf += chunk
+        except BlockingIOError:
+            return (False, self.cc_open)
+        except OSError:
+            self.stop()
+            return (old != self.cc_open, self.cc_open)
+
+        while b"\n" in self.buf:
+            line, self.buf = self.buf.split(b"\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8", "replace"))
+                if "visible" in obj:
+                    self.cc_open = bool(obj["visible"])
+            except Exception:
+                pass
+        return (self.cc_open != old, self.cc_open)
+
+
+def main():
+    # Ensure single instance
+    try:
+        if os.path.exists(PID_FILE):
+            old_pid = int(open(PID_FILE).read().strip())
+            if old_pid != os.getpid():
+                try:
+                    os.kill(old_pid, signal.SIGTERM)
+                    time.sleep(0.15)
+                except ProcessLookupError:
+                    pass
+    except Exception:
+        pass
+    with open(PID_FILE, "w") as f:
+        f.write(str(os.getpid()))
+
+    # Wait briefly for Wayland socket on cold boot
+    for _ in range(50):
+        if os.path.exists(WL_SOCK_PATH):
+            break
+        time.sleep(0.1)
+
+    wl = WaylandWatcher(WL_SOCK_PATH)
+    touch = TouchWatcher()
+    swaync = SwayncWatcher()
+    qs = QuickSettingsDrag()
+
+    if os.path.exists(CTL_SOCK_PATH):
+        try:
+            os.unlink(CTL_SOCK_PATH)
+        except OSError:
+            pass
+    ctl = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    ctl.bind(CTL_SOCK_PATH)
+    os.chmod(CTL_SOCK_PATH, 0o600)
+    ctl.listen(8)
+    ctl.setblocking(False)
+
+    manual_hide = False
+    peeking = False
+    peek_until = 0.0
+    last_visible = None
+
+    def should_hide():
+        return manual_hide or wl.fullscreen
+
+    def apply_visibility(force=False):
+        nonlocal last_visible
+        want_visible = (not should_hide()) or peeking
+        if force or want_visible != last_visible:
+            signal_waybars(want_visible)
+            last_visible = want_visible
+
+    # Start with bars cleanly synced
+    apply_visibility(force=True)
+
+    try:
+        while running:
+            now = time.monotonic()
+            # Reconnect swaync subscriber if swaync restarted
+            if swaync.fileno() < 0 and (now - swaync.last_try) > 3.0:
+                swaync.start()
+
+            rlist = [ctl]
+            if wl.fileno() >= 0:
+                rlist.append(wl.fileno())
+            if touch.fileno() >= 0:
+                rlist.append(touch.fileno())
+            if swaync.fileno() >= 0:
+                rlist.append(swaync.fileno())
+
+            timeout = 1.0
+            if peeking and should_hide():
+                rem = peek_until - now
+                timeout = max(0.05, min(0.5, rem if rem > 0 else 0.05))
+
+            try:
+                readable, _, _ = select.select(rlist, [], [], timeout)
+            except InterruptedError:
+                continue
+
+            now = time.monotonic()
+
+            if wl.fileno() in readable:
+                try:
+                    fs_changed, new_fs = wl.process()
+                    if fs_changed:
+                        if new_fs:
+                            peeking = False
+                        apply_visibility()
+                except Exception:
+                    # Wayland compositor restarted or exited
+                    break
+
+            if swaync.fileno() in readable:
+                changed, cc_open = swaync.process()
+                if changed and peeking and should_hide():
+                    if cc_open:
+                        peek_until = now + PEEK_SEC
+                    else:
+                        peek_until = now + POST_OVERLAY_SEC
+
+            if touch.fileno() in readable:
+                bars_hidden = should_hide() and not peeking
+                acts = touch.process(wl.transform, bars_hidden, peeking and should_hide(), swaync.cc_open)
+                for act in acts:
+                    if act == "reveal" and should_hide() and not wl.peek_blocked():
+                        peeking = True
+                        peek_until = now + PEEK_SEC
+                        apply_visibility()
+                    elif act[0] == "drag":
+                        qs.move(act[1])
+                    elif act[0] == "drag_end":
+                        qs.end(act[1])
+                    elif act == "touch_bar" and peeking:
+                        peek_until = now + PEEK_SEC
+                    elif act == "dismiss" and peeking and should_hide():
+                        if not swaync.cc_open and not nwg_drawer_open():
+                            peeking = False
+                            apply_visibility()
+
+            if ctl in readable:
+                while True:
+                    try:
+                        conn, _ = ctl.accept()
+                    except BlockingIOError:
+                        break
+                    try:
+                        conn.settimeout(0.5)
+                        cmd = conn.recv(256).decode("utf-8", "replace").strip()
+                        resp = "ok\n"
+                        if cmd == "manual-on":
+                            manual_hide = True
+                            peeking = False
+                            apply_visibility()
+                        elif cmd == "manual-off":
+                            manual_hide = False
+                            peeking = False
+                            apply_visibility()
+                        elif cmd == "toggle":
+                            manual_hide = not manual_hide
+                            peeking = False
+                            apply_visibility()
+                            resp = ("true\n" if manual_hide else "false\n")
+                        elif cmd in ("peek", "show"):
+                            if should_hide():
+                                peeking = True
+                                peek_until = time.monotonic() + PEEK_SEC
+                            apply_visibility(force=True)
+                        elif cmd == "hide":
+                            peeking = False
+                            apply_visibility(force=True)
+                        elif cmd == "is-manual":
+                            resp = "true\n" if manual_hide else "false\n"
+                        elif cmd == "status":
+                            resp = json.dumps({
+                                "visible": bool(last_visible),
+                                "manual_hide": manual_hide,
+                                "fullscreen": wl.fullscreen,
+                                "peeking": peeking,
+                                "cc_open": swaync.cc_open,
+                                "transform": wl.transform,
+                            }) + "\n"
+                        conn.sendall(resp.encode("utf-8"))
+                    except Exception:
+                        pass
+                    finally:
+                        conn.close()
+
+            # Check peek expiration
+            if peeking:
+                if not should_hide():
+                    peeking = False
+                    apply_visibility()
+                elif now >= peek_until:
+                    if swaync.cc_open or nwg_drawer_open():
+                        peek_until = now + 1.0
+                    else:
+                        peeking = False
+                        apply_visibility()
+    finally:
+        # Always restore bars when daemon shuts down cleanly
+        signal_waybars(True)
+        ctl.close()
+        try:
+            os.unlink(CTL_SOCK_PATH)
+        except OSError:
+            pass
+        try:
+            os.unlink(PID_FILE)
+        except OSError:
+            pass
+        wl.close()
+        touch.close()
+        swaync.stop()
+
+
+if __name__ == "__main__":
+    main()

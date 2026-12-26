@@ -1,0 +1,11 @@
+#!/bin/bash
+# Wait (max ~8s) until Android hwservicemanager answers, before HALs try to register.
+# Always exits 0: if it never answers, the service starts exactly as it did before.
+for i in $(seq 40); do
+  timeout 2 chroot /opt/android-full /system/bin/env LD_PRELOAD=/data/local/libpropshim.so /system/bin/lshal -i 2>/dev/null |
+    grep -q "IServiceManager/default" && { echo "hwservicemanager ready after $i check(s)"; exit 0; }
+  [ $SECONDS -ge 8 ] && break
+  sleep 0.2
+done
+echo "hwservicemanager not answering after ${SECONDS}s; continuing anyway" >&2
+exit 0

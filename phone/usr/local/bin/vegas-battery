@@ -1,0 +1,41 @@
+#!/usr/bin/python3
+import json, os
+base = "/sys/class/power_supply/battery"
+if not os.path.isdir(base):
+    # Mainline kernel: no fuel gauge yet, use the charger chip's battery voltage
+    import glob
+    found = glob.glob("/sys/class/power_supply/bq25890-charger*")
+    if found:
+        base = found[0]
+def rd(name, default=""):
+    try:
+        return open(os.path.join(base, name)).read().strip()
+    except Exception:
+        return default
+cap = int(rd("capacity", "-1"))
+uv = int(rd("voltage_now", "3800000"))
+mv = uv / 1000.0
+status = rd("status", "Unknown")
+if cap < 0:
+    # Piecewise Li-ion OCV estimate (mV -> %)
+    pts = [(3450, 0), (3620, 10), (3720, 25), (3800, 50), (3920, 70), (4080, 88), (4280, 100)]
+    if mv <= pts[0][0]:
+        cap = 0
+    elif mv >= pts[-1][0]:
+        cap = 100
+    else:
+        for (v0, p0), (v1, p1) in zip(pts, pts[1:]):
+            if v0 <= mv <= v1:
+                cap = int(round(p0 + (mv - v0) * (p1 - p0) / (v1 - v0)))
+                break
+charging = status in ("Charging", "Full")
+if charging:
+    icon = "󰂄"
+elif cap >= 90: icon = "󰁹"
+elif cap >= 70: icon = "󰂀"
+elif cap >= 50: icon = "󰁾"
+elif cap >= 30: icon = "󰁼"
+elif cap >= 15: icon = "󰁺"
+else: icon = "󰂃"
+cls = "charging" if charging else ("critical" if cap <= 15 else ("warning" if cap <= 30 else "normal"))
+print(json.dumps({"text": f"{icon} {cap}%", "tooltip": f"{cap}% ({mv/1000:.2f}V, {status})", "class": cls}))

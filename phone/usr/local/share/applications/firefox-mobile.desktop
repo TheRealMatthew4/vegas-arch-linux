@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Firefox Mobile
+Comment=Firefox (GPU) with Mobile User-Agent & Viewport
+Exec=/usr/local/bin/firefox-mobile %u
+Icon=firefox
+Terminal=false
+Categories=Network;WebBrowser;

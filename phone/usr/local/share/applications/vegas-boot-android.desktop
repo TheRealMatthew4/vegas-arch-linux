@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Boot Android
+Comment=Switch to Infinity-X Android
+Exec=/usr/local/bin/vegas-confirm-android
+Icon=system-shutdown
+Terminal=false
+Categories=System;

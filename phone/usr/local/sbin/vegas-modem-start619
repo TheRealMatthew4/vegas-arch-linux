@@ -1,0 +1,88 @@
+#!/bin/sh
+# Boot the MediaTek modem WITHOUT letting anything touch the phone's radio partitions.
+# The real partitions are locked read-only; the modem programs see private copies instead.
+set -eu
+R=/opt/android-full
+W=/var/lib/vegas-modem
+PARTS="nvram nvdata nvcfg protect1 protect2 persist proinfo"
+
+if [ "${1:-}" != inner ]; then
+    for m in ccci_util_lib ccci_auxadc ccmni ccci_md_all ccci_ccif ccci_dpmaif ccci_fsm_scp; do d=/usr/lib/vegas-ccci/$(uname -r); [ -d $d ] || d=/usr/lib/vegas-ccci; grep -q "^$m " /proc/modules || insmod $d/$m.ko; done
+    install -d -m 700 $W
+    exec unshare -m --propagation private "$0" inner
+fi
+
+# ---- private mount namespace from here on
+mount_copy() { mkdir -p "$R$2"; mount -t ext4 -o loop,noatime "$W/$1.img" "$R$2"; }
+mount_copy nvdata /mnt/vendor/nvdata
+mount_copy nvcfg /mnt/vendor/nvcfg
+mount_copy protect1 /mnt/vendor/protect_f
+mount_copy protect2 /mnt/vendor/protect_s
+mount_copy persist /mnt/vendor/persist
+
+slot=$(tr ' ' '\n' </proc/cmdline | cat - /proc/bootconfig 2>/dev/null | sed -n 's/^androidboot.slot_suffix[ =]*"\{0,1\}\([_a-z]*\)"\{0,1\}$/\1/p' | head -1)
+mount -t tmpfs -o mode=755 tmpfs $R/dev/block
+mkdir -p $R/dev/block/by-name
+for p in nvram proinfo; do
+    l=$(losetup --find --show $W/$p.img); ln -s "$l" $R/dev/block/by-name/$p; chmod 660 "$l"; chgrp 1000 "$l"
+done
+for p in nvdata nvcfg protect1 protect2 persist; do ln -s $W/$p.img $R/dev/block/by-name/$p; done
+ml=$(losetup --find --show $W/md1img_a.img); chmod 660 $ml; chgrp 1000 $ml
+for s in "" _a _b; do ln -s $ml $R/dev/block/by-name/md1img$s; done
+
+# properties, seeded from the stock files (Android's init would do this)
+P=$R/data/local/modem/props
+rm -rf $P; mkdir -p $P; chmod 777 $P
+cat $R/system/build.prop $R/vendor/default.prop $R/vendor/build.prop $R/odm/etc/build.prop $R/product/etc/build.prop 2>/dev/null |
+    grep -E '^[A-Za-z][A-Za-z0-9._-]*=' | while IFS='=' read -r k v; do printf %s "$v" > "$P/$k" 2>/dev/null || true; done
+set_() { printf %s "$2" > "$P/$1"; }
+set_ ro.boot.slot_suffix "${slot:-_a}"
+set_ ro.boot.hardware mt6835
+set_ ro.hardware mt6835
+set_ ro.build.type user
+set_ vendor.service.nvram_init Ready     # the NVRAM data already exists (copied from the phone)
+set_ vendor.service.nvram_restore Ready
+set_ persist.vendor.md.fsd.log 0
+set_ persist.vendor.md.fsd.debug 0
+chmod 666 $P/* 
+
+# device nodes, as Android's ueventd would set them
+for n in /dev/ccci* /dev/ttyC*; do [ -e "$n" ] && { chown 1001:1001 "$n"; chmod 660 "$n"; }; done; true
+chown 1001:1001 /sys/kernel/ccci/boot 2>/dev/null || true
+mkdir -p $R/data/vendor/mdlpm $R/data/vendor_de/md $R/data/vendor/md3 $R/data/vendor/radio
+chown 1000:1001 $R/data/vendor/mdlpm $R/data/vendor_de/md; chown 1001:1001 $R/data/vendor/radio
+
+# Android library setup: the /apex module list and a generated linker config (as for the camera)
+T=/run/vegas-modem-apex; mkdir -p $T; mount -t tmpfs tmpfs $T
+L=$T/apex-info-list.xml
+echo '<?xml version="1.0" encoding="utf-8"?><apex-info-list>' > $L
+for d in $R/apex/*/; do
+    n=$(basename $d)
+    [ $n = com.google.android.media.swcodec_compressed ] && n=com.android.media.swcodec
+    mkdir $T/$n; mount --rbind $d $T/$n
+    echo "<apex-info moduleName=\"$n\" modulePath=\"/system/apex/$n.apex\" preinstalledModulePath=\"/system/apex/$n.apex\" versionCode=\"1\" versionName=\"\" isFactory=\"true\" isActive=\"true\"/>" >> $L
+done
+echo '</apex-info-list>' >> $L
+mount --rbind $T $R/apex
+mount -t tmpfs tmpfs $R/linkerconfig
+chroot $R /system/bin/env LD_PRELOAD=/data/local/modem/libmodemprops.so /apex/com.android.runtime/bin/linkerconfig --target /linkerconfig >/dev/null 2>&1
+sed -i 's|^namespace\.default\.search\.paths .*|&\nnamespace.default.search.paths += /data/local/modem|' $R/linkerconfig/ld.config.txt
+sed -i 's|^\(namespace\.default\.permitted\.paths = \).*|&\nnamespace.default.permitted.paths += /data/local/modem|' $R/linkerconfig/ld.config.txt
+
+run() {  # user groups program args...
+    u=$1; g=$2; shift 2
+    chroot --userspec=$u --groups=$g $R /system/bin/env LD_PRELOAD=/data/local/modem/libmodemprops.so "$@"
+}
+run 1001:1001 1001,1000 /vendor/bin/ccci_rpcd 0 &
+sleep 1
+# VEGAS_TRACE=1: record the file/device system calls (never the data contents) for debugging
+if [ "${VEGAS_TRACE:-}" = 1 ]; then
+    u=1000:1001
+    strace -f -tt -s 0 -e trace=openat,read,write,ioctl,select,pselect6,ppoll,close,newfstatat,faccessat,mkdirat,renameat,unlinkat,clone,execve,exit_group \
+        -o /run/vegas-modem.strace chroot --userspec=$u --groups=1001,1000 $R /system/bin/env LD_PRELOAD=/data/local/modem/libmodemprops.so /vendor/bin/ccci_mdinit 0 &
+else
+    run 1000:1001 1001,1000 /vendor/bin/ccci_mdinit 0 &
+fi
+wait
+# keep the namespace (and so the modem's storage) alive while the modem runs
+exec sleep infinity

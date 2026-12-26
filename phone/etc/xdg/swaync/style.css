@@ -1,0 +1,109 @@
+* {
+  font-family: "Noto Sans", "Symbols Nerd Font", sans-serif;
+  font-size: 14px;
+}
+.control-center {
+  background: rgba(16, 20, 30, 0.96);
+  border-radius: 22px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 12px;
+  color: #eef2f8;
+}
+.widget-title {
+  font-size: 17px;
+  font-weight: 700;
+  margin: 6px 8px 10px 8px;
+}
+.widget-title > button {
+  background: rgba(255, 255, 255, 0.10);
+  color: #eef2f8;
+  border-radius: 12px;
+  padding: 6px 14px;
+}
+.widget-buttons-grid {
+  padding: 6px;
+  margin: 4px 0 10px 0;
+}
+.widget-buttons-grid > flowbox > flowboxchild > button {
+  background: rgba(255, 255, 255, 0.09);
+  color: #f0f4fc;
+  border-radius: 16px;
+  padding: 14px 8px;
+  margin: 5px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.widget-buttons-grid > flowbox > flowboxchild > button:hover,
+.widget-buttons-grid > flowbox > flowboxchild > button:active {
+  background: rgba(88, 166, 255, 0.35);
+}
+.widget-volume, .widget-backlight, .widget-slider {
+  background: rgba(255, 255, 255, 0.06);
+  border-radius: 16px;
+  padding: 10px 14px;
+  margin: 6px 4px;
+  font-size: 18px;
+}
+scale trough {
+  min-height: 12px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.15);
+}
+scale highlight {
+  border-radius: 8px;
+  background: #58a6ff;
+}
+scale slider {
+  min-width: 24px;
+  min-height: 24px;
+  border-radius: 12px;
+  background: #ffffff;
+}
+.notification {
+  background: rgba(26, 32, 46, 0.95);
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.10);
+  margin: 6px;
+  padding: 10px;
+}
+.blank-window {
+  background: rgba(0, 0, 0, 0.55);
+}
+window.control-center, .floating-notifications {
+  background: transparent;
+}
+
+.widget-buttons-grid > flowbox > flowboxchild > button:checked,
+.widget-buttons-grid > flowbox > flowboxchild > button.toggle:checked {
+  background: #2f81f7;
+  color: #ffffff;
+}
+
+/* split cell: two half-width buttons (Camera Services | Front/Rear) */
+.widget-buttons-grid > flowbox > flowboxchild > box.split > button {
+  background: rgba(255, 255, 255, 0.09);
+  color: #f0f4fc;
+  border-radius: 16px;
+  padding: 6px 0;
+  margin: 5px 2px;
+  min-width: 0;
+  font-size: 12px;
+  border: none;
+  box-shadow: none;
+}
+.widget-buttons-grid > flowbox > flowboxchild > box.split > button:first-child { margin-left: 5px; }
+.widget-buttons-grid > flowbox > flowboxchild > box.split > button:last-child { margin-right: 5px; }
+.widget-buttons-grid > flowbox > flowboxchild > box.split > button:active { background: rgba(88, 166, 255, 0.35); }
+.widget-buttons-grid > flowbox > flowboxchild > box.split > button:checked { background: #2f81f7; color: #ffffff; }
+.widget-buttons-grid > flowbox > flowboxchild > box.split > button label { font-size: 11px; }
+
+/* multi-state Quick Settings buttons (GPU speed, camera): green while on */
+.widget-buttons-grid > flowbox > flowboxchild > button.cycle:checked {
+  background: #2ea043;
+  color: #ffffff;
+}
+
+/* GPU speed button: Turbo yellow, Ultra Turbo red, Battery Saver green (Normal = plain) */
+.widget-buttons-grid > flowbox > flowboxchild > button.cycle.state-turbo:checked { background: #d29922; color: #1b1400; }
+.widget-buttons-grid > flowbox > flowboxchild > button.cycle.state-ultra:checked { background: #da3633; color: #ffffff; }
+.widget-buttons-grid > flowbox > flowboxchild > button.cycle.state-saver:checked { background: #2ea043; color: #ffffff; }

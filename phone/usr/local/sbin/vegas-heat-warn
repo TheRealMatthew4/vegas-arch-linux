@@ -1,0 +1,60 @@
+#!/usr/bin/python3 -I
+"""Warn before the kernel's critical-temperature power-off (113.5 C on every SoC sensor).
+Checks all thermal zones every 3 s. At 95 C: a critical notification, once, re-armed
+below 90 C. Implausible readings (charger zone reports -21 C) are ignored."""
+import os, subprocess, time
+
+WARN, REARM, CRIT = 95_000, 90_000, 113_500
+TZ = "/sys/class/thermal"
+
+def zones():
+    out = []
+    for z in sorted(os.listdir(TZ)):
+        if not z.startswith("thermal_zone"):
+            continue
+        try:
+            # only SoC sensors: reading the battery and charger zones runs the fuel gauge over the PMIC bus
+            # (one such read crashed the 7.4 kernel on 2026-12-23); vegas-charge-guard watches the battery
+            if not open(f"{TZ}/{z}/type").read().strip().endswith("-thermal"):
+                continue
+            t = int(open(f"{TZ}/{z}/temp").read())
+            name = open(f"{TZ}/{z}/type").read().strip()
+        except (OSError, ValueError):
+            continue
+        if -10_000 < t < 200_000:
+            out.append((t, name))
+    return out
+
+def notify(msg):
+    subprocess.run(["runuser", "-u", "alarm", "--", "env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+                    "notify-send", "-u", "critical", "-i", "dialog-warning", "Phone is overheating", msg],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    subprocess.run(["logger", "-t", "vegas-heat", msg])
+
+def critical():
+    """The lowest power-off temperature any sensor declares (7.4: 100 C; 6.19 declares none here: CRIT)."""
+    found = []
+    for z in os.listdir(TZ):
+        for i in range(4):
+            try:
+                if open(f"{TZ}/{z}/trip_point_{i}_type").read().strip() == "critical":
+                    found.append(int(open(f"{TZ}/{z}/trip_point_{i}_temp").read()))
+            except (OSError, ValueError):
+                pass
+    return min(found, default=CRIT)
+
+CRIT = critical()
+WARN = min(WARN, CRIT - 8_000)
+REARM = WARN - 5_000
+warned = False
+while True:
+    z = zones()
+    if z:
+        t, name = max(z)
+        if not warned and t >= WARN:
+            warned = True
+            notify(f"{name} is at {t/1000:.0f} °C. The phone will power off at {CRIT/1000:.1f} °C "
+                   "to protect itself. Close heavy apps and let it cool down.")
+        elif warned and t < REARM:
+            warned = False
+    time.sleep(3)

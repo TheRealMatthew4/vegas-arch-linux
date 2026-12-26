@@ -1,0 +1,14 @@
+#!/bin/sh
+# Google Maps as an app, with the phone's GPS. Own browser profile so it cannot disturb the other web apps.
+P="$HOME/.config/chromium-maps"
+E=/usr/local/share/vegas-maps-ext
+ID=$(printf %s "$E" | sha256sum | cut -c1-32 | tr 0-9a-f a-p)     # Chromium's id for an unpacked extension
+mkdir -p "$P/NativeMessagingHosts"
+cat > "$P/NativeMessagingHosts/org.archvegas.gps.json" <<J
+{"name": "org.archvegas.gps", "description": "Phone GPS", "path": "/usr/local/bin/vegas-gps-host",
+ "type": "stdio", "allowed_origins": ["chrome-extension://$ID/"]}
+J
+exec /usr/local/bin/chromium-mobile --user-data-dir="$P" --no-first-run --load-extension="$E" \
+  --force-device-scale-factor=1.25 \
+  --disable-features=DisableLoadExtensionCommandLineSwitch --user-agent="Mozilla/5.0 (Linux; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36" \
+  --app=https://www.google.com/maps "$@"

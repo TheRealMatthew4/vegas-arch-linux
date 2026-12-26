@@ -1,0 +1,76 @@
+#!/usr/bin/python3
+"""Control Moto G Power 2026 OCP8135 PWM flashlight/torch via /dev/flashlight."""
+import fcntl, os, struct, sys, time
+
+STATE_FILE = "/run/vegas-torch.state"
+FLASH_IOC_SET_TIME_OUT = 0x80045364
+FLASH_IOC_SET_DUTY     = 0x8004536e
+FLASH_IOC_SET_ONOFF    = 0x80045373
+
+def get_state():
+    try:
+        return open(STATE_FILE).read().strip() == "1"
+    except Exception:
+        return False
+
+def set_torch(on: bool, duty: int = 5):
+    duty = max(0, min(7, int(duty)))
+    fd = os.open("/dev/flashlight", os.O_RDWR)
+    try:
+        def call(cmd, arg):
+            fcntl.ioctl(fd, cmd, bytearray(struct.pack("<iii", 1, 1, arg)))
+        if on:
+            call(FLASH_IOC_SET_TIME_OUT, 0)
+            call(FLASH_IOC_SET_DUTY, duty)
+            call(FLASH_IOC_SET_ONOFF, 1)
+            open(STATE_FILE, "w").write("1\n")
+        else:
+            call(FLASH_IOC_SET_ONOFF, 0)
+            open(STATE_FILE, "w").write("0\n")
+    finally:
+        os.close(fd)
+
+# 7.x kernels: a PWM LED and no /dev/flashlight. Below about 20 % the light does not come on, and from off
+# it only dims after being woken at 100 % for a moment.
+LED = "/sys/class/leds/white:torch/brightness"
+LEVEL_FILE = "/run/vegas-torch.level"
+if os.path.exists(LED):
+    def saved_level():
+        try:
+            return max(20, min(100, int(open(LEVEL_FILE).read())))
+        except (OSError, ValueError):
+            return 70
+
+    def get_state():
+        return open(LED).read().strip() != "0"
+
+    def set_torch(on, duty=5):
+        if on and not get_state():
+            open(LED, "w").write("100\n")
+            time.sleep(0.02)
+        open(LED, "w").write("%d\n" % (saved_level() if on else 0))
+
+    if len(sys.argv) > 2 and sys.argv[1] == "level":
+        level = max(20, min(100, int(float(sys.argv[2]))))
+        open(LEVEL_FILE, "w").write("%d\n" % level)
+        if get_state():
+            set_torch(True)
+        sys.exit(0)
+
+cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+duty = int(sys.argv[2]) if len(sys.argv) > 2 else 5
+
+if cmd in ("on", "true", "1"):
+    set_torch(True, duty)
+    print("true")
+elif cmd in ("off", "false", "0"):
+    set_torch(False)
+    print("false")
+elif cmd == "toggle":
+    want = not get_state()
+    set_torch(want, duty)
+    print("true" if want else "false")
+elif cmd in ("status", "is-on"):
+    print("true" if get_state() else "false")
+else:
+    sys.exit(f"Usage: {sys.argv[0]} [on|off|toggle|status] [duty 0-7]")

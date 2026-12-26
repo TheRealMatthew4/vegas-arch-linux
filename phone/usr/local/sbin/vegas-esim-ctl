@@ -1,0 +1,421 @@
+#!/usr/bin/python3
+"""eSIM profiles.  Runs as root; lpac does the eSIM protocol as an unprivileged user and
+this program carries its commands to the chip over the modem's MIPC port.
+
+  vegas-esim-ctl list
+  vegas-esim-ctl info         (IMEIs and EID; saved after the first read)
+  vegas-esim-ctl switch ID | rename ID NAME | remove ID
+  vegas-esim-ctl add          (stdin: activation code, then confirmation code or empty line)
+
+ID is the profile's AID as printed by list.  Output is one JSON object per line: any number of
+{"progress": text}, then {"ok": true, ...} or {"ok": false, "error": text}."""
+import fcntl, json, os, re, runpy, select, signal, struct, subprocess, sys, tempfile, threading, time, tty
+
+LPAC = "/opt/vegas-esim/bin/lpac"
+TEMPLATE = "/var/lib/vegas-modem/mipc-frames.txt"
+PORT = "/dev/ttyCMIPC2"             # vegas-cell uses CMIPC1
+ISD_R = bytes.fromhex("A0000005591010FFFFFFFF8900000100")
+MAGIC = bytes.fromhex("84195424")
+PSID = 2                            # the eSIM's slot
+IDS = "/var/lib/vegas-esim/ids.json"  # root only
+
+
+class Fail(Exception):
+    pass
+
+
+def emit(obj):
+    try:
+        print(json.dumps(obj), flush=True)
+    except BrokenPipeError:         # the window was closed; finish the job anyway
+        sys.stdout = open(os.devnull, "w")
+
+
+def progress(text):
+    emit({"progress": text})
+
+
+# ---------------------------------------------------------------- modem
+
+class Mipc:
+    def __init__(self):
+        self.fd = os.open(PORT, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        try:
+            tty.setraw(self.fd)
+        except Exception:
+            pass
+        self.buf, self.txid, self.channels = b"", 0x700, set()
+        with open(TEMPLATE) as f:
+            frames = dict(line.split() for line in f if line.strip())
+        opening = bytes.fromhex(frames["INTERNAL_OPEN_REQ"]).replace(b"/dev/ttyCMIPC1", PORT.encode())
+        os.write(self.fd, opening)
+        self.receive(struct.unpack_from("<H", opening, 10)[0] + 1, None)
+
+    def receive(self, msgid, txid, wait=40):
+        end = time.time() + wait
+        while time.time() < end:
+            while True:
+                k = self.buf.find(MAGIC)
+                if k < 0 or len(self.buf) < k + 16:
+                    break
+                n = 16 + struct.unpack_from("<H", self.buf, k + 14)[0]
+                if len(self.buf) < k + n:
+                    break
+                frame, self.buf = self.buf[k:k + n], self.buf[k + n:]
+                _, mid, tx, _ = struct.unpack_from("<HHHH", frame, 8)
+                if mid != msgid or (txid is not None and tx != txid):
+                    continue
+                tlvs, i = {}, 16
+                while i + 4 <= len(frame):
+                    t, ln = struct.unpack_from("<HH", frame, i)
+                    tlvs[t] = frame[i + 4:i + 4 + ln]
+                    i += (ln + 4 + 7) & ~7
+                return tlvs
+            if select.select([self.fd], [], [], 0.3)[0]:
+                self.buf += os.read(self.fd, 8192)
+        raise Fail("the modem did not answer")
+
+    def request(self, msgid, tlvs):
+        self.txid += 1
+        body = b""
+        for t, v in tlvs:
+            body += struct.pack("<HH", t, len(v)) + v
+            body += b"\0" * (-len(body) % 8)
+        os.write(self.fd, MAGIC + bytes(4) + struct.pack("<HHHH", PSID, msgid, self.txid, len(body)) + body)
+        return self.receive(msgid + 1, self.txid)
+
+    def open_channel(self, aid):
+        for attempt in (1, 2):
+            r = self.request(0x519, [(0x100, bytes([len(aid)])), (0x101, aid), (0x102, b"\0")])
+            channel = int.from_bytes(r.get(0x101, b""), "little")
+            if not int.from_bytes(r.get(0, b""), "little") and channel:
+                self.channels.add(channel)
+                return channel
+            if attempt == 1:        # a channel left open by an interrupted run blocks new ones
+                for stale in range(1, 5):
+                    self.close_channel(stale)
+        raise Fail("the eSIM did not open (restarting the phone may help)")
+
+    def close_channel(self, channel):
+        self.request(0x51B, [(0x100, bytes([channel])), (0x102, b"\x01")])     # 0x102: eSIM port
+        self.channels.discard(channel)
+
+    def transmit(self, apdu):
+        """One command to the chip; returns reply data followed by the two status bytes."""
+        cla, ins, p1, p2 = apdu[:4]
+        data = apdu[5:5 + apdu[4]] if len(apdu) > 5 else b""
+        tlvs = [(0x100, bytes([cla & 0x0F])), (0x101, bytes([cla])), (0x102, bytes([ins])),
+                (0x103, bytes([p1])), (0x104, bytes([p2]))]
+        if len(apdu) > 4:
+            tlvs.append((0x105, apdu[4:5]))
+        tlvs.append((0x106, struct.pack("<H", len(data))))
+        if data:
+            tlvs.append((0x107, data))
+        tlvs.append((0x108, b"\x01"))                                           # eSIM port
+        r = self.request(0x54D, tlvs)
+        if int.from_bytes(r.get(0, b""), "little") or 0x100 not in r:
+            raise Fail("the modem refused an eSIM command")
+        sw = int.from_bytes(r[0x100], "little")
+        return r.get(0x8102, r.get(0x102, b"")) + sw.to_bytes(2, "big")
+
+    def close(self):
+        for channel in list(self.channels):
+            try:
+                self.close_channel(channel)
+            except (Fail, OSError):
+                pass
+        os.write(self.fd, bytes.fromhex("8419542400000000FF00030303000000"))
+        os.close(self.fd)
+
+
+class Modem:
+    """The AT side, borrowed from the mobile data program."""
+
+    def __init__(self):
+        cell = runpy.run_path("/usr/local/sbin/vegas-cell", run_name="vegas_cell")
+        self.at = cell["at"]
+        cell["start_modem"]()
+
+    def ready(self):
+        return "READY" in self.at("AT+CPIN?")
+
+    def wake(self):
+        """The chip answers once the radio has been on; it stays awake after the radio is off again."""
+        if self.ready():
+            return
+        progress("Waking the eSIM (radio on for a few seconds)")
+        was_off = "+EFUN: 0" in self.at("AT+EFUN?", slot2=False)
+        try:
+            self.at("AT+EFUN=3", slot2=False)
+            for attempt in range(12):
+                time.sleep(4)
+                if self.ready():
+                    return
+                if attempt == 2:
+                    self.at("AT+ESIMPOWER=0", "AT+ESIMPOWER=1")
+            raise Fail("the eSIM did not wake up")
+        finally:
+            if was_off and not cell_active():
+                self.at("AT+EFUN=0", slot2=False)
+
+    def reload_sim(self):
+        """Make the modem read the newly selected profile."""
+        self.at("AT+ESIMPOWER=0", "AT+ESIMPOWER=1")
+        if cell_active():
+            subprocess.run(["systemctl", "restart", "--no-block", "vegas-cell"])
+
+
+def cell_active():
+    state = subprocess.run(["systemctl", "is-active", "vegas-cell"], capture_output=True, text=True).stdout
+    return state.strip() in ("active", "activating")
+
+
+# ---------------------------------------------------------------- lpac
+
+STEPS = {
+    "es10b_get_euicc_challenge_and_info": "Reading the eSIM",
+    "es9p_initiate_authentication": "Contacting the provider",
+    "es10b_authenticate_server": "Checking the provider",
+    "es9p_authenticate_client": "Signing in to the provider",
+    "es10b_prepare_download": "Preparing the download",
+    "es9p_get_bound_profile_package": "Downloading",
+    "es10b_load_bound_profile_package": "Installing (keep Settings open)",
+}
+
+
+def lpac(mipc, *args):
+    """Run one lpac command, answering its chip commands.  Returns the data of its result."""
+    env = {"LPAC_APDU": "stdio", "LPAC_HTTP": "curl", "LPAC_CUSTOM_ES10X_MSS": "255", "PATH": "/usr/bin"}
+    errors = tempfile.TemporaryFile()
+    proc = subprocess.Popen([LPAC, *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors,
+                            env=env, user="nobody", group="nobody", extra_groups=[], cwd="/")
+    watchdog = threading.Timer(420, proc.kill)
+    watchdog.start()
+    result = None
+    try:
+        for line in proc.stdout:
+            try:
+                msg = json.loads(line)
+                kind, payload = msg["type"], msg["payload"]
+            except (ValueError, KeyError, TypeError):
+                continue
+            if kind == "progress":
+                if payload.get("message") in STEPS:
+                    progress(STEPS[payload["message"]])
+                continue
+            if kind == "lpa":
+                result = payload
+                continue
+            if kind != "apdu":
+                continue
+            func, param = payload.get("func"), bytes.fromhex(payload.get("param") or "")
+            reply = {"ecode": 0}
+            try:
+                if func == "logic_channel_open":
+                    reply["ecode"] = mipc.open_channel(param)
+                elif func == "logic_channel_close":
+                    mipc.close_channel(param[0])
+                elif func == "transmit":
+                    reply["data"] = mipc.transmit(param).hex()
+            except Fail as e:
+                progress(str(e))
+                reply = {"ecode": -1}
+            proc.stdin.write((json.dumps({"type": "apdu", "payload": reply}) + "\n").encode())
+            proc.stdin.flush()
+        proc.wait(timeout=30)
+    finally:
+        watchdog.cancel()
+        if proc.poll() is None:
+            proc.kill()
+    if not result or result.get("code") != 0:
+        errors.seek(0)
+        tail = errors.read().decode(errors="replace").strip().splitlines()
+        detail = " ".join(str(x) for x in ((result or {}).get("message"), (result or {}).get("data")) if x)
+        raise Fail(" - ".join(x for x in (detail, tail[-1] if tail else "") if x) or "lpac stopped")
+    return result.get("data")
+
+
+def profiles(mipc):
+    return [{"id": p["isdpAid"], "iccid": p["iccid"], "name": p.get("profileName") or "",
+             "provider": p.get("serviceProviderName") or "", "nickname": p.get("profileNickname") or "",
+             "enabled": p.get("profileState") == "enabled", "class": p.get("profileClass") or ""}
+            for p in lpac(mipc, "profile", "list")]
+
+
+def pick(mipc, ident):
+    for p in profiles(mipc):
+        if p["id"].lower() == ident.lower():
+            return p
+    raise Fail("no such profile")
+
+
+def notices(mipc):
+    return {n["seqNumber"] for n in lpac(mipc, "notification", "list")}
+
+
+def report(mipc, before):
+    """Tell the provider about the change just made.  Older unsent notices are left alone."""
+    try:
+        for seq in sorted(notices(mipc) - before):
+            progress("Telling the provider")
+            lpac(mipc, "notification", "process", "-r", str(seq))
+    except Fail:
+        progress("Could not tell the provider (no internet?); the notice is kept on the eSIM")
+
+
+# ---------------------------------------------------------------- identity
+
+def read_imeis():
+    """IMEI of each slot.  vegas-at masks long numbers, so talk to the port directly."""
+    saved, sys.argv = sys.argv, ["vegas-at"]
+    try:
+        port = runpy.run_path("/usr/local/sbin/vegas-at")
+    finally:
+        sys.argv = saved
+    fd, read_reply = port["fd"], port["read_reply"]
+
+    def ask(command):
+        os.write(fd, (command + "\r").encode())
+        return read_reply(8)
+
+    found = {}
+    try:
+        for protocol, key in ((4, "imei_sim"), (5, "imei_esim")):
+            ask("AT+ESUO=%d" % protocol)
+            m = re.search(r"(?<!\d)\d{15}(?!\d)", ask("AT+CGSN"))
+            if m:
+                found[key] = m.group(0)
+        ask("AT+ESUO=4")
+    finally:
+        os.close(fd)            # also gives up the lock on the port
+    return found
+
+
+def saved_ids():
+    try:
+        with open(IDS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def read_ids():
+    progress("Starting the modem")
+    modem = Modem()
+    ids = read_imeis()
+    modem.wake()
+    mipc = Mipc()
+    try:
+        progress("Reading the eSIM")
+        ids["eid"] = lpac(mipc, "chip", "info").get("eidValue") or ""
+    finally:
+        mipc.close()
+    if len(ids) == 3 and ids["eid"]:
+        os.makedirs(os.path.dirname(IDS), mode=0o700, exist_ok=True)
+        with os.fdopen(os.open(IDS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            json.dump(ids, f)
+    return ids
+
+
+# ---------------------------------------------------------------- commands
+
+def do_list(mipc, modem, args):
+    found = profiles(mipc)
+    info = lpac(mipc, "chip", "info")
+    free = (info.get("EUICCInfo2") or {}).get("extCardResource", {}).get("freeNonVolatileMemory")
+    for p in found:
+        del p["iccid"]
+    return {"profiles": found, "free": free}
+
+
+def do_switch(mipc, modem, args):
+    p = pick(mipc, args[0])
+    if p["class"] != "operational":
+        raise Fail("that profile is built into the eSIM and cannot be used for data")
+    if p["enabled"]:
+        return {}
+    before = notices(mipc)
+    progress("Switching")
+    lpac(mipc, "profile", "enable", p["id"])
+    modem.reload_sim()
+    time.sleep(6)
+    modem.wake()
+    report(mipc, before)
+    return {}
+
+
+def do_rename(mipc, modem, args):
+    p = pick(mipc, args[0])
+    name = args[1].strip()
+    if len(name.encode()) > 64 or not name.isprintable():
+        raise Fail("name too long")
+    lpac(mipc, "profile", "nickname", p["iccid"], name)
+    return {}
+
+
+def do_remove(mipc, modem, args):
+    p = pick(mipc, args[0])
+    if p["enabled"]:
+        raise Fail("that profile is in use; switch to another one first")
+    if p["class"] != "operational":
+        raise Fail("that profile is built into the eSIM and must stay")
+    before = notices(mipc)
+    progress("Removing")
+    lpac(mipc, "profile", "delete", p["id"])
+    report(mipc, before)
+    return {}
+
+
+def do_add(mipc, modem, args):
+    code = sys.stdin.readline().strip()
+    confirm = sys.stdin.readline().strip()
+    if code.upper().startswith("LPA:"):
+        code = code[4:]
+    if not re.fullmatch(r"1\$[A-Za-z0-9.-]+\$[A-Za-z0-9-]*(\$[0-9.]*(\$[01]?)?)?", code):
+        raise Fail("that is not an activation code (it looks like LPA:1$server$code)")
+    before_ids, before = {p["id"] for p in profiles(mipc)}, notices(mipc)
+    progress("Starting")
+    lpac(mipc, "profile", "download", "-a", "LPA:" + code, *(["-c", confirm] if confirm else []))
+    report(mipc, before)
+    return {"added": [p["id"] for p in profiles(mipc) if p["id"] not in before_ids]}
+
+
+COMMANDS = {"list": (do_list, 0), "switch": (do_switch, 1), "rename": (do_rename, 2),
+            "remove": (do_remove, 1), "add": (do_add, 0)}
+
+
+def main():
+    if sys.argv[1:] != ["info"] and (
+            len(sys.argv) < 2 or sys.argv[1] not in COMMANDS or len(sys.argv) - 2 != COMMANDS[sys.argv[1]][1]):
+        sys.exit(__doc__)
+    for s in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(s, lambda *a: sys.exit(1))
+    lock = open("/run/vegas-esim.lock", "w")
+    mipc = None
+    try:
+        if sys.argv[1] == "info" and saved_ids():
+            emit(dict(ok=True, **saved_ids()))
+            return
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Fail("another eSIM action is still running")
+        if sys.argv[1] == "info":
+            emit(dict(ok=True, **read_ids()))
+            return
+        progress("Starting the modem")
+        modem = Modem()
+        modem.wake()
+        mipc = Mipc()
+        progress("Reading the eSIM")
+        emit(dict(ok=True, **COMMANDS[sys.argv[1]][0](mipc, modem, sys.argv[2:])))
+    except (Fail, OSError, RuntimeError) as e:
+        emit({"ok": False, "error": str(e)})
+        sys.exit(1)
+    finally:
+        if mipc:
+            mipc.close()
+
+
+if __name__ == "__main__":
+    main()

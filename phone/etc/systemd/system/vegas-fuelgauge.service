@@ -1,0 +1,17 @@
+[Unit]
+Description=MediaTek MT6377 hardware fuel gauge daemon (exact battery capacity)
+Requires=vegas-android-mount.service
+After=vegas-android-mount.service
+PartOf=vegas-android.target
+
+[Service]
+Type=simple
+Environment="LD_LIBRARY_PATH=/vendor/lib64:/system/lib64:/system_ext/lib64"
+ExecStart=/system/bin/linker64 /vendor/bin/fuelgauged
+Restart=on-failure
+RestartSec=3
+StandardOutput=null
+StandardError=null
+
+[Install]
+WantedBy=vegas-android.target multi-user.target

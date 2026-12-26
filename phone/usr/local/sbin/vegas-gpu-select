@@ -1,0 +1,25 @@
+#!/bin/sh
+# Pick the GPU driver for this boot (runs right after vegas-load-modules, before anything uses the GPU).
+# /etc/vegas-gpu-mode: "panfrost" (Mesa, default) or "arm" (stock Mali blob). If a Panfrost boot never reached a
+# working desktop, /var/lib/vegas-gpu-attempt is left behind and the next boots stay on Arm until it is removed.
+MODE=$(cat /etc/vegas-gpu-mode 2>/dev/null || echo arm)
+[ "$MODE" = panfrost ] || exit 0
+grep -q '^panfrost ' /proc/modules && exit 0
+D=/usr/lib/modules/$(uname -r)/archvegas/panfrost
+log() { echo "vegas-gpu-select: $*"; logger -t vegas-gpu-select "$*" 2>/dev/null; }
+if [ -e /var/lib/vegas-gpu-attempt ]; then
+  log "the last Panfrost boot did not reach a working desktop: staying on the Arm driver (remove /var/lib/vegas-gpu-attempt to try Panfrost again)"
+  exit 0
+fi
+[ -f $D/panfrost.ko ] && [ -f $D/gpu-sched.ko ] || { log "Panfrost modules missing in $D: staying on Arm"; exit 0; }
+touch /var/lib/vegas-gpu-attempt
+back_to_arm() {
+  log "$1: going back to the Arm driver"
+  rmmod panfrost 2>/dev/null; rmmod gpu_sched 2>/dev/null
+  /usr/local/sbin/vegas-load-modules
+  rm -f /var/lib/vegas-gpu-attempt
+  exit 0
+}
+timeout 30 rmmod mali_kbase_mt6835 2>/dev/null || { grep -q '^mali_kbase' /proc/modules && back_to_arm "could not unload the Arm GPU module"; }
+insmod $D/gpu-sched.ko 2>/dev/null; insmod $D/panfrost.ko 2>/tmp/vegas-gpu-select.err || back_to_arm "panfrost failed to load ($(tail -c 200 /tmp/vegas-gpu-select.err))"
+log "Panfrost loaded"

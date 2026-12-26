@@ -1,0 +1,19 @@
+#!/usr/bin/python3
+# waybar module: signal bars while mobile data is switched on, nothing when it is off
+import json
+ICONS = ["\U000f08bf", "\U000f08bc", "\U000f08bd", "\U000f08be", "\U000f08be"]
+try:
+    s = json.load(open("/run/vegas-cell/state"))
+except (OSError, ValueError):
+    s = {"state": "off"}
+if s["state"] == "on":
+    bars = s.get("bars", 0)
+    out = {"text": f"{ICONS[bars]} {s.get('tech', '')}".strip(), "class": "weak" if bars <= 1 else "on",
+           "tooltip": f"{s.get('operator', '')} · signal {bars}/4"}
+elif s["state"] == "connecting":
+    out = {"text": "\U000f08bf …", "class": "connecting", "tooltip": s.get("note", "")}
+elif s["state"] == "error":
+    out = {"text": "\U000f08bf !", "class": "error", "tooltip": s.get("note", "")}
+else:
+    out = {"text": ""}
+print(json.dumps(out))

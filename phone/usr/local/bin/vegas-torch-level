@@ -1,0 +1,14 @@
+#!/bin/sh
+# Quick Settings torch brightness slider helper: get | set <20..100>
+# "get" prints nothing while the torch is off (or has no dimming), so swaync hides the slider.
+L=/sys/class/leds/white:torch
+case "${1:-get}" in
+get)
+	[ -r "$L/brightness" ] || exit 0
+	v=$(cat "$L/brightness")
+	[ "$v" -gt 0 ] && echo "$v" ;;
+set)
+	[ -r "$L/brightness" ] && [ "$(cat "$L/brightness")" -gt 0 ] || exit 0	# never switches it on
+	exec /usr/local/bin/vegas-torch level "${2:-100}" >/dev/null ;;
+esac
+exit 0

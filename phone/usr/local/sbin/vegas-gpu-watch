@@ -1,0 +1,48 @@
+#!/usr/bin/python3 -I
+"""Watch the kernel log for GPU (Panfrost) faults, timeouts and hangs.
+Each event is logged with the GPU clock, speed mode and temperatures to
+/var/log/vegas-gpu-faults.log; the user gets at most one notification a minute."""
+import glob, re, subprocess, time
+
+LOG = "/var/log/vegas-gpu-faults.log"
+DEV = "/sys/class/devfreq/13000000.gpu/"
+PAT = re.compile(r"panfrost .*(fault|timeout|AS_ACTIVE|reset|hang)", re.I)
+QUIET = 60
+
+def rd(p, d="?"):
+    try:
+        with open(p) as f:
+            return f.read().strip()
+    except OSError:
+        return d
+
+def context():
+    temps = {}
+    for z in glob.glob("/sys/class/thermal/thermal_zone*"):
+        t = rd(z + "/type")
+        if t.startswith(("gpu", "soc", "cpu")):
+            try:
+                temps[t.replace("-thermal", "")] = int(rd(z + "/temp")) // 1000
+            except ValueError:
+                pass
+    hot = max(temps.values()) if temps else "?"
+    return "freq=%sMHz mode=%s max_temp=%sC" % (int(rd(DEV + "cur_freq", "0")) // 10**6,
+                                                rd("/etc/vegas-gpu-turbo", "normal"), hot)
+
+def notify(msg):
+    subprocess.run(["runuser", "-u", "alarm", "--", "env", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus",
+                    "notify-send", "-u", "critical", "GPU problem detected", msg],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+last = 0.0
+p = subprocess.Popen(["journalctl", "-k", "-f", "-n", "0", "-o", "short-iso"], stdout=subprocess.PIPE, text=True)
+for line in p.stdout:
+    if not PAT.search(line):
+        continue
+    ctx = context()
+    with open(LOG, "a") as f:
+        f.write("%s | %s\n" % (line.rstrip(), ctx))
+    now = time.monotonic()
+    if now - last > QUIET:
+        last = now
+        notify("The GPU reported a fault (%s). Details: %s" % (ctx, LOG))

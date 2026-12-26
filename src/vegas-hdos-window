@@ -57,8 +57,11 @@ def watch(watcher):
             if h and not h["states"] & {MAXIMIZED, MINIMIZED, FULLSCREEN}:
                 watcher.send_msg(item[1], 0)    # set_maximized
 
-        set_flag(any(ACTIVATED in h["states"] and MINIMIZED not in h["states"]
-                     for h in windows.values()))
+        # Under Panfrost labwc never marks the Xwayland HDOS window as activated: count it as focused
+        # when it is open, not minimized, and no other window is the active one.
+        shown = [h for h in windows.values() if MINIMIZED not in h["states"]]
+        others = any(ACTIVATED in h["states"] for i, h in watcher.handles.items() if i not in windows)
+        set_flag(any(ACTIVATED in h["states"] for h in shown) or bool(shown) and not others)
 
 
 while True:

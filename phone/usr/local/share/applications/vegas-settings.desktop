@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Settings
+Comment=Touch-friendly Phone Settings
+Exec=/usr/local/bin/vegas-settings
+Icon=preferences-system
+Terminal=false
+Categories=Settings;System;

@@ -1,0 +1,69 @@
+#!/usr/bin/python3
+"""Give GeoClue the phone's GPS as an NMEA socket. The GPS is powered only while someone is connected."""
+import grp, os, select, signal, socket, subprocess, time
+
+PATH = "/run/vegas-gps.sock"
+reader, clients, buf, idle_since = None, [], b"", 0.0
+
+try:
+    os.unlink(PATH)
+except FileNotFoundError:
+    pass
+server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+server.bind(PATH)
+os.chown(PATH, 0, grp.getgrnam("geoclue").gr_gid)      # location is private: only GeoClue (and root) may listen
+os.chmod(PATH, 0o660)
+server.listen(4)
+
+
+def stop_gps():
+    global reader, buf
+    if reader:
+        reader.send_signal(signal.SIGTERM)
+        try:
+            reader.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            reader.kill()
+        reader, buf = None, b""
+        print("GPS off", flush=True)
+
+
+def quit_(*_):
+    stop_gps()
+    raise SystemExit(0)
+
+
+signal.signal(signal.SIGTERM, quit_)
+while True:
+    if clients and (reader is None or reader.poll() is not None):
+        reader = subprocess.Popen(["/usr/local/bin/vegas-gps-nmea"], stdout=subprocess.PIPE, bufsize=0)
+        buf = b""
+        print("GPS on", flush=True)
+    if reader and not clients and time.monotonic() - idle_since > 20:   # a short grace, to keep the fix
+        stop_gps()
+    watch = [server] + clients + ([reader.stdout] if reader else [])
+    for s in select.select(watch, [], [], 1)[0]:
+        if s is server:
+            clients.append(server.accept()[0])
+            clients[-1].settimeout(2)
+        elif reader and s is reader.stdout:
+            data = os.read(s.fileno(), 4096)
+            if not data:
+                time.sleep(1)
+                stop_gps()
+                continue
+            buf += data
+            whole, _, buf = buf.rpartition(b"\n")
+            for c in clients[:]:
+                try:
+                    if whole:
+                        c.sendall(whole.replace(b"\n", b"\r\n") + b"\r\n")
+                except OSError:
+                    c.close(); clients.remove(c); idle_since = time.monotonic()
+        else:
+            try:
+                gone = not s.recv(256)
+            except OSError:
+                gone = True
+            if gone:
+                s.close(); clients.remove(s); idle_since = time.monotonic()

@@ -1,0 +1,11 @@
+[Unit]
+Description=Android hwservicemanager
+Requires=vegas-android-mount.service
+After=vegas-android-mount.service
+PartOf=vegas-android.target
+[Service]
+ExecStart=/usr/bin/chroot /opt/android-full /system/bin/env LD_PRELOAD=/data/local/libpropshim.so /system/bin/hwservicemanager
+Restart=on-failure
+RestartSec=2
+[Install]
+WantedBy=vegas-android.target

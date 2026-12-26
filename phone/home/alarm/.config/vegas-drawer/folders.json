@@ -1,0 +1,77 @@
+[
+ {
+  "id": "c28415b4",
+  "name": "Internet",
+  "apps": [
+   "firefox-mobile.desktop",
+   "firefox.desktop",
+   "chromium.desktop",
+   "chrome-discord.com__app-Default.desktop",
+   "chromium-mobile.desktop"
+  ]
+ },
+ {
+  "id": "ad194294",
+  "name": "Media",
+  "apps": [
+   "org.archvegas.Camera.desktop",
+   "mpv.desktop",
+   "chrome-m.youtube.com__-Default.desktop"
+  ]
+ },
+ {
+  "id": "7bb8dcfa",
+  "name": "Maps",
+  "apps": [
+   "chrome-www.google.com__maps-Default.desktop",
+   "page.codeberg.tpikonen.satellite.desktop",
+   "io.github.rinigus.PureMaps.desktop"
+  ]
+ },
+ {
+  "id": "3dff960f",
+  "name": "Create",
+  "apps": [
+   "ai.storyteller.wordcraft.desktop",
+   "artcraft_launcher.desktop"
+  ]
+ },
+ {
+  "id": "ad3bda94",
+  "name": "System",
+  "apps": [
+   "vegas-settings.desktop",
+   "thunar.desktop",
+   "xfce4-terminal.desktop",
+   "it.mijorus.gearlever.desktop",
+   "vegas-touchpad.desktop",
+   "com.geeks3d.furmark.desktop"
+  ]
+ },
+ {
+  "id": "219c9be8",
+  "name": "Modes",
+  "apps": [
+   "vegas-desktop-mode.desktop",
+   "vegas-phone-mode.desktop",
+   "vegas-boot-fastboot.desktop",
+   "vegas-boot-android.desktop"
+  ]
+ },
+ {
+  "id": "tools001",
+  "name": "Tools",
+  "apps": [
+   "org.vegas.Calculator.desktop",
+   "org.gnome.Calendar.desktop",
+   "org.gnome.World.Iotas.desktop",
+   "org.gnome.clocks.desktop",
+   "org.vegas.Weather.desktop",
+   "org.vegas.Recorder.desktop",
+   "org.archvegas.Compass.desktop",
+   "org.vegas.Files.desktop",
+   "org.vegas.Phone.desktop",
+   "org.vegas.Messages.desktop"
+  ]
+ }
+]

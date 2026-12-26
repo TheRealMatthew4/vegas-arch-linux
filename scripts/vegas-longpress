@@ -18,10 +18,12 @@ import argparse
 import fcntl
 import glob
 import os
+import re
 import select
 import signal
 import socket
 import struct
+import subprocess
 import sys
 import time
 
@@ -233,6 +235,33 @@ class VirtualPointer:
         self._send(self.ptr_id, 4)
 
 
+def output_transform():
+    """Current screen rotation: 0 normal, 1 = 90, 2 = 180, 3 = 270 (from wlr-randr)."""
+    env = dict(os.environ)
+    env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    env.setdefault("WAYLAND_DISPLAY", "wayland-0")
+    try:
+        out = subprocess.run(["wlr-randr"], capture_output=True, text=True, timeout=1.5, env=env).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    m = re.search(r"Transform:\s*(\S+)", out)
+    return {"normal": 0, "90": 1, "180": 2, "270": 3}.get(m.group(1), 0) if m else 0
+
+
+def visual_fraction(rx, ry, xmax, ymax, transform):
+    """Raw touch position -> position on the rotated screen, both as 0..1 fractions.
+    The virtual pointer is not rotated by the compositor the way the touchscreen is."""
+    nx = max(0.0, min(1.0, rx / xmax))
+    ny = max(0.0, min(1.0, ry / ymax))
+    if transform == 1:
+        return 1.0 - ny, nx
+    if transform == 2:
+        return 1.0 - nx, 1.0 - ny
+    if transform == 3:
+        return ny, 1.0 - nx
+    return nx, ny
+
+
 def buzz():
     if HAPTIC_MS <= 0:
         return
@@ -287,9 +316,14 @@ def main():
         if hit:
             if a.dry_run:
                 log(f"FIRE right-click at raw ({hit[0]},{hit[1]})")
+            elif os.path.exists(os.path.join(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
+                                             "vegas-drawer-holding")):
+                log("hold on an app icon: the drawer handles it")
             else:
-                vp.right_click(hit[0], hit[1], xmax, ymax)
-                log(f"right-click at raw ({hit[0]},{hit[1]})")
+                tf = output_transform()
+                u, v = visual_fraction(hit[0], hit[1], xmax, ymax, tf)
+                vp.right_click(int(u * 10000), int(v * 10000), 10000, 10000)
+                log(f"right-click at raw ({hit[0]},{hit[1]}) rotation {tf} -> screen ({u:.3f},{v:.3f})")
             buzz() if not a.dry_run else None
 
 

@@ -1,0 +1,79 @@
+#!/usr/bin/python3
+"""Stream live NMEA 0183 sentences from MT6835 GNSS via MediaTek mnld.
+Powers on GPS only while running and cleanly powers it off on exit."""
+import os, select, signal, socket, struct, subprocess, sys, time
+
+running = True
+def stop(_s, _f):
+    global running
+    running = False
+signal.signal(signal.SIGTERM, stop)
+signal.signal(signal.SIGINT, stop)
+
+def abstract_addr(name):
+    b = b"\x00" + name.encode()
+    return b + b"\x00" * (108 - len(b))
+
+def main():
+    os.makedirs("/opt/android-full/data/vendor/gps", exist_ok=True)
+    os.makedirs("/opt/android-full/data/vendor/agps_supl", exist_ok=True)
+    rx = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    rx.bind(abstract_addr("mtk_mnl2hal"))
+    rx.setblocking(False)
+    tx = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    target = abstract_addr("mtk_hal2mnl")
+
+    mnld = subprocess.Popen(
+        [
+            "/usr/bin/chroot", "/opt/android-full", "/system/bin/env",
+            "LD_LIBRARY_PATH=/vendor/lib64:/apex/com.android.vndk.v33/lib64:/system/lib64",
+            "LD_PRELOAD=/data/local/libgpsprops.so:/system/lib64/libc++.so",
+            "/vendor/bin/mnld",
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    # Wait for @mtk_hal2mnl socket to appear
+    for _ in range(50):
+        try:
+            tx.sendto(struct.pack("<ii", 1, 101), target)  # hal2mnl_gps_init
+            break
+        except OSError:
+            time.sleep(0.1)
+    time.sleep(0.25)
+    try:
+        tx.sendto(struct.pack("<iii", 1, 102, 0), target)  # hal2mnl_gps_start
+    except OSError:
+        pass
+
+    try:
+        while running and mnld.poll() is None:
+            r, _, _ = select.select([rx], [], [], 0.5)
+            if not r:
+                continue
+            data = rx.recv(32768)
+            idx = data.find(b"$")
+            if idx >= 0:
+                end = data.find(b"\x00", idx)
+                line = data[idx : end if end > idx else len(data)].decode("ascii", "replace").strip()
+                if line.startswith("$"):
+                    try:
+                        print(line, flush=True)
+                    except BrokenPipeError:
+                        break
+    finally:
+        try:
+            tx.sendto(struct.pack("<ii", 1, 103), target)  # hal2mnl_gps_stop
+            time.sleep(0.2)
+        except OSError:
+            pass
+        mnld.terminate()
+        try:
+            mnld.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            mnld.kill()
+        rx.close()
+        tx.close()
+
+if __name__ == "__main__":
+    main()

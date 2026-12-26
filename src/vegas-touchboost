@@ -19,7 +19,8 @@ PERF_STATE = "/run/vegas-perf.state"
 
 # Panfrost (Mesa) has no GED: the GPU clock is devfreq, and raising min_freq is the floor. The kernel
 # clocks down by itself, so there is no cap/settle step. Selected when the Arm driver (/dev/mali0) is absent.
-PF = "/sys/class/devfreq/13000000.mali/"
+# the node is named .mali on 6.19 and .gpu on 7.4
+PF = next(iter(glob.glob("/sys/class/devfreq/13000000.*")), "/nonexistent") + "/"
 PANFROST = not os.path.exists("/dev/mali0") and os.path.exists(PF + "min_freq")
 if PANFROST:
     _f = sorted(int(x) for x in open(PF + "available_frequencies").read().split())
@@ -39,7 +40,7 @@ def read(path):
 def too_hot():
     for zone in glob.glob("/sys/class/thermal/thermal_zone*"):
         try:
-            if read(zone + "/type") == "gpu1":
+            if read(zone + "/type") in ("gpu1", "gpu1-thermal"):
                 return int(read(zone + "/temp")) >= TOO_HOT * 1000
         except OSError:
             pass

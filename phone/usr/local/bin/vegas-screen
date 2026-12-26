@@ -1,0 +1,6 @@
+#!/bin/sh
+# Client for vegas-screend: vegas-screen on|off|toggle
+case "$1" in
+  on|off|toggle) printf "%s\n" "$1" > /run/vegas-screen/ctl ;;
+  *) echo "usage: vegas-screen on|off|toggle" >&2; exit 1 ;;
+esac

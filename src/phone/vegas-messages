@@ -1,0 +1,1378 @@
+#!/usr/bin/python3
+"""vegas-messages: text messages, laid out like Android's Messaging app. The work is done by vegas-phoned."""
+import base64, json, os, re, socket, subprocess, sys, tempfile, time
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+
+APP_ID = "org.vegas.Messages"
+ICONS = "/usr/local/share/vegas-messages/icons"
+CTL = ["sudo", "-n", "/usr/local/sbin/vegas-camera-ctl"]
+INCOMING = "/var/lib/android-data/local/camera-out"
+CAMERA = os.path.expanduser("~/Pictures/Camera")
+DRAFTS = os.path.expanduser("~/.local/share/vegas-messages/drafts.json")
+PICTURES = [os.path.expanduser("~/" + d) for d in
+            ("Pictures", "Pictures/Screenshots", "Pictures/Camera", "DCIM", "Downloads", "Videos")]
+LIMIT = 950_000                     # what the carrier takes in one picture message
+CSS = """
+window.msg { background: #0e0f13; color: #e3e2e9; font-family: "Google Sans", Roboto, "Noto Sans", sans-serif; }
+.msg button { background: none; border: none; box-shadow: none; outline: none; color: #e3e2e9; padding: 0;
+              min-height: 0; min-width: 0; font-weight: normal; }
+.head { background: #17191f; min-height: 72px; padding: 0 6px; }
+.head.sel { background: #1d2028; }
+.title { font-size: 27px; }
+.name { font-size: 21px; }
+.msg button.icon { min-width: 48px; min-height: 48px; border-radius: 24px; }
+.msg button.icon:active { background: rgba(255,255,255,0.12); }
+.msg button.card { background: #17191f; border-radius: 24px; padding: 13px 15px 13px 14px; }
+.msg button.card.picked { background: #343a4c; }
+.avatar { min-width: 56px; min-height: 56px; border-radius: 28px; background: #3e4e5c; color: #fff;
+          border: 1px solid #5d6e7e; font-size: 24px; }
+.avatar.small { min-width: 44px; min-height: 44px; border-radius: 22px; }
+.avatar.tick { background: #b7c6ee; color: #22305a; border-color: #b7c6ee; }
+.who { font-size: 19px; }
+.snippet { font-size: 17px; color: #c8c7ce; }
+.time { font-size: 13px; color: #a9a9b0; }
+.unread .who, .unread .snippet { font-weight: bold; color: #e9e8ef; }
+.draft .who, .draft .snippet, .draft .time { font-style: italic; color: #a9a9b0; }
+.failed { color: #ffb4ab; }
+.msg button.fab { background: #435274; border-radius: 20px; padding: 20px 24px; font-size: 17px; color: #dbe2ff; }
+.bubble { background: #1d1f26; border-radius: 24px; padding: 11px 18px 9px 18px; }
+.bubble.out { background: #435274; }
+.bubble.picked { background: #e5ccff; }
+.bubble.picked label { color: #4a3a66; }
+.body { font-size: 19px; }
+.msg button.bare { padding: 0; }
+.field { background: #1d1f26; border-radius: 27px; min-height: 54px; padding: 0 20px; font-size: 19px;
+         border: none; box-shadow: none; outline: none; color: #e3e2e9; }
+.msg button.round { min-width: 50px; min-height: 50px; border-radius: 25px; background: #1d1f26; }
+.msg button.send { min-width: 54px; min-height: 54px; border-radius: 27px; background: #b7c6ee; color: #22305a; }
+.tray { background: #17191f; }
+.msg button.tab { min-width: 64px; min-height: 44px; border-radius: 22px; color: #8d8e96; }
+.msg button.tab.on { background: #343a4c; color: #b7c6ee; }
+.msg button.shutter { min-width: 66px; min-height: 66px; border-radius: 33px; background: #fff;
+                      border: 6px solid #000; outline: 3px solid #fff; }
+.msg button.big { min-width: 88px; min-height: 88px; border-radius: 44px; background: #23262e; color: #b7c6ee; }
+.msg button.big.rec { background: #b3261e; color: #fff; }
+.hint { font-size: 17px; color: #a9a9b0; }
+.popup { background: #17191f; border-radius: 18px; padding: 6px 0; }
+popover.menu-like > contents { background: #17191f; border-radius: 18px; padding: 6px 0; border: none; }
+.msg button.item { padding: 16px 20px; font-size: 18px; min-width: 190px; border-radius: 0; }
+.msg button.dim { background: rgba(0,0,0,0.65); border-radius: 0; }
+.dialog { background: #1d1f27; border-radius: 28px; padding: 24px; }
+.dtitle { font-size: 23px; }
+.dtext { font-size: 17px; color: #e3e2e9; }
+.msg button.flat { padding: 12px 14px; font-size: 16px; font-weight: bold; color: #b7c6ee; }
+.section { font-size: 15px; color: #b7c6ee; }
+.row1 { font-size: 18px; }
+.row2 { font-size: 15px; color: #a9a9b0; }
+.badge { background: #435274; border-radius: 14px; min-width: 44px; min-height: 44px; color: #dbe2ff; }
+switch { background: #45474f; border: none; }
+switch:checked { background: #56679a; }
+switch slider { background: #c4c6d0; }
+switch:checked slider { background: #b7c6ee; }
+.chip, .msg button.chip { background: #343a4c; border-radius: 18px; padding: 6px 12px; font-size: 17px; }
+.msg button.tabtext { padding: 16px; font-size: 16px; color: #a9a9b0; border-bottom: 3px solid transparent;
+                      border-radius: 0; }
+.msg button.tabtext.on { color: #b7c6ee; border-bottom-color: #b7c6ee; }
+.empty { min-width: 110px; min-height: 110px; border-radius: 55px; background: #435274; color: #dbe2ff; }
+.viewer { background: #000; }
+"""
+
+# ---------------------------------------------------------------- numbers, times, files
+def key(number):
+    digits = re.sub(r"\D", "", number)
+    return digits[1:] if len(digits) == 11 and digits.startswith("1") else digits or number
+
+def thread(m):
+    """One thread per person; a group is its own thread."""
+    return ",".join(sorted(key(n) for n in m["group"])) if m.get("group") else key(m["number"])
+
+def pretty(k):
+    return "(%s) %s-%s" % (k[:3], k[3:6], k[6:]) if len(k) == 10 and k.isdigit() else k
+
+def clock(t):
+    return time.strftime("%I:%M %p", time.localtime(t)).lstrip("0")
+
+def stamp(t):
+    now, then = time.localtime(), time.localtime(t)
+    if time.time() - t < 60:
+        return "Just now"
+    if now[:3] == then[:3]:
+        return clock(t)
+    if time.time() - t < 6 * 86400:
+        return time.strftime("%a ", then) + clock(t)
+    return time.strftime("%b %d", then).replace(" 0", " ")
+
+def full(t):
+    return time.strftime("%m/%d/%y, ", time.localtime(t)) + clock(t)
+
+def size(n):
+    return "%.0f KB" % (n / 1000) if n < 1e6 else "%.2f MB" % (n / 1e6)
+
+def kind(path):
+    ext = path.rsplit(".", 1)[-1].lower()
+    return {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif", "m4a": "audio/mp4",
+            "amr": "audio/amr", "mp3": "audio/mpeg", "ogg": "audio/ogg", "aac": "audio/aac", "mp4": "video/mp4",
+            "3gp": "video/3gpp", "vcf": "text/x-vcard"}.get(ext, "application/octet-stream")
+
+def media(n=60):
+    found = []
+    for d in PICTURES:
+        try:
+            found += [e.path for e in os.scandir(d) if e.is_file() and kind(e.name).split("/")[0] in ("image", "video")]
+        except OSError:
+            pass
+    return sorted(set(found), key=os.path.getmtime, reverse=True)[:n]
+
+def pixbuf(path, side):
+    if kind(path).startswith("video/"):                 # its first frame
+        with tempfile.NamedTemporaryFile(suffix=".jpg") as f:
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-frames:v", "1", f.name], timeout=20)
+            return GdkPixbuf.Pixbuf.new_from_file_at_scale(f.name, side, side, True)
+    return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, side, side, True).apply_embedded_orientation()
+
+def thumb(path, w, h=None):
+    """A picture filling a rounded w by h box (or as wide as w, at its own shape)."""
+    pb = pixbuf(path, max(w, h or w) * 2)
+    pic = Gtk.Picture.new_for_paintable(Gdk.Texture.new_for_pixbuf(pb))
+    pic.set_content_fit(Gtk.ContentFit.COVER)
+    pic.set_size_request(w, h or min(int(w * pb.get_height() / pb.get_width()), 420))
+    pic.set_can_shrink(True)
+    frame = Gtk.Box(overflow=Gtk.Overflow.HIDDEN, halign=Gtk.Align.START, valign=Gtk.Align.START)
+    frame.set_size_request(*pic.get_size_request())
+    css = "box { border-radius: 16px; }"
+    p = Gtk.CssProvider(); p.load_from_string(css)
+    frame.get_style_context().add_provider(p, 900)
+    frame.append(pic)
+    return frame
+
+def packed(path, room):
+    """An attachment as (mime, bytes) no bigger than room."""
+    mime = kind(path)
+    if mime.startswith("image/") and (mime != "image/gif" or os.path.getsize(path) > room):
+        for side, quality in ((1600, 85), (1280, 80), (1024, 75), (800, 70), (640, 60), (480, 50)):
+            ok, data = pixbuf(path, side).save_to_bufferv("jpeg", ["quality"], [str(quality)])
+            if ok and len(data) <= room:
+                break
+        return "image/jpeg", data
+    if mime.startswith("video/") and os.path.getsize(path) > room:
+        got = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                             capture_output=True, text=True, timeout=20).stdout.strip()
+        rate = max(60_000, int(room * 7 / max(float(got or 1), 1)) - 32_000)
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path, "-vf", "scale=320:-2", "-c:v", "libx264",
+                            "-preset", "veryfast", "-b:v", str(rate), "-c:a", "aac", "-b:a", "32k",
+                            "-fs", str(room), f.name], timeout=300, check=True)
+            with open(f.name, "rb") as g:
+                return "video/mp4", g.read()
+    with open(path, "rb") as f:
+        return mime, f.read()
+
+def icon(name, px=24):
+    i = Gtk.Image.new_from_icon_name("md-%s-symbolic" % name)
+    i.set_pixel_size(px)
+    return i
+
+def label(text, cls=None, **kw):
+    kw.setdefault("xalign", 0)
+    w = Gtk.Label(label=text, **kw)
+    for c in (cls or "").split():
+        w.add_css_class(c)
+    return w
+
+def button(child, cb, cls="", **kw):
+    b = Gtk.Button(child=child, focusable=False, **kw)
+    for c in cls.split():
+        b.add_css_class(c)
+    if cb:
+        b.connect("clicked", lambda _b: cb())
+    return b
+
+def ibutton(name, cb, cls="icon", px=24, **kw):
+    kw.setdefault("valign", Gtk.Align.CENTER)
+    return button(icon(name, px), cb, cls, **kw)
+
+def box(*children, v=False, spacing=0, cls="", **kw):
+    b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL if v else Gtk.Orientation.HORIZONTAL, spacing=spacing, **kw)
+    for c in cls.split():
+        b.add_css_class(c)
+    for c in children:
+        b.append(c)
+    return b
+
+def clear(w):
+    while w.get_first_child():
+        w.remove(w.get_first_child())
+
+def held(widget, cb):
+    g = Gtk.GestureLongPress(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+    def pressed(g, _x, _y):
+        g.set_state(Gtk.EventSequenceState.CLAIMED)
+        cb()
+    g.connect("pressed", pressed)
+    widget.add_controller(g)
+
+def scroller(child):
+    return Gtk.ScrolledWindow(vexpand=True, child=child, hscrollbar_policy=Gtk.PolicyType.NEVER)
+
+def avatar(name="", small=False, ticked=False, group=False):
+    if ticked:
+        inner = icon("check", 28)
+    elif name and name[0].isalpha():
+        inner = Gtk.Label(label=name[0].upper())
+    else:
+        inner = icon("group" if group else "person", 26 if small else 32)
+    inner.set_hexpand(True)
+    return box(inner, cls="avatar" + (" small" if small else "") + (" tick" if ticked else ""),
+               valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER, hexpand=False)
+
+# ---------------------------------------------------------------- the window
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Messaging")
+        self.add_css_class("msg")
+        self.set_default_size(540, 1000)
+        self.set_titlebar(Gtk.Box(visible=False))
+        self.messages, self.contacts, self.threads, self.prefs, self.own = [], [], {}, {}, ""
+        self.radio, self.sock, self.buf = "off", None, b""
+        self.page, self.open, self.back_stack = "list", None, []
+        self.picked = set()                 # conversation keys, or message ids in a chat
+        self.pending = []                   # attachments waiting to be sent
+        self.tray, self.cam, self.proc, self.recorder, self.player = None, "0", None, None, None
+        self.to_chips, self.forward = [], None
+        try:
+            with open(DRAFTS) as f:
+                self.drafts = json.load(f)
+        except (OSError, ValueError):
+            self.drafts = {}
+
+        self.stack = Gtk.Stack(vexpand=True)
+        self.root = Gtk.Overlay(child=self.stack)
+        self.set_child(self.root)
+        self.dialog_layer = None
+        self.pages = {}
+        for name in ("list", "chat", "new", "info", "viewer"):
+            self.pages[name] = box(v=True)
+            self.stack.add_named(self.pages[name], name)
+        self.build_chat()
+        self.build_new()
+        k = Gtk.EventControllerKey()
+        k.connect("key-pressed", lambda _c, v, *_a: v == Gdk.KEY_Escape and (self.back() or True))
+        self.add_controller(k)
+        self.connect("close-request", self.closing)
+        self.connect("notify::is-active", lambda *_: self.is_active() or self.stop_camera())
+        self.connect_daemon()
+        GLib.timeout_add_seconds(2, self.tick)
+        self.show("list")
+
+    # ---- the phone service
+    def connect_daemon(self):
+        try:
+            self.sock = socket.socket(socket.AF_UNIX)
+            self.sock.connect("/run/vegas-phone.sock")
+            self.buf = b""
+            GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN, self.incoming)
+        except OSError:
+            self.sock = None
+
+    def incoming(self, *_):
+        data = self.sock.recv(65536)
+        if not data:
+            self.sock = None
+            return False
+        *lines, self.buf = (self.buf + data).split(b"\n")
+        changed = False
+        for line in lines:
+            d = json.loads(line)
+            if "contacts" in d:
+                self.contacts, changed = d["contacts"], True
+            elif "messages" in d:
+                self.messages, changed = d["messages"], True
+            elif "prefs" in d:
+                self.prefs, self.threads, self.own, changed = d["prefs"], d["threads"], d["own"], True
+            elif "radio" in d and d["radio"] != self.radio:
+                self.radio, changed = d["radio"], True
+        if changed:
+            self.refresh()
+        return True
+
+    def send(self, **m):
+        if self.sock:
+            self.sock.sendall((json.dumps(m) + "\n").encode())
+
+    def tick(self):
+        if not self.sock and not getattr(self, "demoing", False):
+            self.connect_daemon()
+        return True
+
+    # ---- names
+    def contact(self, k):
+        t = re.sub(r"\D", "", k)[-10:]
+        return next((c for c in self.contacts if t and re.sub(r"\D", "", c["number"])[-10:] == t), None)
+
+    def person(self, k):
+        c = self.contact(k)
+        return c["name"] if c else pretty(k)
+
+    def called(self, k):
+        return ", ".join(self.person(x) for x in k.split(","))
+
+    def flag(self, k, name):
+        return bool(self.threads.get(k, {}).get(name))
+
+    def of(self, k):
+        return sorted((m for m in self.messages if thread(m) == k), key=lambda m: (m["time"], m["id"]))
+
+    # ---- moving between pages
+    def show(self, page, arg=None, push=True):
+        if push and (page, arg) != (self.page, self.open):
+            self.back_stack.append((self.page, self.open))
+        if page == "list":
+            self.back_stack = []
+        if self.page == "chat" and (page, arg) != ("chat", self.open):
+            self.save_draft()
+            self.set_tray(None)
+        self.page, self.open = page, arg
+        self.picked = set()
+        if page == "chat":
+            draft = self.drafts.get(arg, {})
+            self.entry.set_text(draft.get("text", ""))
+            self.pending = [p for p in draft.get("files", []) if os.path.exists(p)]
+            self.fill_pending()
+        self.refresh()
+        self.set_focus(None)
+
+    def back(self):
+        if self.dialog_layer:
+            return self.close_dialog()
+        if self.tray:
+            return self.set_tray(None)
+        if self.picked:
+            self.picked = set()
+            return self.refresh()
+        page, arg = self.back_stack.pop() if self.back_stack else ("list", None)
+        self.show(page, arg, push=False)
+
+    def closing(self, *_):
+        self.save_draft()
+        self.stop_camera()
+        self.stop_record(False)
+        return False
+
+    def refresh(self):
+        self.stack.set_visible_child_name({"list": "list", "archived": "list", "chat": "chat", "new": "new",
+                                           "viewer": "viewer"}.get(self.page, "info"))
+        if self.page in ("list", "archived"):
+            self.fill_list()
+        elif self.page == "chat":
+            self.fill_chat()
+        elif self.page == "new":
+            self.fill_new()
+        elif self.page == "viewer":
+            self.fill_viewer()
+        else:
+            getattr(self, "fill_" + self.page)(self.pages["info"])
+
+    # ---- headers, menus, dialogs
+    def header(self, *children, title=None, back=True):
+        h = box(cls="head")
+        if back:
+            h.append(ibutton("arrow_back", self.back))
+        if title is not None:
+            h.append(label(title, "title" if not back else "name", hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                           margin_start=20 if not back else 14))
+        for c in children:
+            h.append(c)
+        return h
+
+    def menu(self, items):
+        b = ibutton("more_vert", None)
+        pop = Gtk.Popover(has_arrow=False, position=Gtk.PositionType.BOTTOM)
+        pop.add_css_class("menu-like")
+        col = box(v=True)
+        for text, cb in items:
+            col.append(button(label(text), lambda cb=cb: (pop.popdown(), cb()), "item"))
+        pop.set_child(col)
+        pop.set_parent(b)
+        b.connect("clicked", lambda _b: pop.popup())
+        b.connect("unrealize", lambda _b: pop.unparent())
+        return b
+
+    def dialog(self, title, content, actions=()):
+        self.close_dialog()
+        card = box(v=True, spacing=14, cls="dialog", valign=Gtk.Align.CENTER, margin_start=20, margin_end=20)
+        card.append(label(title, "dtitle", wrap=True))
+        card.append(label(content, "dtext", wrap=True, max_width_chars=36) if isinstance(content, str) else content)
+        if actions:
+            row = box(spacing=6, halign=Gtk.Align.END)
+            for text, cb in actions:
+                row.append(button(label(text), lambda cb=cb: (self.close_dialog(), cb and cb()), "flat"))
+            card.append(row)
+        shade = button(None, self.close_dialog, "dim")
+        layer = Gtk.Overlay(child=shade)
+        layer.add_overlay(card)
+        self.dialog_layer = layer
+        self.root.add_overlay(layer)
+
+    def close_dialog(self):
+        if self.dialog_layer:
+            self.root.remove_overlay(self.dialog_layer)
+            self.dialog_layer = None
+
+    def empty(self, name, text):
+        pic = icon(name, 56)
+        pic.set_hexpand(True)
+        return box(box(pic, cls="empty", halign=Gtk.Align.CENTER, hexpand=False),
+                   label(text, "hint", wrap=True, xalign=0.5, justify=Gtk.Justification.CENTER, max_width_chars=28),
+                   v=True, spacing=28, vexpand=True, valign=Gtk.Align.CENTER, margin_start=50, margin_end=50)
+
+    # ---- the conversation list
+    def conversations(self, archived=False):
+        latest = {}
+        for m in sorted(self.messages, key=lambda m: (m["time"], m["id"])):
+            latest[thread(m)] = m
+        keys = set(latest) | {k for k in self.drafts if self.drafts[k]}
+        def when(k):
+            return max(latest[k]["time"] if k in latest else 0, self.drafts.get(k, {}).get("time", 0))
+        return [(k, latest.get(k)) for k in sorted(keys, key=when, reverse=True) if self.flag(k, "archived") == archived]
+
+    def card(self, k, m, ticked=False):
+        draft = self.drafts.get(k)
+        unread = any(x["in"] and x.get("read") is False for x in self.of(k))
+        lead = avatar(self.contact(k)["name"] if self.contact(k) else "", ticked=ticked, group="," in k)
+        cls = ""
+        if draft:
+            text, when, cls = draft.get("text") or "Picture", "Draft", "draft"
+        else:
+            text = m["text"] or self.what(m)
+            if not m["in"]:
+                text = "You: " + text
+            when = stamp(m["time"])
+            if m["status"].lower().startswith(("not ", "failed")):
+                when, cls = "Failed", "failed"
+        top = box(label(self.called(k), "who", hexpand=True, ellipsize=Pango.EllipsizeMode.END),
+                  label(when, "time", valign=Gtk.Align.CENTER), spacing=8)
+        snippet = label(" ".join(text.split()), "snippet", wrap=True, lines=3, ellipsize=Pango.EllipsizeMode.END,
+                        wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=20)
+        words = box(top, snippet, v=True, spacing=4, hexpand=True, valign=Gtk.Align.CENTER)
+        content = box(lead, words, spacing=18, cls=("unread " if unread else "") + cls)
+        b = button(content, None, "card" + (" picked" if ticked else ""))
+        return b
+
+    def what(self, m):
+        if m.get("download"):
+            return "New MMS message to download"
+        if m.get("images"):
+            return "Picture"
+        for f in m.get("files", []):
+            return {"audio": "Audio clip", "video": "Video"}.get(f["mime"].split("/")[0], "Contact card")
+        return ""
+
+    def fill_list(self):
+        page, archived = self.pages["list"], self.page == "archived"
+        clear(page)
+        if self.picked:
+            keys = list(self.picked)
+            tools = [ibutton("close", self.back), Gtk.Box(hexpand=True),
+                     ibutton("unarchive" if archived else "archive", lambda: self.archive(keys, not archived)),
+                     ibutton("delete", lambda: self.delete_conversations(keys))]
+            if len(keys) == 1 and "," not in keys[0]:
+                if not self.contact(keys[0]):
+                    tools.append(ibutton("person_add", lambda: self.add_contact(keys[0])))
+                tools.append(ibutton("block", lambda: self.block(keys[0])))
+            page.append(box(*tools, cls="head sel"))
+        elif archived:
+            page.append(self.header(title="Archived"))
+        else:
+            items = [("Archived", lambda: self.show("archived")), ("Settings", lambda: self.show("settings"))]
+            if any(self.flag(k, "blocked") for k in self.threads):
+                items.insert(1, ("Blocked contacts", lambda: self.show("blocked")))
+            page.append(self.header(self.menu(items), title="Messaging", back=False))
+
+        if self.radio != "on":
+            page.append(button(label("Cellular is starting…" if self.radio == "starting" else "Turn cellular on",
+                                     xalign=0.5), lambda: self.send(cmd="on"), "card",
+                               margin_top=12, margin_start=15, margin_end=15, sensitive=self.radio == "off"))
+        rows = box(v=True, spacing=5, margin_start=15, margin_end=15, margin_top=16, margin_bottom=100)
+        found = self.conversations(archived)
+        for k, m in found:
+            b = self.card(k, m, k in self.picked)
+            b.connect("clicked", lambda _b, k=k: self.tap_conversation(k))
+            held(b, lambda k=k: self.toggle(k))
+            if self.prefs.get("swipe_delete") and not self.picked:
+                g = Gtk.GestureSwipe(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+                def swiped(g, vx, vy, k=k):
+                    if vx > 500 and vx > 2 * abs(vy):
+                        g.set_state(Gtk.EventSequenceState.CLAIMED)
+                        GLib.idle_add(lambda: self.delete_conversations([k]) and False)
+                g.connect("swipe", swiped)
+                b.add_controller(g)
+            rows.append(b)
+        over = Gtk.Overlay(child=scroller(rows) if found else
+                           self.empty("chat", "Archived conversations appear here" if archived else
+                                      "Once you start a new conversation, you’ll see it listed here"))
+        if not archived:
+            fab = button(box(icon("add_comment", 26), label("Start chat"), spacing=14), self.start_chat, "fab",
+                         halign=Gtk.Align.END, valign=Gtk.Align.END, margin_end=20, margin_bottom=22)
+            over.add_overlay(fab)
+        page.append(over)
+
+    def toggle(self, k):
+        self.picked ^= {k}
+        GLib.idle_add(lambda: self.refresh() and False)
+
+    def tap_conversation(self, k):
+        if self.picked:
+            return self.toggle(k)
+        self.show("chat", k)
+
+    def archive(self, keys, on=True):
+        self.send(cmd="thread", keys=keys, archived=on)
+        for k in keys:
+            self.threads.setdefault(k, {})["archived"] = on
+        self.picked = set()
+        self.refresh()
+
+    def delete_conversations(self, keys):
+        def go():
+            self.send(cmd="delete", ids=[m["id"] for m in self.messages if thread(m) in keys])
+            self.send(cmd="thread", keys=keys, archived=False, muted=False)
+            for k in keys:
+                self.drafts.pop(k, None)
+            self.write_drafts()
+            self.picked = set()
+            if self.page == "chat":
+                self.pending = []
+                self.entry.set_text("")
+                self.back()
+            else:
+                self.refresh()
+        self.dialog("Delete this conversation?" if len(keys) == 1 else "Delete these conversations?",
+                    "This action cannot be undone.", [("CANCEL", None), ("DELETE", go)])
+
+    def block(self, k):
+        def go():
+            self.send(cmd="thread", keys=[k], blocked=True, archived=True)
+            self.picked = set()
+            self.show("list")
+        self.dialog("Block %s?" % self.person(k),
+                    "You’ll continue to receive messages from this number but won’t be notified. "
+                    "This conversation will be archived.", [("CANCEL", None), ("BLOCK", go)])
+
+    def add_contact(self, k):
+        name = Gtk.Entry(placeholder_text="Name")
+        number = Gtk.Entry(text=k, input_purpose=Gtk.InputPurpose.PHONE)
+        for e in (name, number):
+            e.add_css_class("field")
+        def save():
+            if name.get_text().strip():
+                self.send(cmd="contact_save", name=name.get_text(), number=number.get_text())
+            self.picked = set()
+            self.refresh()
+        self.dialog("Add contact", box(name, number, v=True, spacing=10), [("CANCEL", None), ("SAVE", save)])
+        name.grab_focus()
+
+    # ---- one conversation
+    def build_chat(self):
+        page = self.pages["chat"]
+        self.chat_head = box()
+        page.append(self.chat_head)
+        self.bubbles = box(v=True, spacing=6, valign=Gtk.Align.END, margin_start=15, margin_end=15, margin_bottom=10)
+        self.scroll = scroller(self.bubbles)
+        page.append(self.scroll)
+        self.pend = box(spacing=8, halign=Gtk.Align.END, margin_end=58, margin_start=60)
+        page.append(Gtk.ScrolledWindow(child=self.pend, propagate_natural_height=True,
+                                       vscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.entry = Gtk.Entry(placeholder_text="Send message", hexpand=True)
+        self.entry.add_css_class("field")
+        self.entry.connect("activate", lambda _e: self.submit())
+        self.entry.connect("changed", lambda _e: self.composer())
+        self.sendb = button(icon("send", 26), self.submit, "send", valign=Gtk.Align.CENTER)
+        self.note = box(v=True, halign=Gtk.Align.END)
+        self.mms_size = label("", "time", hexpand=True, xalign=1)
+        self.mms_tag = label("MMS", "section", xalign=0.5, width_request=54)
+        page.append(box(ibutton("add", self.toggle_tray, "round"), self.entry, self.sendb, spacing=10,
+                        margin_start=15, margin_end=15, margin_top=6, margin_bottom=2))
+        page.append(box(self.mms_size, self.mms_tag, spacing=8, margin_end=15, margin_bottom=8))
+        self.traybox = box(v=True, cls="tray")
+        page.append(self.traybox)
+
+    def fill_chat(self):
+        k = self.open
+        group = "," in k
+        head = self.chat_head
+        clear(head)
+        head.set_css_classes(["head"] + (["sel"] if self.picked else []))
+        mine = self.of(k)
+        picked = [m for m in mine if m["id"] in self.picked]
+        if picked:
+            head.append(ibutton("close", self.back))
+            head.append(Gtk.Box(hexpand=True))
+            if len(picked) == 1:
+                m = picked[0]
+                head.append(ibutton("share", lambda: self.copy(m["text"], "Copied, ready to paste")))
+                head.append(ibutton("forward", lambda: self.forward_message(m)))
+                if m["text"]:
+                    head.append(ibutton("content_copy", lambda: self.copy(m["text"])))
+                head.append(ibutton("info", lambda: self.details(m)))
+            head.append(ibutton("delete", lambda: self.delete_messages([m["id"] for m in picked])))
+        else:
+            head.append(ibutton("arrow_back", self.back))
+            head.append(label(self.called(k), "name", hexpand=True, ellipsize=Pango.EllipsizeMode.END, margin_start=14))
+            if not group:
+                head.append(ibutton("call", lambda: self.call(k)))
+            items = [("People & options", lambda: self.show("people", k)),
+                     ("Unarchive", lambda: self.archive([k], False)) if self.flag(k, "archived")
+                     else ("Archive", lambda: (self.archive([k]), self.back())),
+                     ("Delete", lambda: self.delete_conversations([k]))]
+            if not group and not self.contact(k):
+                items.insert(0, ("Add contact", lambda: self.add_contact(k)))
+            head.append(self.menu(items))
+
+        new = [m["id"] for m in mine if m["in"] and m.get("read") is False]
+        if new and self.is_active():
+            self.send(cmd="read", ids=new)
+        clear(self.bubbles)
+        for m in mine[-100:]:
+            self.bubbles.append(self.bubble(m, group))
+        self.composer()
+        if not picked:
+            adj = self.scroll.get_vadjustment()
+            GLib.timeout_add(80, lambda: adj.set_value(adj.get_upper()) or False)
+
+    def bubble(self, m, group):
+        out = not m["in"]
+        picked = m["id"] in self.picked
+        side = Gtk.Align.END if out else Gtk.Align.START
+        col = box(v=True, spacing=6, halign=side)
+        for path in m.get("images", []):
+            try:
+                b = button(thumb(path, 300), lambda p=path, m=m: self.tap_message(m, lambda: self.show("viewer", p)),
+                           "bare", halign=side)
+                held(b, lambda m=m: self.toggle_message(m))
+                col.append(b)
+            except GLib.Error:
+                pass
+        inside = box(v=True, spacing=2, cls="bubble" + (" out" if out else "") + (" picked" if picked else ""),
+                     halign=side)
+        if m["in"] and group:
+            inside.append(label(self.person(key(m["number"])), "section"))
+        for f in m.get("files", []):
+            inside.append(self.file_tile(m, f))
+        text = m["text"]
+        if m.get("download"):
+            text = "New MMS message\nTap to download"
+        if text:
+            inside.append(label(text, "body", wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR, max_width_chars=26))
+        status = m["status"]
+        failed = status.lower().startswith(("not ", "failed"))
+        state = {"sending": "Sending…", "Sending": "Sending…", "delivered": "Delivered", "": clock(m["time"])}.get(status, status)
+        if failed:
+            state = "Not sent. Tap to try again." if status.lower().startswith("not sent") else "Not delivered"
+        elif status == "delivered":
+            state = clock(m["time"]) + " · Delivered"
+        inside.append(label(state, "time" + (" failed" if failed else "")))
+        def tapped(m=m):
+            if m.get("download"):
+                self.send(cmd="download", id=m["id"])
+            elif m["status"].lower().startswith("not "):
+                self.dialog("Message options", "This message was not sent.",
+                            [("DELETE", lambda: self.send(cmd="delete", ids=[m["id"]])),
+                             ("RESEND", lambda: self.send(cmd="retry", id=m["id"]))])
+        b = button(inside, lambda m=m, t=tapped: self.tap_message(m, t), "bare", halign=side)
+        held(b, lambda m=m: self.toggle_message(m))
+        col.append(b)
+        row = box(spacing=8, halign=side)
+        if m["in"]:
+            who = self.contact(key(m["number"]))
+            av = avatar(who["name"] if who else "", small=True)
+            av.set_valign(Gtk.Align.START)
+            row.append(av)
+        row.append(col)
+        return row
+
+    def tap_message(self, m, otherwise):
+        if self.picked:
+            self.toggle_message(m)
+        else:
+            otherwise()
+
+    def toggle_message(self, m):
+        self.picked ^= {m["id"]}
+        GLib.idle_add(lambda: self.refresh() and False)
+
+    def file_tile(self, m, f):
+        what = f["mime"].split("/")[0]
+        if what == "audio":
+            b = button(box(icon("play_arrow", 28), label("Audio clip", "body"), spacing=10), None, "bare")
+            def tap(b=b, path=f["path"]):
+                self.play(path, b)
+        elif what == "video":
+            b = button(box(icon("movie", 28), label("Video", "body"), spacing=10), None, "bare")
+            def tap(path=f["path"]):
+                Gio.AppInfo.launch_default_for_uri(GLib.filename_to_uri(path), None)
+        else:
+            name, number = "Contact card", ""
+            try:
+                with open(f["path"], errors="replace") as h:
+                    card = h.read(20000)
+                name = (re.search(r"^FN[^:]*:(.*)$", card, re.M) or [None, name])[1].strip()
+                number = (re.search(r"^TEL[^:]*:(.*)$", card, re.M) or [None, ""])[1].strip()
+            except OSError:
+                pass
+            b = button(box(avatar(name, small=True), label(name + "\nView contact card", "body"), spacing=10), None, "bare")
+            def tap(name=name, number=number):
+                def save():
+                    self.send(cmd="contact_save", name=name, number=number)
+                self.dialog(name, number or "No phone number", [("CLOSE", None)] + ([("ADD CONTACT", save)] if number else []))
+        b.connect("clicked", lambda _b: self.tap_message(m, tap))
+        return b
+
+    def play(self, path, b):
+        if self.player and self.player.poll() is None:
+            self.player.terminate()
+            self.player = None
+            return
+        self.player = subprocess.Popen(["ffplay", "-nodisp", "-autoexit", "-v", "error", path])
+        def watch(p=self.player):
+            if p.poll() is None:
+                return True
+            self.refresh()
+            return False
+        b.get_child().get_first_child().set_from_icon_name("md-stop-symbolic")
+        GLib.timeout_add(500, watch)
+
+    def copy(self, text, note="Copied to clipboard"):
+        self.get_clipboard().set(text)
+        self.picked = set()
+        self.refresh()
+        self.dialog(note, text[:300], [("OK", None)])
+
+    def details(self, m):
+        mms_ = bool(m.get("images") or m.get("files") or m.get("group"))
+        lines = ["Type: " + ("Multimedia message" if mms_ else "Text message")]
+        others = ", ".join("+1" + key(n) if len(key(n)) == 10 else n for n in m.get("group") or [m["number"]])
+        if m["in"]:
+            lines += ["From: " + m["number"]] + (["To: " + self.own] if self.own else [])
+            lines += ["Sent: " + full(m["time"]), "Received: " + full(m.get("received", m["time"]))]
+        else:
+            lines += ["To: " + others, "Sent: " + full(m["time"])]
+        total = sum(os.path.getsize(p) for p in m.get("images", []) + [f["path"] for f in m.get("files", [])]
+                    if os.path.exists(p))
+        if total:
+            lines.append("Size: " + size(total))
+        self.picked = set()
+        self.refresh()
+        self.dialog("Message details", "\n".join(lines))
+
+    def delete_messages(self, ids):
+        def go():
+            self.send(cmd="delete", ids=ids)
+            self.picked = set()
+            self.refresh()
+        self.dialog("Delete this message?" if len(ids) == 1 else "Delete these messages?",
+                    "This action cannot be undone.", [("CANCEL", None), ("DELETE", go)])
+
+    def forward_message(self, m):
+        files = [p for p in m.get("images", []) + [f["path"] for f in m.get("files", [])] if os.path.exists(p)]
+        what = {"text": m["text"], "files": files}
+        self.picked = set()
+        self.refresh()
+        rows = box(v=True, spacing=5)
+        for k, last in self.conversations()[:20]:
+            if last:
+                b = self.card(k, last)
+                b.connect("clicked", lambda _b, k=k: (self.close_dialog(), self.put_draft(k, what), self.show("chat", k)))
+                rows.append(b)
+        col = box(scroller(rows), v=True, spacing=10)
+        col.set_size_request(-1, 460)
+        col.append(button(box(icon("add_comment", 24), label("Start chat"), spacing=12),
+                          lambda: (self.close_dialog(), self.start_chat(what)), "fab", halign=Gtk.Align.END))
+        self.dialog("Forward message", col)
+
+    def call(self, k):
+        self.send(cmd="dial", number=k)
+        subprocess.Popen(["gtk-launch", "org.vegas.Phone"])
+
+    # ---- writing: drafts, attachments, sending
+    def put_draft(self, k, what):
+        if what.get("text") or what.get("files"):
+            self.drafts[k] = {"text": what.get("text", ""), "files": what.get("files", []), "time": time.time()}
+        else:
+            self.drafts.pop(k, None)
+        self.write_drafts()
+        if self.page == "chat" and self.open == k:
+            self.entry.set_text(what.get("text", ""))
+            self.pending = list(what.get("files", []))
+            self.fill_pending()
+
+    def save_draft(self):
+        if self.page != "chat":
+            return
+        text, k = self.entry.get_text(), self.open
+        old = self.drafts.get(k, {})
+        if old.get("text", "") != text or old.get("files", []) != self.pending:
+            if text.strip() or self.pending:
+                self.drafts[k] = {"text": text, "files": list(self.pending), "time": time.time()}
+            else:
+                self.drafts.pop(k, None)
+            self.write_drafts()
+
+    def write_drafts(self):
+        os.makedirs(os.path.dirname(DRAFTS), exist_ok=True)
+        with open(DRAFTS + ".new", "w") as f:
+            json.dump(self.drafts, f)
+        os.replace(DRAFTS + ".new", DRAFTS)
+
+    def composer(self):
+        """The send button, or your own picture while there is nothing to send."""
+        text = self.entry.get_text()
+        ready = bool(text.strip() or self.pending)
+        self.sendb.set_child(icon("send", 26) if ready else icon("person", 30))
+        self.sendb.set_css_classes(["send"] if ready else ["round"])
+        is_mms = bool(self.pending) or bool(self.open and "," in self.open and self.prefs.get("group_mms", True))
+        self.mms_tag.set_visible(is_mms and ready)
+        total = sum(os.path.getsize(p) for p in self.pending if os.path.exists(p))
+        parts = len(text) > 160 or (len(text) > 70 and not text.isascii())
+        self.mms_size.set_label(size(total) if total else ("%d characters" % len(text) if parts and not is_mms else ""))
+        self.mms_size.get_parent().set_visible(bool(self.mms_size.get_label()) or (is_mms and ready))
+
+    def fill_pending(self):
+        clear(self.pend)
+        for path in self.pending:
+            what = kind(path).split("/")[0]
+            try:
+                tile = thumb(path, 110, 145) if what in ("image", "video") else box(
+                    icon("mic" if what == "audio" else "contact_page", 30),
+                    label("Audio clip" if what == "audio" else "Contact card"), spacing=8, cls="chip")
+            except GLib.Error:
+                continue
+            over = Gtk.Overlay(child=box(tile, margin_top=8, margin_start=8))
+            over.add_overlay(button(icon("close", 16), lambda p=path: self.detach(p), "round",
+                                    halign=Gtk.Align.START, valign=Gtk.Align.START))
+            self.pend.append(over)
+        self.composer()
+
+    def attach(self, path):
+        if path not in self.pending and len(self.pending) < 10:
+            self.pending.append(path)
+            self.fill_pending()
+
+    def detach(self, path):
+        self.pending.remove(path)
+        self.fill_pending()
+
+    def submit(self):
+        text = self.entry.get_text().strip()
+        if not (text or self.pending) or self.open is None:
+            return
+        if self.radio != "on":
+            return self.dialog("Can’t send", "Cellular is not on yet.", [("OK", None)])
+        numbers = self.open.split(",")
+        if len(numbers) > 1 or self.pending:
+            try:
+                room = LIMIT // max(len(self.pending), 1)
+                files = [packed(p, room) for p in self.pending]
+            except (OSError, GLib.Error, subprocess.SubprocessError) as e:
+                return self.dialog("Can’t load attachment", str(e)[:200], [("OK", None)])
+            if sum(len(d) for _, d in files) > LIMIT:
+                return self.dialog("Attachment limit reached", "Please remove one or more attachments and try again.",
+                                   [("OK", None)])
+            self.send(cmd="mms", numbers=numbers, text=text,
+                      files=[{"mime": m, "data": base64.b64encode(d).decode()} for m, d in files])
+        else:
+            self.send(cmd="sms", number=numbers[0], text=text)
+        self.entry.set_text("")
+        self.pending = []
+        self.fill_pending()
+        self.drafts.pop(self.open, None)
+        self.write_drafts()
+        self.set_tray(None)
+
+    # ---- the attachment tray
+    def toggle_tray(self):
+        self.set_tray(None if self.tray else "camera")
+
+    def set_tray(self, which):
+        self.stop_camera()
+        self.stop_record(False)
+        self.tray = which
+        clear(self.traybox)
+        if not which:
+            return
+        self.set_focus(None)
+        body = box(v=True, height_request=330, valign=Gtk.Align.FILL)
+        getattr(self, "tray_" + which)(body)
+        tabs = box(spacing=14, halign=Gtk.Align.CENTER, margin_top=6, margin_bottom=8)
+        for name, ic in (("camera", "photo_camera"), ("images", "image"), ("audio", "mic"), ("contact", "person")):
+            tabs.append(button(icon(ic, 26), lambda n=name: self.set_tray(n), "tab" + (" on" if name == which else "")))
+        self.traybox.append(body)
+        self.traybox.append(tabs)
+
+    def tray_camera(self, body):
+        self.view = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, vexpand=True, hexpand=True, can_shrink=True)
+        self.camnote = label("Starting camera…", "hint", xalign=0.5, wrap=True, valign=Gtk.Align.CENTER)
+        over = Gtk.Overlay(child=self.view, vexpand=True)
+        over.add_overlay(self.camnote)
+        bar = box(spacing=60, halign=Gtk.Align.CENTER, valign=Gtk.Align.END, margin_bottom=16)
+        def flip():
+            self.cam = "1" if self.cam == "0" else "0"
+            self.set_tray("camera")
+        def larger():
+            body.set_size_request(-1, 330 if body.get_height() > 400 else 640)
+        bar.append(ibutton("cameraswitch", flip))
+        bar.append(button(None, lambda: self.proc and self.command(time.strftime("shot IMG_%Y%m%d_%H%M%S.jpg")), "shutter"))
+        bar.append(ibutton("fullscreen", larger, px=30))
+        over.add_overlay(bar)
+        body.append(over)
+        try:
+            self.proc = subprocess.Popen(CTL + ["run", self.cam], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                         stderr=subprocess.DEVNULL)
+        except OSError as e:
+            self.camnote.set_label(str(e))
+            return
+        import threading
+        threading.Thread(target=self.read_camera, args=(self.proc,), daemon=True).start()
+
+    def command(self, line):
+        if self.proc:
+            try:
+                self.proc.stdin.write((line + "\n").encode())
+                self.proc.stdin.flush()
+            except OSError:
+                pass
+
+    def read_camera(self, proc):
+        f, busy = proc.stdout, [False]
+        while True:
+            line = f.readline()
+            if not line:
+                break
+            what, _, rest = line.decode(errors="replace").strip().partition(" ")
+            if what == "F":
+                w, h = map(int, rest.split())
+                data = f.read(w * h * 3)
+                if len(data) < w * h * 3:
+                    break
+                if not busy[0]:
+                    busy[0] = True
+                    GLib.idle_add(self.frame, proc, w, h, data, busy)
+            elif what == "R":
+                GLib.idle_add(self.camera_ready, proc)
+            elif what == "S":
+                GLib.idle_add(self.saved, rest)
+            elif what == "E":
+                GLib.idle_add(lambda t=rest: proc is self.proc and self.camnote.set_label(t) and False)
+        proc.wait()
+
+    def frame(self, proc, w, h, data, busy):
+        busy[0] = False
+        if proc is self.proc:
+            self.view.set_paintable(Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(data), w * 3))
+            self.camnote.set_visible(False)
+
+    def camera_ready(self, proc):
+        if proc is self.proc:
+            self.command("display 0")
+
+    def saved(self, name):
+        dst = os.path.join(CAMERA, name)
+        try:
+            os.makedirs(CAMERA, exist_ok=True)
+            with open(os.path.join(INCOMING, name), "rb") as a, open(dst, "wb") as b:
+                b.write(a.read())
+            os.remove(os.path.join(INCOMING, name))
+        except OSError as e:
+            return self.dialog("Can’t take picture", str(e), [("OK", None)])
+        self.set_tray(None)
+        self.attach(dst)
+
+    def stop_camera(self):
+        proc, self.proc = self.proc, None
+        if proc:
+            try:
+                proc.stdin.write(b"quit\n")
+                proc.stdin.close()
+            except OSError:
+                pass
+            import threading
+            threading.Thread(target=proc.wait, daemon=True).start()
+            if self.tray == "camera":
+                self.camnote.set_label("Tap the camera tab to restart")
+                self.camnote.set_visible(True)
+
+    def tray_images(self, body):
+        grid = Gtk.FlowBox(max_children_per_line=3, min_children_per_line=3, selection_mode=Gtk.SelectionMode.NONE,
+                           homogeneous=True, row_spacing=4, column_spacing=4, margin_top=6, margin_start=6, margin_end=6,
+                           valign=Gtk.Align.START)
+        grid.append(button(box(icon("photo_library", 36), halign=Gtk.Align.CENTER), self.choose_file, "tab on",
+                           height_request=150))
+        paths = media()
+        def add():
+            if not paths or self.tray != "images":
+                return False
+            p = paths.pop(0)
+            try:
+                over = Gtk.Overlay(child=thumb(p, 160, 150))
+                if kind(p).startswith("video/"):
+                    over.add_overlay(icon("play_arrow", 40))
+                if p in self.pending:
+                    over.add_overlay(box(icon("check", 30), cls="avatar tick", halign=Gtk.Align.CENTER,
+                                         valign=Gtk.Align.CENTER))
+                b = button(over, None, "bare")
+                b.connect("clicked", lambda _b, p=p: (self.detach(p) if p in self.pending else self.attach(p)))
+                grid.append(b)
+            except (GLib.Error, subprocess.SubprocessError):
+                pass
+            return True
+        GLib.idle_add(add)
+        body.append(scroller(grid))
+
+    def choose_file(self):
+        d = Gtk.FileDialog(title="Choose an image")
+        def done(d, res):
+            try:
+                path = d.open_finish(res).get_path()
+            except GLib.Error:
+                return
+            if path and kind(path) != "application/octet-stream":
+                self.attach(path)
+        d.open(self, None, done)
+
+    def tray_audio(self, body):
+        hint = label("Tap & hold", "hint", xalign=0.5)
+        mic = button(icon("mic", 34), None, "big", halign=Gtk.Align.CENTER)
+        g = Gtk.GestureClick(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        def down(*_):
+            mic.add_css_class("rec")
+            self.start_record(hint)
+        def up(*_):
+            mic.remove_css_class("rec")
+            self.stop_record(True)
+        g.connect("pressed", down)
+        g.connect("released", up)
+        g.connect("cancel", up)
+        mic.add_controller(g)
+        body.append(box(hint, mic, v=True, spacing=30, vexpand=True, valign=Gtk.Align.CENTER))
+
+    def start_record(self, hint):
+        self.stop_record(False)
+        was = "[MUTED]" in subprocess.run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"],
+                                          capture_output=True, text=True).stdout
+        subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"])
+        path = os.path.join(GLib.get_user_cache_dir(), time.strftime("audio_%Y%m%d_%H%M%S.m4a"))
+        p = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-f", "pulse", "-i", "default", "-ac", "1",
+                              "-ar", "22050", "-af", "speechnorm=e=20", "-c:a", "aac", "-b:a", "32k", "-t", "180", path],
+                             stdin=subprocess.PIPE)
+        self.recorder = (p, path, was, time.time())
+        def count():
+            if not self.recorder or self.recorder[0] is not p:
+                return False
+            s = int(time.time() - self.recorder[3])
+            hint.set_label("%02d:%02d" % (s // 60, s % 60))
+            return True
+        GLib.timeout_add(250, count)
+
+    def stop_record(self, keep):
+        if not self.recorder:
+            return
+        p, path, was, began = self.recorder
+        self.recorder = None
+        try:
+            p.communicate(b"q", timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            p.kill()
+        if was:
+            subprocess.run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1"])
+        if keep and time.time() - began > 0.8 and os.path.exists(path):
+            self.set_tray(None)
+            self.attach(path)
+
+    def tray_contact(self, body):
+        def pick():
+            rows = box(v=True, spacing=4)
+            for c in sorted(self.contacts, key=lambda c: c["name"].lower()):
+                def choose(c=c):
+                    path = os.path.join(GLib.get_user_cache_dir(), "contact_%d.vcf" % c["id"])
+                    with open(path, "w") as f:
+                        f.write("BEGIN:VCARD\r\nVERSION:2.1\r\nFN:%s\r\nTEL;CELL:%s\r\nEND:VCARD\r\n" % (c["name"], c["number"]))
+                    self.close_dialog()
+                    self.set_tray(None)
+                    self.attach(path)
+                rows.append(self.person_row(c["name"], pretty(key(c["number"])), choose))
+            if not self.contacts:
+                rows.append(label("No contacts yet", "hint"))
+            s = scroller(rows)
+            s.set_size_request(-1, 420)
+            self.dialog("Choose a contact", s)
+        body.append(box(label("Click to open contacts list on this device", "hint", xalign=0.5, wrap=True),
+                        button(icon("person", 34), pick, "big", halign=Gtk.Align.CENTER),
+                        v=True, spacing=30, vexpand=True, valign=Gtk.Align.CENTER))
+
+    # ---- full screen picture
+    def fill_viewer(self):
+        page, path = self.pages["viewer"], self.open
+        clear(page)
+        page.add_css_class("viewer")
+        def save():
+            d = os.path.expanduser("~/Pictures/Saved")
+            os.makedirs(d, exist_ok=True)
+            with open(path, "rb") as a, open(os.path.join(d, os.path.basename(path)), "wb") as b:
+                b.write(a.read())
+            self.dialog("Saved MMS attachment", "In Pictures/Saved", [("OK", None)])
+        page.append(box(ibutton("arrow_back", self.back), Gtk.Box(hexpand=True), ibutton("download", save), cls="head"))
+        page.append(Gtk.Picture(file=Gio.File.new_for_path(path), content_fit=Gtk.ContentFit.CONTAIN,
+                                vexpand=True, can_shrink=True))
+
+    # ---- starting a new one
+    def start_chat(self, what=None):
+        self.forward, self.to_chips, self.to_tab = what, [], "all"
+        self.to.set_text("")
+        self.show("new")
+        self.to.grab_focus()
+
+    def build_new(self):
+        page = self.pages["new"]
+        self.to = Gtk.Entry(placeholder_text="To", hexpand=True)
+        self.to.add_css_class("field")
+        self.to.set_valign(Gtk.Align.CENTER)
+        self.to.connect("changed", lambda _e: self.page == "new" and self.fill_new())
+        self.to.connect("activate", lambda _e: self.add_recipient(self.to.get_text()))
+        def keypad():
+            phone = self.to.get_input_purpose() == Gtk.InputPurpose.PHONE
+            self.to.set_input_purpose(Gtk.InputPurpose.FREE_FORM if phone else Gtk.InputPurpose.PHONE)
+            self.set_focus(None)
+            self.to.grab_focus()
+        page.append(box(ibutton("arrow_back", self.back), self.to, ibutton("dialpad", keypad), spacing=6, cls="head"))
+        self.newbody = box(v=True, vexpand=True)
+        page.append(self.newbody)
+        self.to_tab = "all"
+
+    def person_row(self, title, sub, cb, lead=None):
+        words = box(label(title, "row1", ellipsize=Pango.EllipsizeMode.END), v=True, valign=Gtk.Align.CENTER, hexpand=True)
+        if sub:
+            words.append(label(sub, "row2"))
+        return button(box(lead or avatar(title, small=True), words, spacing=16), cb, "card")
+
+    def add_recipient(self, number):
+        number = number.strip()
+        if not re.fullmatch(r"\+?[0-9 ()\-.*#]{3,}", number):
+            return
+        n = key(number)
+        if n not in self.to_chips and len(self.to_chips) < 20:
+            self.to_chips.append(n)
+        self.to.set_text("")
+        self.fill_new()
+
+    def go_chat(self):
+        k = ",".join(sorted(self.to_chips))
+        what, self.forward = self.forward, None
+        self.back_stack, self.page = [], "list"
+        if what:
+            self.put_draft(k, what)
+        self.show("chat", k)
+
+    def fill_new(self):
+        body = self.newbody
+        clear(body)
+        typed = self.to.get_text().strip()
+        if self.to_chips:
+            flow = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, max_children_per_line=3, margin_start=15,
+                               margin_end=15, margin_top=8)
+            for n in self.to_chips:
+                flow.append(button(box(label(self.person(n)), icon("close", 16), spacing=6),
+                                   lambda n=n: (self.to_chips.remove(n), self.fill_new()), "chip"))
+            body.append(flow)
+            body.append(button(label("Start" + (" group chat" if len(self.to_chips) > 1 else " chat"), xalign=0.5),
+                               self.go_chat, "fab", halign=Gtk.Align.END, margin_end=20, margin_top=10))
+        tabs = box(homogeneous=True)
+        for name, text in (("often", "Frequents"), ("all", "All contacts")):
+            def pick(name=name):
+                self.to_tab = name
+                self.fill_new()
+            tabs.append(button(label(text, xalign=0.5), pick, "tabtext" + (" on" if self.to_tab == name else "")))
+        body.append(tabs)
+        rows = box(v=True, spacing=5, margin_start=15, margin_end=15, margin_top=8)
+        def choose(number):
+            self.add_recipient(number)
+            if len(self.to_chips) == 1:
+                self.go_chat()
+        if re.fullmatch(r"\+?[0-9 ()\-.*#]{3,}", typed):
+            send = (lambda: self.add_recipient(typed)) if self.to_chips else (lambda: choose(typed))
+            rows.append(self.person_row("Send to " + typed, "", send, avatar(small=True)))
+            if not self.to_chips:
+                rows.append(self.person_row("Add more participants", "Start a group", lambda: self.add_recipient(typed),
+                                            box(icon("group", 26), cls="avatar small")))
+        people = self.contacts
+        if self.to_tab == "often":
+            count = {}
+            for m in self.messages:
+                count[thread(m)] = count.get(thread(m), 0) + 1
+            people = []
+            for k in sorted((k for k in count if "," not in k), key=count.get, reverse=True)[:12]:
+                people.append(self.contact(k) or {"name": pretty(k), "number": k})
+        else:
+            people = sorted(people, key=lambda c: c["name"].lower())
+        low = typed.lower()
+        found = [c for c in people if low in c["name"].lower() or (low and low in c["number"])]
+        for c in found[:40]:
+            rows.append(self.person_row(c["name"], pretty(key(c["number"])), lambda n=c["number"]: choose(n)))
+        if found or rows.get_first_child():
+            body.append(scroller(rows))
+        else:
+            body.append(self.empty("person", "Enter a contact name or phone number to start a new message"))
+
+    # ---- people & options, blocked, settings
+    def setting(self, ic, title, sub="", switch=None, cb=None):
+        words = box(label(title, "row1", wrap=True), v=True, hexpand=True, valign=Gtk.Align.CENTER, spacing=2)
+        if sub:
+            words.append(label(sub, "row2", wrap=True, max_width_chars=30))
+        row = box(spacing=18)
+        if ic:
+            row.append(box(icon(ic, 22), cls="badge", valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER, hexpand=False))
+            row.get_first_child().get_first_child().set_hexpand(True)
+        row.append(words)
+        if switch is not None:
+            s = Gtk.Switch(active=switch[0], valign=Gtk.Align.CENTER, can_target=False, focusable=False)
+            row.append(s)
+            cb = lambda: switch[1](not switch[0])
+        return button(row, cb, "card")
+
+    def info_page(self, page, title, *rows, menu=None):
+        clear(page)
+        page.append(self.header(*([menu] if menu else []), title=title))
+        col = box(v=True, spacing=5, margin_start=15, margin_end=15, margin_top=12, margin_bottom=20)
+        for r in rows:
+            col.append(label(r, "section", margin_top=14, margin_bottom=6, margin_start=6) if isinstance(r, str) else r)
+        page.append(scroller(col))
+
+    def fill_people(self, page):
+        k = self.open
+        rows = ["General", self.setting("notifications", "Notifications", "Off" if self.flag(k, "muted") else "On",
+                                        (not self.flag(k, "muted"),
+                                         lambda v: self.send(cmd="thread", keys=[k], muted=not v)))]
+        if "," not in k:
+            if self.flag(k, "blocked"):
+                rows.append(self.setting("block", "Unblock " + self.person(k),
+                                         cb=lambda: self.send(cmd="thread", keys=[k], blocked=False, archived=False)))
+            else:
+                rows.append(self.setting("block", "Block " + self.person(k), cb=lambda: self.block(k)))
+        rows.append("People in this conversation")
+        for n in k.split(","):
+            c = self.contact(n)
+            rows.append(self.person_row(c["name"] if c else pretty(n), pretty(n) if c else "",
+                                        (lambda n=n: self.show("chat", n)) if "," in k else
+                                        (None if c else lambda n=n: self.add_contact(n))))
+        self.info_page(page, "People & options", *rows)
+
+    def fill_blocked(self, page):
+        rows = [self.setting("block", self.person(k), "Tap to unblock",
+                             cb=lambda k=k: self.send(cmd="thread", keys=[k], blocked=False, archived=False))
+                for k in self.threads if self.flag(k, "blocked")]
+        self.info_page(page, "Blocked contacts", *rows)
+
+    def sw(self, name):
+        return (bool(self.prefs.get(name)), lambda v: self.send(cmd="pref", name=name, value=v))
+
+    def edit(self, title, name, text, convert):
+        e = Gtk.Entry(text=text)
+        e.add_css_class("field")
+        self.dialog(title, e, [("CANCEL", None),
+                               ("OK", lambda: self.send(cmd="pref", name=name, value=convert(e.get_text())))])
+
+    def fill_settings(self, page):
+        replies = self.prefs.get("replies", [])
+        self.info_page(page, "Settings",
+            self.setting("reply", "Quick reply templates", "Show quick reply templates in notification.",
+                         self.sw("quick_replies")),
+            self.setting("chat", "Edit quick replies", " · ".join(replies),
+                         cb=lambda: self.edit("Quick replies (separate with ;)", "replies", "; ".join(replies),
+                                              lambda t: [x.strip() for x in t.split(";") if x.strip()][:3])),
+            self.setting("volume_up", "Outgoing message sounds", "", self.sw("send_sound")),
+            self.setting("notifications", "Notifications", "", self.sw("notifications")),
+            self.setting("delete", "Swipe to delete", "Swipe to the right to delete a conversation",
+                         self.sw("swipe_delete")),
+            self.setting("shield", "Captcha detector",
+                         "Check the verification code in the SMS and provide copy action in the notification",
+                         self.sw("captcha")),
+            self.setting("shield", "Captcha keywords", self.prefs.get("captcha_words", ""),
+                         cb=lambda: self.edit("Captcha keywords", "captcha_words",
+                                              self.prefs.get("captcha_words", ""), str)),
+            self.setting("tune", "Advanced", cb=lambda: self.show("advanced")),
+            menu=self.menu([("Open source licenses", lambda: self.dialog("Open source licenses",
+                            "Icons: Material Symbols by Google, Apache License 2.0.", [("CLOSE", None)]))]))
+
+    def fill_advanced(self, page):
+        number = pretty(key(self.own)) if self.own else "Unknown until cellular is on"
+        self.info_page(page, "Advanced settings", "MMS",
+            self.setting("group", "Group messaging", "Send a single MMS to all recipients" if
+                         self.prefs.get("group_mms") else "Send individual SMS messages to all recipients",
+                         self.sw("group_mms")),
+            self.setting("call", "Your phone number", number),
+            self.setting("download", "Auto-retrieve", "Automatically retrieve MMS messages", self.sw("auto_retrieve")),
+            self.setting("download", "Roaming auto-retrieve", "Automatically retrieve MMS when roaming",
+                         self.sw("roaming_retrieve")),
+            "Advanced",
+            self.setting("done_all", "SMS delivery reports", "Request a delivery report for each SMS you send",
+                         self.sw("delivery_reports")))
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_startup(self):
+        Gtk.Application.do_startup(self)
+        display = Gdk.Display.get_default()
+        Gtk.IconTheme.get_for_display(display).add_search_path(ICONS)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(display, css, 800)
+        for name, cb in (("open", self.open_thread), ("copy", self.copy_code), ("demo", self.demo)):
+            act = Gio.SimpleAction.new(name, GLib.VariantType("s"))
+            act.connect("activate", lambda _a, v, cb=cb: cb(v.get_string()))
+            self.add_action(act)
+
+    def window(self):
+        return (self.get_windows() or [Window(self)])[0]
+
+    def open_thread(self, k):
+        w = self.window()
+        w.back_stack, w.page = [], "list"
+        w.show("chat", k)
+        w.present()
+
+    def copy_code(self, code):
+        w = self.window()
+        w.present()
+        GLib.timeout_add(600, lambda: w.copy(code) and False)
+
+    def demo(self, text):
+        """For screenshots: made-up data and a page, when started with VEGAS_DEMO."""
+        if not os.environ.get("VEGAS_DEMO"):
+            return
+        d, w = json.loads(text), self.window()
+        if w.sock:
+            w.sock.close()
+        w.sock, w.radio, w.demoing = None, "on", True
+        for name in ("messages", "contacts", "threads", "prefs"):
+            if name in d:
+                setattr(w, name, d[name])
+        w.drafts = d.get("drafts", w.drafts)
+        w.write_drafts = lambda: None
+        w.close_dialog()
+        w.back_stack, w.page = [], "list"
+        w.show(d.get("page", "list"), d.get("arg"))
+        if d.get("tray"):
+            w.set_tray(d["tray"])
+        if d.get("pick"):
+            w.picked = set(d["pick"])
+            w.refresh()
+
+    def do_activate(self):
+        self.window().present()
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv))

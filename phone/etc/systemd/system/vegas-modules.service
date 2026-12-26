@@ -1,0 +1,11 @@
+[Unit]
+Description=Load stock Moto G Power 2026 (vegas) vendor kernel modules
+DefaultDependencies=no
+After=systemd-udevd.service
+Before=sysinit.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vegas-load-modules
+[Install]
+WantedBy=sysinit.target

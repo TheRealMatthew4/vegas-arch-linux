@@ -1,0 +1,14 @@
+#!/bin/sh
+g=/sys/kernel/config/usb_gadget/g1
+mountpoint -q /sys/kernel/config || mount -t configfs none /sys/kernel/config
+if [ ! -d "$g" ]; then
+  mkdir -p "$g/strings/0x409" "$g/configs/c.1" "$g/functions/ncm.usb0"
+  echo 0x18d1 > "$g/idVendor"; echo 0x4e23 > "$g/idProduct"
+  echo archvegas > "$g/strings/0x409/serialnumber"
+  echo "Arch Moto G Power 2026" > "$g/strings/0x409/product"
+  ln -s "$g/functions/ncm.usb0" "$g/configs/c.1/"
+  # serial port: kernel console + RAM rescue shell (vegas-usb-rescue)
+  mkdir -p "$g/functions/acm.GS0" && ln -s "$g/functions/acm.GS0" "$g/configs/c.1/" || true
+fi
+n=0; while [ -z "$(ls /sys/class/udc 2>/dev/null)" ] && [ $n -lt 30 ]; do sleep 1; n=$((n + 1)); done
+[ -n "$(cat "$g/UDC" 2>/dev/null)" ] || ls /sys/class/udc | head -n 1 > "$g/UDC"

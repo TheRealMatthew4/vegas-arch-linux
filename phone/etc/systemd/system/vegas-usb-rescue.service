@@ -1,0 +1,16 @@
+[Unit]
+Description=Root shell on the USB serial port, running from RAM (development aid)
+ConditionPathExists=/etc/vegas-usb-rescue
+After=vegas-usb-gadget.service
+Wants=vegas-usb-gadget.service
+
+[Service]
+ExecStart=/usr/local/sbin/vegas-usb-rescue
+Restart=always
+RestartSec=2
+# interactive shells ignore SIGTERM; do not hold up shutdown
+KillSignal=SIGKILL
+TimeoutStopSec=2
+
+[Install]
+WantedBy=multi-user.target

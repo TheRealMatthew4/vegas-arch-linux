@@ -1,0 +1,127 @@
+#!/usr/bin/python3
+"""vegas-wmtd: Linux replacement for MediaTek's Android wmt_loader + wmt_launcher.
+
+Moto G Power 2026 (MT6835, SoC CONNSYS + MT6631) on mainline Linux.
+Recorded with strace from the Android helpers on 6.19 (2026-12-17):
+
+  wmt_loader   /dev/wmtdetect: CONNSYS_SOC_HW_INIT, GET_SOC_CHIP_ID, SET_CHIP_ID,
+               MODULE_CLEANUP, DO_MODULE_INIT, GET_ADIE_CHIP_ID
+  wmt_launcher /dev/stpwmt:    WMT_QUERY_CHIPID, SET_STP_MODE(0x23),
+               SET_LAUNCHER_KILL(0), GET_FIRMWARE_VERSION, LPBK_POWER_CTRL(2)
+               (radio power-on + calibration), then keeps the device open and
+               answers driver requests ("ok").
+
+The radio firmware is loaded into memory by the bootloader, so no patch files
+are served. Any request from the driver is logged and acknowledged.
+"""
+import fcntl
+import os
+import select
+import signal
+import sys
+import time
+
+DETECT = "/dev/wmtdetect"
+STPWMT = "/dev/stpwmt"
+READY = "/run/vegas-wmt-ready"
+
+
+def ior(nr, magic):
+    return (2 << 30) | (4 << 16) | (magic << 8) | nr      # _IOR(magic, nr, int)
+
+
+def iow(nr, magic):
+    return (1 << 30) | (4 << 16) | (magic << 8) | nr      # _IOW(magic, nr, int)
+
+
+D = 0x77    # WMT_DETECT_IOC_MAGIC
+W = 0xa0    # WMT_IOC_MAGIC
+GET_FIRMWARE_VERSION = (2 << 30) | (8 << 16) | (W << 8) | 43   # _IOR(.., 43, char*)
+
+
+def log(msg):
+    print("vegas-wmtd: " + msg, flush=True)
+
+
+def wait_for(path, seconds):
+    end = time.monotonic() + seconds
+    while not os.path.exists(path):
+        if time.monotonic() > end:
+            return False
+        time.sleep(0.2)
+    return True
+
+
+def detect():
+    """What wmt_loader did: bring up CONNSYS and register the chip."""
+    fd = os.open(DETECT, os.O_RDWR | os.O_NOCTTY)
+    try:
+        fcntl.ioctl(fd, ior(10, D), 0)                    # CONNSYS_SOC_HW_INIT
+        chip = fcntl.ioctl(fd, ior(3, D), 0)              # GET_SOC_CHIP_ID
+        if chip <= 0:
+            raise RuntimeError("no SoC chip id (%d)" % chip)
+        fcntl.ioctl(fd, iow(1, D), chip)                  # SET_CHIP_ID
+        fcntl.ioctl(fd, ior(5, D), chip)                  # MODULE_CLEANUP (sdio detect)
+        fcntl.ioctl(fd, ior(4, D), chip)                  # DO_MODULE_INIT
+        adie = fcntl.ioctl(fd, ior(9, D), 0)              # GET_ADIE_CHIP_ID
+        log("chip %#x, a-die %#x" % (chip, adie))
+    finally:
+        os.close(fd)
+
+
+def main():
+    if not os.path.exists(STPWMT):
+        if not wait_for(DETECT, 20):
+            log(DETECT + " never appeared")
+            return 1
+        detect()
+    if not wait_for(STPWMT, 20):
+        log(STPWMT + " never appeared")
+        return 1
+
+    fd = os.open(STPWMT, os.O_RDWR | os.O_NOCTTY)
+    chip = fcntl.ioctl(fd, ior(22, W), 0)                 # WMT_QUERY_CHIPID
+    fcntl.ioctl(fd, iow(5, W), 0x23)                      # SET_STP_MODE: BTIF, SoC
+    fcntl.ioctl(fd, iow(13, W), 0)                        # SET_LAUNCHER_KILL(0)
+    try:
+        buf = bytearray(128)
+        fcntl.ioctl(fd, GET_FIRMWARE_VERSION, buf)
+        log("chip %#x, firmware %s" % (chip, bytes(buf).split(b"\0")[0].decode(errors="replace")))
+    except OSError as e:
+        log("firmware version unavailable (%s)" % e)
+
+    def stop(*_):
+        try:
+            fcntl.ioctl(fd, iow(13, W), 1)                # tell driver we are going away
+        except OSError:
+            pass
+        try:
+            os.unlink(READY)
+        except OSError:
+            pass
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+
+    t = time.monotonic()
+    fcntl.ioctl(fd, iow(7, W), 2)                         # LPBK_POWER_CTRL: power on + calibrate
+    log("radio powered on and calibrated in %.1f s" % (time.monotonic() - t))
+    with open(READY, "w") as f:
+        f.write("%d\n" % os.getpid())
+
+    p = select.poll()
+    p.register(fd, select.POLLIN)
+    while True:
+        for _, ev in p.poll():
+            if ev & select.POLLIN:
+                req = os.read(fd, 256).split(b"\0")[0].decode(errors="replace")
+                if req:
+                    log("driver request %r -> ok" % req)
+                    os.write(fd, b"ok")
+                else:
+                    time.sleep(0.1)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

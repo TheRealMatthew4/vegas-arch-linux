@@ -1,0 +1,65 @@
+#!/bin/sh
+# Quick Settings camera button. Press: Off -> Front -> Main -> Wide -> Off.
+#   vegas-camera-qs          step to the next state (the button's command)
+#   vegas-camera-qs label    button text          vegas-camera-qs is-on   true unless Off
+# "On" = Camera Services running ("Phone camera" webcam); the facing file picks the lens.
+f=${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-webcam-facing
+mark=${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-camsvc-starting
+on() { systemctl is-active -q vegas-webcam || [ -e "$mark" ]; }
+facing=$(cat "$f" 2>/dev/null)
+if on; then
+    case "$facing" in
+        back|main|rear) state=main ;;
+        wide)           state=wide ;;
+        *)              state=front ;;
+    esac
+else
+    state=off
+fi
+case "$1" in
+  is-on) [ "$state" != off ] && echo true || echo false; exit 0 ;;
+  label)
+    case "$state" in
+      front) echo "󰄀  Camera Front" ;;
+      main)  echo "󰄀  Camera Main" ;;
+      wide)  echo "󰄀  Camera Wide" ;;
+      *)     echo "󰄀  Camera Off" ;;
+    esac
+    exit 0 ;;
+esac
+K=$(uname -r)
+case "$state" in
+  off)
+    echo front > "$f"
+    : > "$mark"
+    notify-send -t 4000 "Camera" "Starting front camera…" 2>/dev/null
+    if sudo -n /usr/local/sbin/vegas-camsvc on >/dev/null 2>&1; then
+      notify-send -t 3000 "Camera" "Front camera on: programs can use “Phone camera”" 2>/dev/null
+    else
+      notify-send "Camera" "Could not start the camera" 2>/dev/null
+    fi
+    rm -f "$mark" ;;
+  front)
+    echo back > "$f"
+    case "$K" in 6.*|7.*)
+      : > "$mark"
+      sudo -n /usr/local/sbin/vegas-camsvc on >/dev/null 2>&1
+      rm -f "$mark" ;;
+    esac ;;
+  main)
+    case "$K" in
+      6.*|7.*)
+        echo wide > "$f"
+        : > "$mark"
+        sudo -n /usr/local/sbin/vegas-camsvc on >/dev/null 2>&1
+        rm -f "$mark" ;;
+      *)
+        rm -f "$mark"
+        sudo -n /usr/local/sbin/vegas-camsvc off >/dev/null 2>&1
+        echo front > "$f" ;;
+    esac ;;
+  wide)
+    rm -f "$mark"
+    sudo -n /usr/local/sbin/vegas-camsvc off >/dev/null 2>&1
+    echo front > "$f" ;;
+esac

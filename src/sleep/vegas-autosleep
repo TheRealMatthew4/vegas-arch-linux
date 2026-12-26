@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """vegas-autosleep: suspend the phone once the screen has been off for two minutes.
 
-It stays awake while charging, while audio is playing or being recorded, when the Auto Sleep
+It stays awake around alarms of the Clocks app (vegas-sleep wakes the phone for them), while charging, while audio is playing or being recorded, while the torch is on, when the Auto Sleep
 switch in Quick Settings is off, or while /run/vegas-nosleep exists (for work over SSH).
 VEGAS_SLEEP_DELAY (seconds) and VEGAS_SLEEP_ALARM (wake again after, for testing) override.
 """
@@ -37,6 +37,18 @@ def audio_active():
     return False
 
 
+def alarm_near():
+    """True shortly before an alarm, and after one for as long as it may ring or be snoozed."""
+    cmd = "/usr/local/sbin/vegas-next-alarm"
+    try:
+        left = subprocess.run([cmd], capture_output=True, text=True, timeout=15).stdout.strip()
+        if left and int(left) < 180:
+            return True
+        return subprocess.run([cmd, "--recent"], timeout=15).returncode == 0
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
 def reason_to_stay_awake():
     if os.path.exists(OFF_FLAG):
         return "switched off"
@@ -46,8 +58,12 @@ def reason_to_stay_awake():
         return "screen on"
     if read("/sys/class/power_supply/battery/status") != "Discharging":
         return "charging"
+    if read("/sys/class/leds/white:torch/brightness") not in ("", "0"):
+        return "torch on"    # sleep would put the light out
     if audio_active():
         return "audio"
+    if alarm_near():
+        return "alarm"
     return None
 
 

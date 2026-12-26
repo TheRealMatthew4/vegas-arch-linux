@@ -101,6 +101,32 @@ class Device:
         self.emit((EV_KEY, code, int(down)))
 
 
+class XKeys:
+    """Arrow keys for the game. Under Panfrost labwc never gives the Xwayland game keyboard focus, so
+    keys from the virtual keyboard are lost: a helper running as the desktop user sends each key event
+    straight to the X server (one event per finger event, nothing repeats). Falls back to the virtual
+    keyboard if the helper is not running."""
+
+    HELPER = ["runuser", "-u", "alarm", "--", "env", "DISPLAY=:0", "/usr/local/bin/vegas-xkey-helper"]
+
+    def __init__(self, fallback):
+        self.fallback, self.proc = fallback, None
+
+    def key(self, code, down):
+        if self.proc is None or self.proc.poll() is not None:
+            self.proc = subprocess.Popen(self.HELPER, stdin=subprocess.PIPE, text=True, bufsize=1)
+        try:
+            self.proc.stdin.write(f"{code} {int(down)}\n")
+            self.proc.stdin.flush()
+        except (OSError, ValueError):
+            self.fallback.key(code, down)
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.stdin.close()
+            self.proc.wait(timeout=2)
+
+
 class Touchscreen:
     """Reads the real touchscreen and keeps the current contacts: {slot: (tracking id, x, y)}."""
 
@@ -308,9 +334,15 @@ class Focus:
     def hdos(self):
         if not self.watcher:
             return False
-        return any(2 in h["states"] and 1 not in h["states"]
-                   and (h.get("app_id", "").lower().startswith("hdos") or h.get("title", "").startswith("HDOS"))
-                   for h in self.watcher.handles.values())
+        def is_hdos(h):
+            return h.get("app_id", "").lower().startswith("hdos") or h.get("title", "").startswith("HDOS")
+        hs = list(self.watcher.handles.values())
+        if any(2 in h["states"] and 1 not in h["states"] and is_hdos(h) for h in hs):
+            return True
+        # Under Panfrost labwc never marks the Xwayland HDOS window as activated: count it as focused
+        # when it is open, not minimized, and no other window is the active one.
+        return (any(1 not in h["states"] and is_hdos(h) for h in hs)
+                and not any(2 in h["states"] and not is_hdos(h) for h in hs))
 
     @property
     def transform(self):
@@ -412,7 +444,7 @@ def main():
         compositor_sees_real(screen.path, True)
         return
 
-    keys = Device("vegas-hdos-keys", keys=(KEY_UP, KEY_LEFT, KEY_RIGHT, KEY_DOWN))
+    keys = XKeys(Device("vegas-hdos-keys", keys=(KEY_UP, KEY_LEFT, KEY_RIGHT, KEY_DOWN)))
     # REL_X/Y and a button make it a mouse to the compositor; only the wheel is ever sent
     wheel = Device("vegas-hdos-wheel", keys=(BTN_LEFT,), rels=(REL_X, REL_Y, REL_WHEEL))
     virtual = Device("vegas-touch-proxy", keys=(BTN_TOUCH,), axes=screen.axes, direct=True)

@@ -1,0 +1,13 @@
+#!/bin/sh
+# the only privileged entry point for the desktop user: vegas-cell-ctl on | off | apn NAME
+# mobile data is off after every restart until it is switched on again.
+case "${1:-}" in
+    on)  exec systemctl start --no-block vegas-cell.service ;;
+    off) exec systemctl disable --now --no-block vegas-cell.service ;;
+    apn) name="${2-}"
+         [ "${#name}" -le 63 ] || { echo "APN too long" >&2; exit 2; }
+         case "$name" in *[!A-Za-z0-9._-]*) echo "APN: letters, digits, dot, dash only" >&2; exit 2 ;; esac
+         printf '%s\n' "$name" > /etc/vegas-phone/apn && chmod 644 /etc/vegas-phone/apn
+         exec systemctl try-restart --no-block vegas-cell.service ;;
+    *)   echo "usage: vegas-cell-ctl on|off|apn NAME" >&2; exit 2 ;;
+esac

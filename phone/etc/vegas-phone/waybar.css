@@ -1,0 +1,123 @@
+* {
+  font-family: "Noto Sans", "Symbols Nerd Font", sans-serif;
+  font-size: 14px;
+  font-weight: 600;
+  border: none;
+  border-radius: 0;
+  min-height: 0;
+}
+
+window#waybar {
+  background-color: rgba(13, 17, 25, 0.92);
+  color: #eef2f8;
+}
+
+#clock {
+  padding: 0 14px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #ffffff;
+}
+
+#network, #bluetooth, #wireplumber, #custom-battery, #custom-quicksettings {
+  padding: 2px 10px;
+  margin: 4px 2px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.06);
+  color: #e6edf7;
+}
+
+#custom-battery.charging { color: #7ee787; }
+#custom-battery.warning  { color: #f2cc60; }
+#custom-battery.critical { color: #ff7b72; }
+
+#custom-quicksettings {
+  margin-right: 8px;
+  padding: 2px 12px;
+  background-color: rgba(88, 166, 255, 0.22);
+  color: #8cc4ff;
+  font-size: 16px;
+}
+
+#custom-apps, #custom-home, #custom-keyboard, #custom-close {
+  font-size: 22px;
+  padding: 4px 22px;
+  margin: 6px 4px;
+  border-radius: 16px;
+  background-color: rgba(255, 255, 255, 0.08);
+  color: #f0f4fc;
+}
+
+#custom-apps {
+  margin-left: 10px;
+  background-color: rgba(88, 166, 255, 0.22);
+  color: #93c9ff;
+}
+
+#custom-close {
+  margin-right: 10px;
+  background-color: rgba(255, 100, 100, 0.18);
+  color: #ff9a9a;
+}
+
+#taskbar button {
+  padding: 4px 10px;
+  margin: 6px 3px;
+  border-radius: 14px;
+  background-color: rgba(255, 255, 255, 0.06);
+}
+
+#taskbar button.active {
+  background-color: rgba(88, 166, 255, 0.30);
+  border-bottom: 2px solid #58a6ff;
+}
+
+#custom-osk {
+  padding: 2px 10px;
+  margin: 4px 2px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.10);
+  color: #e6edf7;
+  font-size: 16px;
+}
+
+/* camera hole: nothing may be drawn here. Left and right modules must each
+   stay narrower than (540 - 60) / 2 = 240px. */
+#custom-notch { min-width: 60px; margin: 0; padding: 0; background: transparent; }
+
+/* mobile data signal (right of the clock; hidden while mobile data is off) */
+#custom-cell { padding: 2px 8px; margin: 4px 2px; border-radius: 12px; background-color: rgba(255, 255, 255, 0.06); color: #e6edf7; }
+#custom-cell.weak { color: #f2cc60; }
+#custom-cell.connecting { color: #8b949e; }
+#custom-cell.error { color: #ff7b72; }
+
+/* App switcher button: the open-window count inside a rounded square, like Android's */
+#custom-switcher {
+  min-width: 22px;
+  padding: 0 9px;
+  margin: 12px 4px;
+  border: 2px solid #f0f4fc;
+  border-radius: 10px;
+  font-size: 17px;
+  font-weight: 700;
+  color: #f0f4fc;
+}
+#custom-switcher.none { border-color: rgba(240, 244, 252, 0.45); color: rgba(240, 244, 252, 0.55); }
+
+/* the two most recent apps, either side of the switcher button */
+#image.recent1, #image.recent2 { margin: 0 6px; }
+
+/* performance mode dot: bar colour Normal, green Saver, yellow Turbo, red Ultra (replaced the top-bar keyboard button; keyboard stays in the bottom bar) */
+#custom-perf {
+  padding: 2px 10px;
+  margin: 4px 8px 4px 2px;
+  border-radius: 12px;
+  background-color: rgba(255, 255, 255, 0.06);
+  color: #e6edf7;
+  font-size: 16px;
+}
+#custom-perf.turbo { color: #d29922; }
+#custom-perf.ultra { color: #da3633; }
+#custom-perf.saver { color: #2ea043; }
+
+#custom-phonebadge.new { padding: 2px 10px; margin: 4px 2px; border-radius: 12px; background: rgba(47,129,247,0.35); color: #fff; }

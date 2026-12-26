@@ -1,0 +1,14 @@
+[Unit]
+Description=Mobile data over the eSIM
+# started by the Mobile data switch only; deliberately not enabled at boot
+After=vegas-android-mount.service systemd-resolved.service
+Wants=vegas-android-mount.service
+
+[Service]
+ExecStart=/usr/local/sbin/vegas-cell run
+ExecStopPost=/usr/local/sbin/vegas-cell down
+Restart=on-failure
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target

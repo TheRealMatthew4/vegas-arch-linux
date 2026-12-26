@@ -1,0 +1,11 @@
+[Unit]
+Description=Bluetooth bridge for MediaTek stpbt (hci0 via hci_vhci)
+After=vegas-wifi.service
+Requires=vegas-wifi.service
+Before=bluetooth.service
+[Service]
+ExecStart=/usr/local/sbin/vegas-bt-start
+Restart=on-failure
+RestartSec=5
+[Install]
+WantedBy=multi-user.target

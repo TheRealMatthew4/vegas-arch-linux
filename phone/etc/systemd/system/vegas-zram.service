@@ -1,0 +1,11 @@
+[Unit]
+Description=Configure 4GB zram swap
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'zramctl /dev/zram0 --algorithm lz4 --size 4G && mkswap /dev/zram0 && swapon -p 100 /dev/zram0'
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,1614 @@
+#!/usr/bin/python3
+"""vegas-phoned: modem, calls and call audio for the vegas phone. Talks JSON lines on /run/vegas-phone.sock.
+
+Commands: on, off, dial {number}, answer, hangup, mute {on}, speaker {on}, volume {step}, dtmf {key},
+sms {number, text},
+contact_save {id?, name, number}, contact_delete {id},
+voicemail, read {number}, seen_calls, data {on}, airplane {on},
+hold, swap, merge, answer_end, reject (a waiting call), hangup. Also sends {"contacts": [...]}, {"messages": [...]} to all clients. Every state change is sent to all clients.
+"""
+import array, base64, calendar, glob, grp, json, math, mmap, os, re, select, socket, struct, subprocess, sys, threading, time, wave
+sys.path.insert(0, "/usr/local/lib/vegas-phone")
+import mms
+
+SOCK = "/run/vegas-phone.sock"
+PRIV = "/etc/vegas-phone/private"          # this phone's own captured modem setup, never shared
+
+def log(*a):
+    print(*a, flush=True)
+
+class AT:
+    def __init__(self):
+        self.fd = None
+        self.lock = threading.RLock()
+        self.watch = lambda text: None          # sees everything the modem says
+        self.refused = False
+
+    def open(self):
+        if self.fd is None:
+            self.fd = os.open("/dev/ttyC0", os.O_RDWR | os.O_NONBLOCK)
+
+    def close(self):
+        with self.lock:
+            if self.fd is not None:
+                os.close(self.fd)
+                self.fd = None
+
+    def until(self, pattern, wait):
+        buf, end = b"", time.time() + wait
+        while time.time() < end:
+            if select.select([self.fd], [], [], 0.1)[0]:
+                buf += os.read(self.fd, 4096)
+                if re.search(pattern, buf):
+                    break
+        return buf.decode("latin1")
+
+    def send_pdu(self, length, pdu):
+        """One SMS PDU; returns the modem's reference number for it, or None."""
+        with self.lock:
+            self.cmd("AT+CMGF=0")
+            os.write(self.fd, ("AT+CMGS=%d\r" % length).encode())
+            if "> " not in self.until(rb"> |ERROR", 10):
+                os.write(self.fd, b"\x1b")
+                return None
+            os.write(self.fd, pdu.encode() + b"\x1a")
+            r = self.until(rb"\+CMGS:[^\n]*\n|ERROR[^\n]*\n", 90)
+            self.watch(r)
+            m = re.search(r"\+CMGS:\s*(\d+)", r)
+            if not m:
+                log("sms:", r.strip()[-60:])
+            self.refused = not m and "ERROR" in r        # a clear no: safe to send again
+            return int(m.group(1)) if m else None
+
+    def cmd(self, c, wait=8):
+        """Send one command, return the reply lines (URCs included)."""
+        with self.lock:
+            self.open()
+            old = b""
+            while select.select([self.fd], [], [], 0)[0]:
+                chunk = os.read(self.fd, 4096)
+                if not chunk:
+                    break
+                old += chunk
+            self.watch(old.decode("latin1"))
+            for l in old.decode("latin1").split("\n"):
+                if l.strip() and "EDMFAPP" not in l:
+                    log("urc:", re.sub(r"\d{7,}", "<n>", l.strip())[:200])
+            os.write(self.fd, (c + "\r").encode())
+            buf, end = b"", time.time() + wait
+            while time.time() < end:
+                if select.select([self.fd], [], [], 0.1)[0]:
+                    buf += os.read(self.fd, 4096)
+                    if re.search(rb"(^|\n)(OK|ERROR|\+CM[ES] ERROR[^\r]*|NO CARRIER)\r", buf):
+                        break
+            self.watch(buf.decode("latin1"))
+            return [l.strip() for l in buf.decode("latin1").split("\n") if l.strip()]
+
+class Audio:
+    """Call audio: modem speech engine, then modem -> speaker and microphone -> modem."""
+    CTL = ["UL1_CH1 ADDA_UL_CH1", "UL1_CH2 ADDA_UL_CH2", "ADDA_DL_CH1 DL1_CH1", "ADDA_DL_CH2 DL1_CH2",
+           "I2S3_CH1 DL1_CH1", "I2S3_CH2 DL1_CH2"]
+
+    AMPS = ["Earpiece", "Left", "Right"]
+    LEVELS = [192, 144, 96, 48, 0]                      # volume 1..5
+
+    def __init__(self):
+        self.speaker = False
+        self.phones = self.headmic = False
+        self.level = 4
+        self.saved = None
+        self.thread = None
+        self.stop = threading.Event()
+        self.muted = False
+        self.waiting = False
+        self.regs = None
+
+    def rd(self, o):
+        return struct.unpack_from("<I", self.regs, o)[0]
+
+    def wr(self, o, v):
+        self.regs[o:o + 4] = struct.pack("<I", v)
+
+    def amix(self, name, val):
+        subprocess.run(["amixer", "-q", "-c0", "cset", "name=" + name, val], check=False)
+
+    def jack(self, name):
+        r = subprocess.run(["amixer", "-c0", "cget", "iface=CARD,name=" + name], capture_output=True, text=True)
+        return ": values=on" in r.stdout
+
+    def plug(self):
+        """Follow the headphone jack during a call."""
+        phones = self.jack("Headphones Jack")
+        mic = phones and self.jack("Headset Mic Jack")
+        if (phones, mic) == (self.phones, self.headmic):
+            return
+        self.phones, self.headmic = phones, mic
+        for side in ("HPL", "HPR"):
+            self.amix(side + " Mux", "Audio Playback" if phones else "Open")
+        self.amix("PGA_L_Mux", "AIN1" if mic else "AIN0")
+        self.amps()
+
+    def amps(self):
+        att = str(self.LEVELS[self.level - 1])
+        if self.phones and not self.speaker:
+            self.amix("Headset Volume", "%d,%d" % ((self.level + 3,) * 2))
+            for side in ("Earpiece", "Left", "Right"):
+                self.amix(side + " PCM Playback Volume", "1023" if side == "Earpiece" else "720")
+            return
+        # By ear: "Left" is the earpiece above the camera (it is also the upper loudspeaker), "Right" is by the
+        # charge port. The amplifier named "Earpiece" only hisses, so it stays off.
+        self.amix("Earpiece PCM Playback Volume", "1023")
+        self.amix("Left PCM Playback Volume", att)
+        self.amix("Right PCM Playback Volume", att if self.speaker else "720")
+
+    def save_amps(self):
+        self.saved = {}
+        for a in self.AMPS:
+            r = subprocess.run(["amixer", "-c0", "cget", "name=%s PCM Playback Volume" % a],
+                               capture_output=True, text=True)
+            m = re.search(r": values=(\d+)", r.stdout)
+            self.saved[a] = m.group(1) if m else "0"
+
+    def mic(self):
+        for o in (0x460, 0x464):                       # AFE_CONN17/18 bit 3: microphone -> modem
+            v = self.rd(o)
+            self.wr(o, v & ~(1 << 3) if self.muted else v | (1 << 3))
+
+    def start(self):
+        if self.thread:
+            return
+        self.stop.clear()
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def end(self):
+        if not self.thread:
+            return
+        self.stop.set()
+        self.thread.join(10)
+        self.thread = None
+        self.muted = False
+
+    def run(self):
+        if self.regs is None:
+            self.regs = mmap.mmap(os.open("/dev/mem", os.O_RDWR | os.O_SYNC), 0x2000, offset=0x11050000)
+        sph = os.open("/dev/ccci_aud", os.O_RDWR | os.O_NONBLOCK)
+
+        def drain(sec):
+            end = time.time() + sec
+            while time.time() < end:
+                if select.select([sph], [], [], 0.05)[0]:
+                    os.read(sph, 3456)
+
+        rec = play = None
+        try:
+            on = open(PRIV + "/sph-on.hex").read().split()
+            os.write(sph, bytes.fromhex(on[0])); drain(0.3)
+            os.write(sph, bytes.fromhex(on[1])); drain(0.3)
+            self.save_amps()
+            self.phones = self.headmic = False
+            self.amps()
+            for c in self.CTL:
+                self.amix(c, "on")
+            fmt = ["-q", "-f", "S16_LE", "-r", "32000", "-c", "2", "-t", "raw",
+                   "--period-time=20000", "--buffer-time=200000"]
+            rec = subprocess.Popen(["arecord", "-D", "hw:0,3"] + fmt, stdout=subprocess.PIPE)
+            out_cmd = ["aplay", "-D", "plughw:0,0"] + fmt
+            # the desktop's sound system can be holding the speaker: then play through it instead
+            shared = ["runuser", "-u", "alarm", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000", "pacat", "--playback",
+                      "--raw", "--rate=32000", "--channels=2", "--format=s16le", "--latency-msec=60"]
+            play = subprocess.Popen(out_cmd, stdin=subprocess.PIPE)
+            start, routed, looked = time.time(), False, 0
+            heard = peak = frames = 0
+            while not self.stop.is_set():
+                b = rec.stdout.read(2560)
+                if not b:
+                    log("audio: recorder stopped")
+                    break
+                if not routed and time.time() - start > 0.5:
+                    self.wr(0x470, 1 << 14); self.wr(0x474, 1 << 14)   # UL1 <- modem only
+                    self.mic()
+                    self.wr(0x53c, 0x57)                               # PCM2 on, 32 kHz
+                    routed = True
+                if time.time() - looked > 1:
+                    looked = time.time()
+                    self.plug()
+                out = b if routed else bytes(len(b))
+                if routed:
+                    top = max((abs(v) for v in array.array("h", b[:len(b) & ~1])), default=0)
+                    peak, frames, heard = max(peak, top), frames + 1, heard + (top > 500)
+                if self.waiting and time.time() % 4 < 0.25:        # call waiting: a short beep in the ear
+                    a = array.array("h", out)
+                    for i in range(0, len(a), 2):
+                        v = int(5000 * math.sin(2 * math.pi * 440 * i / 64000))
+                        a[i] = max(-32768, min(32767, a[i] + v))
+                        a[i + 1] = max(-32768, min(32767, a[i + 1] + v))
+                    out = a.tobytes()
+                if play.poll() is not None:                        # speaker busy: go through the sound system
+                    try:
+                        play.stdin.close()
+                    except OSError:
+                        pass
+                    out_cmd = shared
+                    play = subprocess.Popen(out_cmd, stdin=subprocess.PIPE)
+                try:
+                    play.stdin.write(out)
+                    play.stdin.flush()
+                except BrokenPipeError:
+                    time.sleep(0.1)
+                while select.select([sph], [], [], 0)[0]:
+                    os.read(sph, 3456)
+            log("audio: from network %.1f s, sound in %.1f s of it, peak %d, via %s"
+                % (frames * 0.02, heard * 0.02, peak, os.path.basename(play.args[0] if play.args[0] != "runuser" else "pacat")))
+        except OSError as e:
+            log("audio:", e)
+        finally:
+            self.wr(0x53c, 0x56)
+            for o in (0x460, 0x464):
+                self.wr(o, self.rd(o) & ~(1 << 3))
+            self.wr(0x470, 0); self.wr(0x474, 0)
+            os.write(sph, struct.pack("<IHHII", 0xffffffff, 0, 0x2f21, 5, 0)); drain(0.5)
+            if play and play.stdin:
+                try:
+                    play.stdin.close()
+                except OSError:
+                    pass
+            for p in (rec, play):
+                if p:
+                    p.terminate()
+                    try:
+                        p.wait(2)
+                    except subprocess.TimeoutExpired:
+                        p.kill(); p.wait()
+            os.close(sph)
+            for c in self.CTL[:2]:
+                self.amix(c, "off")
+            if self.phones:
+                for side in ("HPL", "HPR"):
+                    self.amix(side + " Mux", "Open")
+                self.amix("PGA_L_Mux", "AIN0")
+            self.phones = self.headmic = False
+            for a, v in (self.saved or {}).items():
+                self.amix(a + " PCM Playback Volume", v)
+            self.speaker = False
+
+RING = "/run/vegas-phone-ring.wav"
+USER_ENV = ["XDG_RUNTIME_DIR=/run/user/1000", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"]
+
+def make_ring():
+    """Our own ringtone: three rising notes, then a pause."""
+    out = array.array("h")
+    for freq, dur in ((659, .18), (831, .18), (988, .36), (0, .9)):
+        n = int(48000 * dur)
+        for i in range(n):
+            env = min(1.0, i / 480, (n - i) / 2400)
+            v = int(9000 * env * math.sin(2 * math.pi * freq * i / 48000)) if freq else 0
+            out.extend((v, v))
+    with wave.open(RING, "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); w.writeframes(out.tobytes())
+
+def muted():
+    r = subprocess.run(["runuser", "-u", "alarm", "--", "env"] + USER_ENV +
+                       ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture_output=True, text=True)
+    return "MUTED" in r.stdout
+
+class Ringer:
+    """Ringtone and vibration while a call is coming in; also wakes the screen and opens the app."""
+    def __init__(self):
+        self.stop = threading.Event()
+        self.thread = None
+
+    def start(self):
+        if not self.thread:
+            self.stop.clear()
+            self.thread = threading.Thread(target=self.run, daemon=True)
+            self.thread.start()
+
+    def end(self):
+        if self.thread:
+            self.stop.set()
+            self.thread.join(5)
+            self.thread = None
+
+    def run(self):
+        try:
+            with open("/run/vegas-screen/ctl", "w") as f:
+                f.write("on\n")
+        except OSError as e:
+            log("ring: screen", e)
+        wl = sorted(n for n in os.listdir("/run/user/1000") if re.fullmatch(r"wayland-\d+", n))
+        if wl:
+            subprocess.run(["runuser", "-u", "alarm", "--", "env"] + USER_ENV +
+                           ["systemd-run", "--user", "--collect", "-q", "--setenv=WAYLAND_DISPLAY=" + wl[0],
+                            "/usr/local/bin/vegas-gpu",
+                            "dialer", "/usr/local/bin/vegas-dialer"], check=False)
+        quiet = muted()
+        p = prefs()
+        # through the desktop's sound system: it holds the speaker, so playing around it can fail silently
+        tone = RING
+        if p["ringtone"].startswith("/home/alarm/") and os.path.isfile(p["ringtone"]):
+            tone = p["ringtone"]
+        tone = ["runuser", "-u", "alarm", "--", "env"] + USER_ENV + ["timeout", "25", "pw-play", tone]
+        play = None
+        while not self.stop.is_set():
+            if p["vibrate_calls"]:
+                buzz(700)
+            if not quiet and (not play or play.poll() is not None):
+                play = subprocess.Popen(tone)
+            self.stop.wait(2.0)
+        if play:
+            play.terminate(); play.wait()
+
+STORE = "/var/lib/vegas-phone/messages.json"
+
+def unhex(s):
+    try:
+        return bytes.fromhex(s).decode("utf-16-be")
+    except ValueError:
+        return s
+
+def sent_at(header):
+    """The carrier's time on a stored text: "yy/MM/dd,hh:mm:ss+zz", zz in quarter hours."""
+    m = re.search(r'"(\d\d/\d\d/\d\d,\d\d:\d\d:\d\d)([+-]\d\d)"', header)
+    if not m:
+        return None
+    return calendar.timegm(time.strptime(m.group(1), "%y/%m/%d,%H:%M:%S")) - int(m.group(2)) * 900
+
+class Messages:
+    def __init__(self):
+        os.makedirs(os.path.dirname(STORE), mode=0o700, exist_ok=True)
+        self.lock = threading.Lock()
+        try:
+            with open(STORE) as f:
+                self.all = json.load(f)
+        except (OSError, ValueError):
+            self.all = []
+
+    def add(self, number, text, incoming, status="", when=None, **extra):
+        with self.lock:
+            m = {"id": (self.all[-1]["id"] + 1) if self.all else 1, "number": number, "text": text,
+                 "in": incoming, "time": int(when or time.time()), "status": status}
+            m.update(extra)
+            if incoming:
+                m["read"] = False
+            self.all.append(m)
+            del self.all[:-2000]
+            self.save()
+            return m
+
+    def delete(self, ids):
+        with self.lock:
+            gone = [m for m in self.all if m["id"] in ids]
+            self.all = [m for m in self.all if m["id"] not in ids]
+            self.save()
+        used = {p for m in self.all for p in paths(m)}
+        for p in {p for m in gone for p in paths(m)} - used:
+            if p.startswith("/var/lib/vegas-mms/"):
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+    def save(self):
+        with open(STORE + ".new", "w") as f:
+            json.dump(self.all, f)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(STORE + ".new", STORE)
+
+def paths(m):
+    return m.get("images", []) + [f["path"] for f in m.get("files", [])]
+
+PREFS = {"quick_replies": True, "replies": ["OK", "Thanks", "On my way"], "send_sound": True, "notifications": True,
+         "swipe_delete": False, "captcha": True, "captcha_words": "code, verification, passcode, otp, pin",
+         "group_mms": True, "auto_retrieve": True, "roaming_retrieve": False, "delivery_reports": True,
+         # the phone app
+         "vibrate_calls": True, "ringtone": "", "keypad_tones": True, "dnd_calls": False, "vib_answer": False,
+         "vib_waiting": False, "vib_hangup": False, "vib_minute": False, "proximity": True,
+         "block_unknown": False, "block_others": False, "sort_last": False, "last_first": False,
+         "responses": ["Can't talk now. What's up?", "I'll call you right back.", "I'll call you later.",
+                       "Can't talk now. Call me later?"]}
+THREADS = "/var/lib/vegas-phone/threads.json"
+SENT = "/run/vegas-sent.wav"
+
+def prefs():
+    return dict(PREFS, **settings().get("messages", {}))
+
+def threads():
+    try:
+        with open(THREADS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+def thread_key(number, group=None):
+    def one(n):
+        d = re.sub(r"\D", "", n)
+        return d[1:] if len(d) == 11 and d.startswith("1") else d or n
+    return ",".join(sorted(one(n) for n in group)) if group else one(number)
+
+def set_threads(keys, **flags):
+    t = threads()
+    for k in keys:
+        e = dict(t.get(k, {}), **flags)
+        t[k] = {n: v for n, v in e.items() if v}
+        if not t[k]:
+            del t[k]
+    with open(THREADS + ".new", "w") as f:
+        json.dump(t, f)
+    os.replace(THREADS + ".new", THREADS)
+
+def as_user(*args, **kw):
+    return subprocess.run(["runuser", "-u", "alarm", "--", "env"] + USER_ENV + list(args), **kw)
+
+def buzz(ms):
+    subprocess.run(["/usr/local/bin/vegas-vibrate", str(ms)], check=False)
+
+def chirp():
+    """The little sound of a text leaving."""
+    if not os.path.exists(SENT):
+        with wave.open(SENT, "wb") as w:
+            w.setnchannels(1); w.setsampwidth(2); w.setframerate(44100)
+            w.writeframes(b"".join(struct.pack("<h", int(5000 * math.sin(2 * math.pi * (600 + i / 8) * i / 44100)
+                                                       * (1 - i / 5000))) for i in range(5000)))
+        os.chmod(SENT, 0o644)
+    as_user("timeout", "5", "pw-play", SENT, check=False, capture_output=True)
+
+def message_notice(phone, number, who, text, key):
+    """A text's notification, with its buttons: it waits for one to be pressed, so it has its own thread."""
+    p = prefs()
+    subprocess.run(["/usr/local/bin/vegas-vibrate", "400"], check=False)
+    acts = ["-A", "default=Open", "-A", "read=Mark as read"]
+    code = None
+    words = [w.strip() for w in p["captcha_words"].split(",") if w.strip()]
+    if p["captcha"] and any(re.search(r"(?i)\b%s\b" % re.escape(w), text) for w in words):
+        found = re.search(r"(?<![\d-])\d{4,8}(?![\d-])", text)
+        code = found and found.group(0)
+    if code:
+        acts += ["-A", "copy=Copy " + code]
+    if p["quick_replies"] and "," not in key:
+        for i, r in enumerate(p["replies"][:3]):
+            acts += ["-A", "r%d=%s" % (i, r)]
+    got = as_user("notify-send", "-a", "Messages", "-u", "critical", "-i", "mail-unread-symbolic", *acts,
+                  who, text[:160], check=False, capture_output=True, text=True).stdout.strip()
+    ids = [m["id"] for m in phone.sms.all if m["in"] and thread_key(m["number"], m.get("group")) == key]
+    if got == "default":
+        as_user("systemd-run", "--user", "--collect", "--quiet", "gtk-launch", "org.vegas.Messages", check=False, capture_output=True)
+        time.sleep(1.5)
+        as_user("gapplication", "action", "org.vegas.Messages", "open", "'%s'" % key, check=False, capture_output=True)
+    elif got == "read":
+        phone.command({"cmd": "read", "ids": ids})
+    elif got == "copy":
+        as_user("systemd-run", "--user", "--collect", "--quiet", "gtk-launch", "org.vegas.Messages", check=False, capture_output=True)
+        time.sleep(1.5)
+        as_user("gapplication", "action", "org.vegas.Messages", "copy", "'%s'" % code, check=False, capture_output=True)
+    elif got[:1] == "r" and got[1:].isdigit():
+        phone.command({"cmd": "read", "ids": ids})
+        phone.command({"cmd": "sms", "number": number, "text": p["replies"][int(got[1:])]})
+
+def notify(title, text, app="Messages"):
+    """A notification that stays in the notification shade until it is dismissed."""
+    subprocess.run(["/usr/local/bin/vegas-vibrate", "400"], check=False)
+    icon = "mail-unread-symbolic" if app == "Messages" else "call-missed-symbolic"
+    subprocess.run(["runuser", "-u", "alarm", "--", "env"] + USER_ENV +
+                   ["notify-send", "-a", app, "-u", "critical", "-i", icon, title, text[:120]], check=False)
+
+CALLS = "/var/lib/vegas-phone/calls.json"
+
+class History:
+    """One entry per finished call: number, way (out, in, missed), start, length."""
+    def __init__(self):
+        try:
+            with open(CALLS) as f:
+                self.all = json.load(f)
+        except (OSError, ValueError):
+            self.all = []
+        self.now = {}
+
+    def seen(self, cid, number, incoming, active):
+        c = self.now.setdefault(cid, {"number": number, "in": incoming, "time": int(time.time()), "answered": 0})
+        c["number"] = number or c["number"]
+        if active and not c["answered"]:
+            c["answered"] = time.time()
+
+    def finish(self, present=()):
+        """Record the calls that are no longer there; returns their entries."""
+        done = []
+        for cid in [k for k in self.now if k not in present]:
+            c = self.now.pop(cid)
+            way = ("in" if c["answered"] else "missed") if c["in"] else "out"
+            length = int(time.time() - c["answered"]) if c["answered"] else 0
+            done.append({"number": c["number"], "way": way, "time": c["time"], "length": length,
+                         "new": way == "missed"})
+        if done:
+            self.all += done
+            del self.all[:-200]
+            self.write()
+        return done
+
+    def write(self):
+        os.makedirs(os.path.dirname(CALLS), mode=0o700, exist_ok=True)
+        with open(CALLS + ".new", "w") as f:
+            json.dump(self.all, f)
+        os.replace(CALLS + ".new", CALLS)
+
+NOSLEEP = "/run/vegas-nosleep"
+
+CONTACTS = "/var/lib/vegas-phone/contacts.json"
+
+def tail(number):
+    return re.sub(r"\D", "", number)[-10:]
+
+class Contacts:
+    def __init__(self):
+        try:
+            with open(CONTACTS) as f:
+                self.all = json.load(f)
+        except (OSError, ValueError):
+            self.all = []
+
+    def name(self, number):
+        t = tail(number)
+        return next((c["name"] for c in self.all if t and tail(c["number"]) == t), "")
+
+    def save(self, cid, name, number):
+        name, number = " ".join(str(name).split())[:60], re.sub(r"[^0-9+*#]", "", str(number))[:24]
+        if not name or not number:
+            return False
+        old = next((c for c in self.all if c["id"] == cid), None)
+        if old:
+            old.update(name=name, number=number)
+        else:
+            self.all.append({"id": max([c["id"] for c in self.all], default=0) + 1, "name": name, "number": number})
+        self.write()
+        return True
+
+    def delete(self, cid):
+        self.all = [c for c in self.all if c["id"] != cid]
+        self.write()
+
+    def write(self):
+        os.makedirs(os.path.dirname(CONTACTS), mode=0o700, exist_ok=True)
+        with open(CONTACTS + ".new", "w") as f:
+            json.dump(self.all, f)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(CONTACTS + ".new", CONTACTS)
+
+BLANKED = "/run/vegas-proximity"          # tells the lock screen not to lock when we blank
+
+class Proximity:
+    def __init__(self, phone):
+        self.phone = phone
+        self.path = None
+        for d in glob.glob("/sys/bus/iio/devices/iio:device*"):
+            if os.path.exists(d + "/in_proximity_raw"):
+                self.path = d + "/in_proximity_raw"
+        self.base = None
+        self.near = False
+
+    def screen(self, on):
+        try:
+            if not on:
+                open(BLANKED, "w").close()
+            with open("/run/vegas-screen/ctl", "w") as f:
+                f.write("on\n" if on else "off\n")
+            if on:
+                time.sleep(0.3)
+                os.unlink(BLANKED)
+        except OSError as e:
+            log("proximity:", e)
+
+    def run(self):
+        top = 0
+        while True:
+            time.sleep(0.2)
+            s = self.phone.state
+            wanted = s["call"] in ("dialing", "active") and not s["speaker"] and not self.phone.audio.phones \
+                and prefs()["proximity"]
+            if not wanted or not self.path:
+                if self.near:
+                    self.near = False
+                    self.screen(True)
+                if s["call"] == "idle":
+                    if top:
+                        log("proximity: lowest %d highest %d" % (self.base, top))
+                    self.base, top = None, 0
+                continue
+            try:
+                with open(self.path) as f:
+                    raw = int(f.read())
+            except (OSError, ValueError):
+                continue
+            self.base = raw if self.base is None else min(self.base, raw)
+            top = max(top, raw)
+            # near: well above the lowest (nothing there) reading; far again: most of the way back
+            near = raw > self.base + (300 if self.near else 800)
+            if near != self.near:
+                self.near = near
+                log("proximity: %s (%d, lowest %d)" % ("near" if near else "far", raw, self.base))
+                self.screen(not near)
+
+SETTINGS = "/var/lib/vegas-phone/settings.json"
+
+def run(*args):
+    return subprocess.run(list(args), capture_output=True, text=True, timeout=200)
+
+def settings():
+    try:
+        with open(SETTINGS) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+def remember(**kw):
+    d = dict(settings(), **kw)
+    os.makedirs(os.path.dirname(SETTINGS), mode=0o700, exist_ok=True)
+    with open(SETTINGS + ".new", "w") as f:
+        json.dump(d, f)
+        f.flush(); os.fsync(f.fileno())
+    os.replace(SETTINGS + ".new", SETTINGS)
+
+class Data:
+    """Mobile data. The network gives IPv6 only, with its own DNS64 name servers, so names that only have
+    IPv4 addresses work too. Wi-Fi stays preferred: its route has the lower metric, and the mobile name
+    servers are used only while there is no Wi-Fi."""
+    def __init__(self, phone):
+        self.phone = phone
+        self.want = bool(settings().get("data", True))
+        self.ifc = None
+        self.dns = []
+        self.named = False
+        self.tries = 0
+        self.again = self.checked = 0
+        self.lost = 0
+        self.wake = threading.Event()
+
+    def set(self, on):
+        self.want, self.tries, self.again = on, 0, 0
+        remember(data=on)
+        self.phone.push(data=self.state())
+        self.wake.set()
+
+    def state(self):
+        if not self.want or self.phone.state["radio"] != "on":
+            return "off"
+        return "on" if self.ifc else "starting"
+
+    def alive(self):
+        return bool(self.ifc) and "scope global" in run("ip", "-6", "addr", "show", "dev", self.ifc).stdout
+
+    def passing(self):
+        """False once two checks a minute apart got nothing back: an address alone does not mean it works."""
+        if time.time() - self.checked < 60:
+            return True
+        self.checked = time.time()
+        for host in ("2001:4860:4860::8888", "2606:4700:4700::1111"):
+            if " 0 received" not in (run("ping", "-6", "-I", self.ifc, "-c2", "-W5", host).stdout or " 0 received"):
+                self.lost = 0
+                return True
+        self.lost += 1
+        log("data: no reply on", self.ifc, "(%d)" % self.lost)
+        return self.lost < 2
+
+    def servers(self):
+        for l in self.phone.at.cmd("AT+CGCONTRDP"):
+            if "fast." not in l:
+                continue
+            out = []
+            for f in re.findall(r'"((?:\d+\.){15}\d+)"', l):
+                b = bytes(int(x) for x in f.split("."))
+                if b[0] & 0xfe == 0xfc or b[0] & 0xe0 == 0x20:
+                    out.append(":".join("%x" % (b[i] << 8 | b[i + 1]) for i in range(0, 16, 2)))
+            return out[-2:]
+        return []
+
+    def up(self):
+        r = subprocess.run(["python3", "/usr/local/sbin/vegas-mipc", "frames-volte.txt", "DATA_ACT_CALL_REQ"],
+                           cwd=PRIV, capture_output=True, text=True, timeout=150)
+        m = re.search(r"8109 = ([0-9a-f]{32})", r.stdout)
+        if not m:
+            log("data: no address from the modem")
+            return
+        iid = bytes.fromhex(m.group(1))[8:]
+        local = "fe80::" + ":".join("%x" % (iid[i] << 8 | iid[i + 1]) for i in range(0, 8, 2))
+        for n in (1, 2, 0, 3):                        # the data connection shows up on one of these
+            ifc = "ccmni%d" % n
+            run("sysctl", "-qw", "net.ipv6.conf.%s.accept_ra=2" % ifc, "net.ipv6.conf.%s.addr_gen_mode=1" % ifc)
+            run("ip", "link", "set", ifc, "up")
+            run("ip", "-6", "addr", "replace", local + "/64", "dev", ifc)
+            run("ping", "-6", "-c1", "-W1", "ff02::2%" + ifc)
+            for _ in range(6):
+                time.sleep(1)
+                if "scope global" in run("ip", "-6", "addr", "show", "dev", ifc).stdout:
+                    break
+            # old connections can leave an address behind, so only a reply counts
+            if " 0 received" not in (run("ping", "-6", "-I", ifc, "-c3", "-W3", "2001:4860:4860::8888").stdout or " 0 received"):
+                run("ip", "link", "set", ifc, "mtu", "1400")
+                self.ifc, self.dns, self.named = ifc, self.servers(), False
+                log("data: up on", ifc)
+                return
+            run("ip", "link", "set", ifc, "down")
+        log("data: no interface got a reply")
+
+    def down(self):
+        if self.ifc:
+            run("resolvectl", "revert", self.ifc)
+            run("ip", "link", "set", self.ifc, "down")
+            self.ifc, self.named = None, False
+
+    def names(self):
+        wifi = "default" in run("ip", "route", "show", "default", "dev", "wlan0").stdout
+        if self.ifc and self.dns and wifi == self.named or (wifi is False and not self.named and self.dns):
+            if wifi:
+                run("resolvectl", "revert", self.ifc)
+            else:
+                run("resolvectl", "dns", self.ifc, *self.dns)
+                run("resolvectl", "domain", self.ifc, "~.")
+            self.named = not wifi
+
+    def run(self):
+        while True:
+            self.wake.wait(10)
+            self.wake.clear()
+            try:
+                if self.phone.state["radio"] != "on" or not self.want:
+                    self.down()
+                    self.tries = 0
+                elif self.phone.state["call"] == "idle":
+                    if self.ifc and not (self.alive() and self.passing()):
+                        log("data: lost, connecting again")
+                        self.down()
+                        self.tries, self.again, self.lost = 0, 0, 0
+                    if not self.ifc and (self.tries < 5 or time.time() > self.again):
+                        self.tries += 1
+                        self.again = time.time() + 120            # after five quick tries, every two minutes
+                        self.up()
+                    elif self.ifc:
+                        self.tries = 0
+                        self.names()
+                self.phone.push(data=self.state())
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log("data:", e)
+
+MEDIA = "/var/lib/vegas-mms"
+QUEUE = "/var/lib/vegas-phone/queue.json"
+
+class Mail:
+    """Message parts waiting for the rest, and picture messages waiting to be downloaded."""
+    def __init__(self, phone):
+        self.phone = phone
+        self.lock = threading.RLock()
+        self.wake = threading.Event()
+        self.server = 0
+        try:
+            with open(QUEUE) as f:
+                self.q = json.load(f)
+        except (OSError, ValueError):
+            self.q = {"parts": {}, "mms": []}
+
+    def save(self):
+        with open(QUEUE + ".new", "w") as f:
+            json.dump(self.q, f)
+            f.flush(); os.fsync(f.fileno())
+        os.replace(QUEUE + ".new", QUEUE)
+
+    def part(self, m):
+        body = m["data"].hex() if m["data"] is not None else m["text"]
+        if not m["part"]:
+            return self.whole(m["number"], m["time"], m["port"], [body])
+        ref, seq, total = m["part"]
+        key = "%s/%d/%d" % (m["number"], ref, total)
+        with self.lock:
+            e = self.q["parts"].setdefault(key, {"number": m["number"], "time": m["time"], "port": m["port"],
+                                                 "total": total, "got": {}, "since": time.time()})
+            e["got"][str(seq)] = body
+            e["port"] = e["port"] or m["port"]
+            self.save()
+        if len(e["got"]) >= total:
+            self.finish(key)
+
+    def finish(self, key):
+        with self.lock:
+            e = self.q["parts"].pop(key)
+            self.save()
+        self.whole(e["number"], e["time"], e["port"], [v for _, v in sorted(e["got"].items(), key=lambda kv: int(kv[0]))])
+
+    def stale(self):
+        """A part that never came: show what there is after a day."""
+        for key in [k for k, e in self.q["parts"].items() if time.time() - e["since"] > 86400]:
+            self.finish(key)
+
+    def whole(self, number, when, port, bodies):
+        if port == 2948:                                     # WAP push: a picture or group message is waiting
+            n = mms.notification(bytes.fromhex("".join(bodies)))
+            if n:
+                item = {"url": n["location"], "tid": n.get("tid", ""), "time": when,
+                        "from": n.get("from") or number, "tries": 0, "next": 0}
+                p = prefs()
+                if p["auto_retrieve"] and (p["roaming_retrieve"] or not self.phone.roaming()):
+                    self.queue(item)
+                elif not any(m.get("download", {}).get("url") == item["url"] for m in self.phone.sms.all):
+                    self.phone.arrived(item["from"], "New MMS message to download", when, download=item)
+            return
+        if port is None:
+            self.phone.arrived(number, "".join(bodies), when)
+
+    def queue(self, item):
+        with self.lock:
+            if not any(x["url"] == item["url"] for x in self.q["mms"]):
+                self.q["mms"].append(item)
+                self.save()
+        self.wake.set()
+
+    def request(self, url, body=None):
+        d = self.phone.data
+        if not (d.ifc and d.dns):
+            raise OSError("mobile data is off")
+        return mms.request(url, d.ifc, d.dns, body)
+
+    def post(self, body):
+        """To the carrier's message server; remembers which address works."""
+        error = None
+        for k in (self.server, 1 - self.server):
+            try:
+                r = self.request(mms.MMSC[k], body)
+                self.server = k
+                return r
+            except (OSError, ValueError, mms.HTTPError) as e:
+                log("mms server", k, e)
+                error = e
+        raise OSError(error)
+
+    def download(self, item):
+        d = mms.decode(self.request(item["url"]))
+        if d.get("kind") != 4:
+            raise ValueError("not a message: %s" % d.get("status_text", d.get("kind")))
+        own = tail(self.phone.own_number())
+        sender = d.get("from") or item["from"]
+        members = [sender]
+        for n in d["to"] + d["cc"]:
+            if tail(n) and tail(n) != own and all(tail(n) != tail(x) for x in members):
+                members.append(n)
+        text = "\n".join(mms.text_of(x) for x in d["parts"] if x[0] == "text/plain").strip()
+        if d.get("subject"):
+            text = (d["subject"] + "\n" + text).strip()
+        images = [save_media(mime, data) for mime, _, data in d["parts"] if mime.startswith("image/")]
+        files = [{"mime": mime, "path": save_media(mime, data)} for mime, _, data in d["parts"]
+                 if mime.split("/")[0] in ("video", "audio") or mime.lower() in ("text/vcard", "text/x-vcard")]
+        extra = {"images": images, "files": files}
+        if item.get("replace"):
+            self.phone.sms.delete({item["replace"]})
+        if len(members) > 1:
+            extra["group"] = members
+        self.phone.arrived(sender, text[:4000], d.get("date") or item["time"], **extra)
+        try:
+            self.post(mms.notify_resp(item["tid"] or d.get("tid", "")))
+        except OSError as e:
+            log("mms: could not confirm:", e)
+
+    def run(self):
+        while True:
+            self.wake.wait(15)
+            self.wake.clear()
+            if not (self.phone.data.ifc and self.phone.state["call"] == "idle"):
+                continue
+            for item in [x for x in self.q["mms"] if x["next"] <= time.time()]:
+                try:
+                    self.download(item)
+                    done = True
+                except Exception as e:                      # whatever a server sends must not stop this
+                    log("mms download:", e)
+                    item["tries"] += 1
+                    item["next"] = time.time() + min(3600, 60 * 2 ** item["tries"])
+                    done = item["tries"] >= 12
+                    if done:
+                        self.phone.arrived(item["from"], "A picture message could not be downloaded", item["time"])
+                with self.lock:
+                    if done:
+                        self.q["mms"].remove(item)
+                    self.save()
+
+    def send(self, numbers, text, parts):
+        """A picture or group message."""
+        extra = {"images": [save_media(m, d) for m, d in parts if m.startswith("image/")],
+                 "files": [{"mime": m, "path": save_media(m, d)} for m, d in parts if not m.startswith("image/")]}
+        if len(numbers) > 1:
+            extra["group"] = numbers
+        entry = self.phone.sms.add(numbers[0], text, False, "Sending", **extra)
+        self.phone.send_messages()
+        try:
+            _, pdu = mms.send_req(numbers, text, parts)
+            r = mms.decode(self.post(pdu))
+            if r.get("status") != 0:                         # 0x80 (short integer 0) is Ok
+                raise OSError("refused: %s %s" % (r.get("status"), r.get("status_text", "")))
+            entry["status"] = ""
+            if prefs()["send_sound"]:
+                chirp()
+        except Exception as e:
+            log("mms send:", e)
+            entry["status"] = "Not sent: needs mobile data" if not self.phone.data.ifc else "Not sent"
+        with self.phone.sms.lock:
+            self.phone.sms.save()
+        self.phone.send_messages()
+
+def save_media(mime, data):
+    os.makedirs(MEDIA, exist_ok=True)
+    os.chown(MEDIA, 0, grp.getgrnam("alarm").gr_gid)
+    os.chmod(MEDIA, 0o750)
+    ext = mms.EXT.get(mime.lower(), "bin")
+    path = "%s/%d-%04x.%s" % (MEDIA, time.time() * 1000, int.from_bytes(os.urandom(2), "big"), ext)
+    with open(path, "wb") as f:
+        f.write(data)
+    os.chown(path, 0, grp.getgrnam("alarm").gr_gid)
+    os.chmod(path, 0o640)
+    return path
+
+class Phone:
+    def __init__(self):
+        self.at = AT()
+        self.at.watch = self.watch
+        self.reports = []                  # delivery reports waiting to be handled
+        self.ref = os.urandom(1)[0]
+        self.dnd = False                   # do-not-disturb switched on by us for this call
+        self.minute = -1
+        self.refused = set()
+        self.audio = Audio()
+        self.ringer = Ringer()
+        make_ring()
+        self.sms = Messages()
+        self.history = History()
+        self.contacts = Contacts()
+        self.own = ""
+        self.clients = []
+        self.state = {"radio": "off", "call": "idle", "number": "", "since": 0, "muted": False, "note": "",
+                      "speaker": False, "level": 4,
+                      "unread": 0, "missed": 0, "data": "off", "bars": 0, "carrier": "", "net": "",
+                      "airplane": bool(settings().get("airplane")), "voicemail": int(settings().get("voicemail", 0)),
+                      "waiting": "", "waiting_name": "", "held": "", "held_name": "", "conference": False}
+        self.busy = threading.Lock()
+        self.holding = False
+        self.data = Data(self)
+        self.mail = Mail(self)
+        self.state.update(self.counts())
+        self.badge()
+
+    def push(self, **kw):
+        new = dict(self.state, **kw)
+        for k in ("", "waiting_", "held_"):
+            who = new["number" if not k else k[:-1]]
+            new[k + "name"] = self.contacts.name(who) if who else ""
+        if new != self.state:
+            changed, self.state = self.state["radio"] != new["radio"], new
+            if changed:
+                self.top_bar()
+            self.hold_awake(new["call"] != "idle")
+            self.send_all(new)
+
+    def counts(self):
+        return {"unread": sum(1 for m in self.sms.all if m["in"] and m.get("read") is False),
+                "missed": sum(1 for c in self.history.all if c.get("new"))}
+
+    def badge(self):
+        """What the top bar shows."""
+        c = self.counts()
+        parts = (["\U000f0b0e %d" % c["missed"]] if c["missed"] else []) + (["\U000f0361 %d" % c["unread"]] if c["unread"] else [])
+        if self.state["voicemail"]:
+            parts.append("\U000f07fc")
+        try:
+            with open("/run/vegas-phone-badge.new", "w") as f:
+                json.dump({"text": "  ".join(parts), "class": "new" if parts else "none", "open":
+                           "messages" if c["unread"] and not c["missed"] else "dialer"}, f)
+            os.chmod("/run/vegas-phone-badge.new", 0o644)
+            os.replace("/run/vegas-phone-badge.new", "/run/vegas-phone-badge")
+        except OSError as e:
+            log("badge:", e)
+
+    def recount(self):
+        self.badge()
+        self.push(**self.counts())
+
+    def hold_awake(self, on):
+        try:
+            if on and not self.holding and not os.path.exists(NOSLEEP):
+                open(NOSLEEP, "w").close()
+                self.holding = True
+            elif not on and self.holding:
+                self.holding = False
+                os.unlink(NOSLEEP)
+        except OSError as e:
+            log("nosleep:", e)
+
+    def send_all(self, obj):
+        line = (json.dumps(obj) + "\n").encode()
+        for c in list(self.clients):
+            try:
+                c.sendall(line)
+            except OSError:
+                if c in self.clients:
+                    self.clients.remove(c)
+
+    def send_messages(self):
+        self.send_all({"messages": self.sms.all[-500:]})
+
+    def send_text(self, number, text):
+        """Long texts go as joined parts and show as one message."""
+        self.ref = (self.ref + 1) & 255
+        m = self.sms.add(number, text, False, "sending", refs=[], reported=[])
+        self.send_messages()
+        try:
+            for length, pdu in mms.submit(number, text, self.ref, prefs()["delivery_reports"]):
+                for wait in (5, 20, 0):
+                    self.at.refused = False
+                    mr = self.at.send_pdu(length, pdu)
+                    if mr is not None or not self.at.refused or not wait:
+                        break
+                    time.sleep(wait)
+                if mr is None:
+                    m["status"] = "not sent"
+                    break
+                m["refs"].append(mr)
+            else:
+                m["status"] = ""
+                if prefs()["send_sound"]:
+                    chirp()
+        except OSError as e:
+            log("sms:", e)
+            m["status"] = "not sent"
+        with self.sms.lock:
+            self.sms.save()
+        self.send_messages()
+
+    def watch(self, text):
+        """Delivery reports arrive on their own: "+CDS: <length>" and then the PDU."""
+        for pdu in re.findall(r"\+CDS:\s*\d+\s*\n([0-9A-Fa-f]+)", text):
+            self.reports.append(pdu)
+
+    def delivery(self):
+        while self.reports:
+            pdu = self.reports.pop(0)
+            self.at.cmd("AT+CNMA")                    # the modem stops reporting if this is not confirmed
+            try:
+                r = mms.report(pdu)
+            except (IndexError, ValueError):
+                continue
+            if not r or r["status"] == "waiting":
+                continue
+            for m in reversed(self.sms.all):
+                if not m["in"] and r["ref"] in m.get("refs", []) and tail(m["number"]) == tail(r["number"]) \
+                        and r["ref"] not in m["reported"]:
+                    m["reported"].append(r["ref"])
+                    if r["status"] == "failed":
+                        m["status"] = "not delivered"
+                    elif len(m["reported"]) == len(m["refs"]) and not m["status"]:
+                        m["status"] = "delivered"
+                    with self.sms.lock:
+                        self.sms.save()
+                    self.send_messages()
+                    break
+
+    def voicemail_waiting(self, count):
+        remember(voicemail=count)
+        self.push(voicemail=count)
+        self.badge()
+
+    def fetch(self):
+        """Move messages from the modem into our own store. Read as PDUs, so long texts are joined and
+        the notifications that announce picture messages can be understood."""
+        with self.at.lock:
+            self.at.cmd("AT+CMGF=0")
+            lines = self.at.cmd("AT+CMGL=4", 15)
+            found = []
+            for i, l in enumerate(lines):
+                m = re.match(r"\+CMGL:\s*(\d+),\s*([01]),", l)         # received ones only
+                if m and i + 1 < len(lines) and re.fullmatch(r"[0-9A-Fa-f]+", lines[i + 1]):
+                    found.append((m.group(1), lines[i + 1]))
+            for index, pdu in found:
+                try:
+                    got = mms.deliver(pdu)
+                    if got and got["voicemail"] is not None:
+                        if got["voicemail"] and not self.state["voicemail"]:
+                            notify("Voicemail", "You have a new voicemail", "Phone")
+                        self.voicemail_waiting(got["voicemail"])
+                    if got and not got["silent"]:
+                        self.mail.part(got)                  # on disk before the modem's copy goes
+                except (IndexError, ValueError, KeyError) as e:
+                    log("could not read a message:", e)
+                    with open("/var/lib/vegas-phone/unread.pdu", "a") as f:
+                        f.write(pdu + "\n")
+                self.at.cmd("AT+CMGD=%s" % index)
+        self.mail.stale()
+
+    def own_number(self):
+        if not self.own:
+            for l in self.at.cmd("AT+CNUM"):
+                r = re.match(r'\+CNUM: "[^"]*","(\+?\d+)"', l)
+                if r:
+                    self.own = r.group(1)
+        return self.own
+
+    def arrived(self, number, text, when=None, **extra):
+        key = thread_key(number, extra.get("group"))
+        flags = threads().get(key, {})
+        blocked = threads().get(thread_key(number), {}).get("blocked")
+        m = self.sms.add(number, text, True, when=when, received=int(time.time()), **extra)
+        if blocked:                                   # kept, but out of the way and silent
+            m["read"] = True
+            with self.sms.lock:
+                self.sms.save()
+            set_threads([key], archived=True)
+        elif flags.get("archived"):
+            set_threads([key], archived=False)
+        self.send_shared()
+        self.send_messages()
+        self.recount()
+        if not blocked and not flags.get("muted") and prefs()["notifications"]:
+            who = self.contacts.name(number) or number
+            threading.Thread(target=message_notice, daemon=True,
+                             args=(self, number, who + (" (group)" if extra.get("group") else ""),
+                                   text or "Picture", key)).start()
+
+    def unwanted(self, number):
+        """Blocked callers are hung up on. Not for two days after an emergency call, so they can ring back."""
+        if time.time() - settings().get("emergency", 0) < 172800:
+            return False
+        p = prefs()
+        if not number or number == "Unknown":
+            return p["block_unknown"]
+        if threads().get(thread_key(number), {}).get("blocked"):
+            return True
+        return p["block_others"] and not self.contacts.name(number)
+
+    def in_call(self, call, since):
+        """The extras around a call: quiet notifications and the vibrations asked for."""
+        p, was = prefs(), self.state["call"]
+        busy = call in ("dialing", "active")
+        if busy and p["dnd_calls"] and not self.dnd:
+            self.dnd = True
+            as_user("swaync-client", "-dn", "-sw", check=False, capture_output=True)
+        elif not busy and self.dnd and call == "idle":
+            self.dnd = False
+            as_user("swaync-client", "-df", "-sw", check=False, capture_output=True)
+        if call == "active" and was != "active" and p["vib_answer"]:
+            buzz(120)
+        if call == "idle" and was in ("active", "dialing") and p["vib_hangup"]:
+            buzz(200)
+        if call == "active" and p["vib_minute"]:
+            n = int(time.time() - since + 15) // 60          # at 45 seconds of every minute
+            if n != self.minute:
+                if self.minute >= 0 and n:
+                    buzz(80)
+                self.minute = n
+        else:
+            self.minute = -1
+
+    def shared(self):
+        return {"prefs": prefs(), "threads": threads(), "own": self.own}
+
+    def send_shared(self):
+        self.send_all(self.shared())
+
+    def roaming(self):
+        return any(re.match(r"\+CEREG: \d+,5", l) for l in self.at.cmd("AT+CEREG?", 4))
+
+    def resend(self, m):
+        parts = []
+        for f in [{"path": p, "mime": "image/jpeg"} for p in m.get("images", [])] + m.get("files", []):
+            try:
+                with open(f["path"], "rb") as h:
+                    parts.append((f["mime"], h.read()))
+            except OSError:
+                pass
+        text, group, number = m["text"], m.get("group"), m["number"]
+        self.sms.delete({m["id"]})
+        if parts or group:
+            self.mail.send(group or [number], text, parts)
+        else:
+            self.send_text(number, text)
+
+    def power_on(self):
+        if not self.busy.acquire(blocking=False):
+            return
+        try:
+            self.push(radio="starting", note="Starting the modem, about a minute")
+            self.at.close()
+            remember(cellular=True)
+            r = subprocess.run(["/bin/bash", "/usr/local/lib/vegas-phone/modem-up.sh"],
+                               capture_output=True, text=True, timeout=480)
+            log(r.stdout[-1500:])
+            if r.returncode:
+                log("modem-up: exit", r.returncode)
+            if r.returncode:
+                self.push(radio="off", note="4G did not connect, so cellular is off" if r.returncode == 10 else
+                          "Modem did not start. Restart the phone and try again.")
+                if r.returncode == 10 and settings().get("cellular", True):
+                    later = threading.Timer(300, self.retry)     # weak 4G: try again in five minutes
+                    later.daemon = True
+                    later.start()
+            elif self.state["airplane"]:                        # switched on while we were starting
+                self.radio_off("Airplane mode")
+            else:
+                self.at.cmd("AT+CNMI=2,1,0,1,0")          # store texts, pass delivery reports on
+                self.at.cmd("AT+CCWA=1,1")                 # call waiting
+                self.at.cmd("AT+COPS=3,0")                 # only picks names, not numbers, for AT+COPS?
+                self.push(radio="on", note="")
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("on:", e)
+            self.push(radio="off", note="Modem did not start")
+            later = threading.Timer(300, self.retry)
+            later.daemon = True
+            later.start()
+        finally:
+            self.busy.release()
+
+    def retry(self):
+        if self.state["radio"] == "off" and settings().get("cellular", True) and not self.state["airplane"]:
+            self.power_on()
+
+    def radio_off(self, note):
+        self.at.cmd("AT+EFUN=0")
+        self.push(radio="off", data="off", note=note, bars=0, carrier="", net="")
+
+    def airplane(self, on):
+        """Everything that transmits, off; and back again afterwards."""
+        if on == self.state["airplane"]:
+            return
+        if on:
+            remember(airplane=True, was=[w for w in ("wlan", "bluetooth", "nfc")
+                                         if "Soft blocked: no" in run("rfkill", "list", w).stdout])
+            self.push(airplane=True)
+            if self.state["radio"] == "on":
+                if self.state["call"] != "idle":
+                    self.at.cmd("AT+CHUP")
+                self.radio_off("Airplane mode")
+            for w in ("wlan", "bluetooth", "nfc"):
+                run("rfkill", "block", w)
+        else:
+            remember(airplane=False)
+            self.push(airplane=False, note="")
+            for w in settings().get("was", ["wlan", "bluetooth", "nfc"]):
+                run("rfkill", "unblock", w)
+            if settings().get("cellular", True):
+                threading.Thread(target=self.power_on, daemon=True).start()
+
+    def signal(self):
+        """Bars, carrier name and network type for the top bar."""
+        bars, carrier, net = 0, "", ""
+        self.at.cmd("AT+COPS=3,0", 4)                 # names rather than numbers
+        for l in self.at.cmd("AT+COPS?", 4):
+            r = re.match(r'\+COPS: \d,\d,"([^"]*)",(\d+)', l)
+            if r:
+                carrier = {"310260": "T-Mobile"}.get(r.group(1), r.group(1))
+                net = {"7": "4G", "11": "5G", "13": "4G"}.get(r.group(2), "")
+        for l in self.at.cmd("AT+CESQ", 4):
+            if l.startswith("+CESQ:"):
+                v = [int(x) for x in re.findall(r"\d+", l)]
+                rsrp = v[5] if len(v) > 5 and v[5] != 255 else v[7] if len(v) > 7 else 255     # 4G, else 5G
+                if rsrp != 255:
+                    dbm = rsrp - 141
+                    bars = 4 if dbm >= -90 else 3 if dbm >= -100 else 2 if dbm >= -110 else 1
+        self.push(bars=bars, carrier=carrier, net=net)
+        self.top_bar()
+        if not self.own and self.own_number():
+            self.send_shared()
+
+    def top_bar(self):
+        """The signal module in the top bar reads this file."""
+        s = self.state
+        d = {"state": "on" if s["radio"] == "on" else "connecting" if s["radio"] == "starting" else "off",
+             "bars": s["bars"], "tech": s["net"], "operator": s["carrier"]}
+        try:
+            os.makedirs("/run/vegas-cell", exist_ok=True)
+            with open("/run/vegas-cell/state.new", "w") as f:
+                json.dump(d, f)
+            os.chmod("/run/vegas-cell/state.new", 0o644)
+            os.replace("/run/vegas-cell/state.new", "/run/vegas-cell/state")
+        except OSError as e:
+            log("top bar:", e)
+
+    def command(self, m):
+        cmd = m.get("cmd")
+        if cmd == "airplane":
+            self.airplane(bool(m.get("on")))
+            return
+        if cmd == "data":
+            self.data.set(bool(m.get("on")))
+            return
+        if cmd == "identity":                               # Settings asks; only ever sent on request
+            got = [x for l in self.at.cmd("AT+CGSN") for x in re.findall(r"(?<!\d)\d{15}(?!\d)", l)]
+            self.send_all({"imei": got[0] if got else ""})
+            return
+        if cmd == "read":
+            ids = set(m.get("ids", []))
+            changed = [x for x in self.sms.all if x["in"] and x.get("read") is False and x["id"] in ids]
+            for x in changed:
+                x["read"] = True
+            if changed:
+                with self.sms.lock:
+                    self.sms.save()
+                self.send_messages()
+                self.recount()
+            return
+        if cmd == "seen_calls":
+            if any(c.get("new") for c in self.history.all):
+                for c in self.history.all:
+                    c["new"] = False
+                self.history.write()
+                self.send_all({"calls": self.history.all})
+                self.recount()
+            return
+        if cmd == "delete_calls":
+            times = None if m.get("all") else set(m.get("times", []))
+            self.history.all = [] if times is None else [c for c in self.history.all if c["time"] not in times]
+            self.history.write()
+            self.send_all({"calls": self.history.all})
+            self.recount()
+            return
+        if cmd == "contact_star":
+            for c in self.contacts.all:
+                if c["id"] == m.get("id"):
+                    c["favorite"] = bool(m.get("on"))
+            self.contacts.write()
+            self.send_all({"contacts": self.contacts.all})
+            return
+        if cmd == "delete":
+            self.sms.delete(set(m.get("ids", [])))
+            self.send_messages()
+            self.recount()
+            return
+        if cmd == "thread":
+            flags = {n: bool(m[n]) for n in ("archived", "blocked", "muted") if n in m}
+            set_threads([str(k) for k in m.get("keys", [])], **flags)
+            self.send_shared()
+            return
+        if cmd == "pref" and m.get("name") in PREFS:
+            v = m.get("value")
+            if isinstance(v, type(PREFS[m["name"]])):
+                remember(messages=dict(settings().get("messages", {}), **{m["name"]: v}))
+                self.send_shared()
+            return
+        if cmd == "download":
+            old = next((x for x in self.sms.all if x["id"] == m.get("id") and x.get("download")), None)
+            if old:
+                self.mail.queue(dict(old["download"], replace=old["id"], tries=0, next=0))
+            return
+        if cmd == "retry":
+            old = next((x for x in self.sms.all if x["id"] == m.get("id") and not x["in"]), None)
+            if old and self.state["radio"] == "on":
+                threading.Thread(target=self.resend, args=(old,), daemon=True).start()
+            return
+        if cmd in ("contact_save", "contact_delete"):       # these work with cellular off too
+            if cmd == "contact_delete":
+                self.contacts.delete(m.get("id"))
+            else:
+                self.contacts.save(m.get("id"), m.get("name", ""), m.get("number", ""))
+            self.send_all({"contacts": self.contacts.all})
+            self.push()
+            return
+        if cmd == "on" and self.state["radio"] != "on" and not self.state["airplane"]:
+            threading.Thread(target=self.power_on, daemon=True).start()
+        if self.state["radio"] != "on":
+            return
+        if cmd == "voicemail" and self.state["call"] == "idle":
+            self.voicemail_waiting(0)
+            if not self.own:                             # on this network, calling yourself is voicemail
+                for l in self.at.cmd("AT+CNUM"):
+                    r = re.match(r'\+CNUM: "[^"]*","(\+?\d+)"', l)
+                    if r:
+                        self.own = r.group(1)
+            if self.own:
+                self.command({"cmd": "dial", "number": self.own})
+        elif cmd == "mms":
+            numbers = [re.sub(r"[^0-9+]", "", str(x)) for x in m.get("numbers", [])][:20]
+            numbers = [x for x in numbers if x]
+            text = str(m.get("text", ""))[:2000]
+            parts, room = [], 1_500_000
+            for f in list(m.get("files", []))[:10]:
+                mime = str(f.get("mime", "")).lower()
+                data = base64.b64decode(str(f.get("data", "")))
+                if mime in mms.EXT and data and len(data) <= room:
+                    parts.append((mime, data))
+                    room -= len(data)
+            if not numbers or not (text.strip() or parts):
+                return
+            if not parts and len(numbers) > 1 and not prefs()["group_mms"]:     # one text each
+                for n in numbers:
+                    threading.Thread(target=self.send_text, args=(n, text[:600]), daemon=True).start()
+            else:
+                threading.Thread(target=self.mail.send, args=(numbers, text, parts), daemon=True).start()
+        elif cmd == "sms":
+            n = re.sub(r"[^0-9+*#]", "", str(m.get("number", "")))
+            text = str(m.get("text", "")).replace("\r", "").replace("\x1a", "").replace("\x1b", "")[:600]
+            if n and text.strip():
+                threading.Thread(target=self.send_text, args=(n, text), daemon=True).start()
+        elif cmd == "reject_text" and self.state["call"] == "ringing":
+            number, text = self.state["number"], str(m.get("text", ""))[:300]
+            self.at.cmd("AT+CHUP")
+            if number and number != "Unknown" and text.strip():
+                threading.Thread(target=self.send_text, args=(number, text), daemon=True).start()
+        elif cmd == "dial" and self.state["call"] in ("idle", "active"):     # a second call holds the first
+            n = re.sub(r"[^0-9+*#]", "", str(m.get("number", "")))
+            if n == "911":
+                remember(emergency=time.time())
+            if n:
+                first = self.state["call"] == "idle"
+                if first:
+                    self.push(call="dialing", number=n, note="")
+                r = self.at.cmd("ATD%s;" % n)
+                if "OK" not in r:
+                    log("dial:", r)
+                    self.push(call="idle" if first else "active", note="Could not call")
+        elif cmd == "answer" and self.state["call"] == "ringing":
+            self.at.cmd("ATA")
+        elif cmd == "answer" and self.state["waiting"]:
+            self.at.cmd("AT+CHLD=2")                 # hold this call, take the new one
+        elif cmd == "hangup":
+            # with a second call on hold, end this one and go back to that
+            self.at.cmd("AT+CHLD=1" if self.state["held"] and self.state["call"] != "ringing" else "AT+CHUP")
+        elif cmd in ("hold", "swap"):
+            self.at.cmd("AT+CHLD=2")
+        elif cmd == "merge" and self.state["held"]:
+            self.at.cmd("AT+CHLD=3")
+        elif cmd == "answer_end" and self.state["waiting"]:
+            self.at.cmd("AT+CHLD=1")
+        elif cmd == "reject" and self.state["waiting"]:
+            self.at.cmd("AT+CHLD=0")
+        elif cmd == "mute":
+            self.audio.muted = bool(m.get("on"))
+            if self.audio.thread and self.audio.regs:
+                self.audio.mic()
+            self.push(muted=self.audio.muted)
+        elif cmd == "speaker":
+            self.audio.speaker = bool(m.get("on"))
+            if self.audio.thread:
+                self.audio.amps()
+            self.push(speaker=self.audio.speaker)
+        elif cmd == "volume":
+            self.audio.level = max(1, min(5, self.audio.level + (1 if m.get("step", 0) > 0 else -1)))
+            if self.audio.thread:
+                self.audio.amps()
+            self.push(level=self.audio.level)
+        elif cmd == "dtmf" and re.fullmatch(r"[0-9*#]", str(m.get("key", ""))):
+            self.at.cmd("AT+VTS=" + m["key"])
+        elif cmd == "off" and self.state["call"] == "idle":
+            remember(cellular=False)
+            self.radio_off("Cellular is off")
+
+    def poll(self):
+        missing, ticks, silent = 0, 0, 0
+        while True:
+            time.sleep(1)
+            if self.state["radio"] != "on":
+                continue
+            try:
+                lines = self.at.cmd("AT+CLCC", 4)
+            except OSError as e:
+                log("poll:", e)
+                continue
+            for l in lines:
+                if not l.startswith(("AT+CLCC", "OK", "+CLCC", "+EDMFAPP")):
+                    log("urc:", re.sub(r"\d{7,}", "<n>", l)[:200])
+            if "OK" not in lines:
+                silent += 1
+                if silent == 30:
+                    log("modem stopped answering")
+                    self.push(radio="off", note="The modem stopped answering. Restart the phone.", bars=0, net="")
+                    self.top_bar()
+                continue
+            silent = 0
+            ticks += 1
+            try:
+                self.delivery()
+                if ticks % 5 == 0 and self.state["call"] == "idle":
+                    self.fetch()
+                if ticks % 10 == 2:
+                    self.signal()
+            except OSError as e:
+                log("fetch:", e)
+            calls = [m.groups() for m in (re.match(r'\+CLCC: (\d+),(\d),(\d),\d+,(\d)(?:,"([^"]*)")?', l)
+                                          for l in lines) if m]
+            if not calls:
+                missing += 1
+                if self.state["call"] != "idle" and missing >= 2:
+                    self.ringer.end()
+                    self.audio.end()
+                    self.audio.waiting = False
+                    self.ended(self.history.finish())
+                    self.in_call("idle", 0)
+                    self.push(call="idle", muted=False, speaker=False, since=0, note="Call ended",
+                              waiting="", held="", conference=False)
+                continue
+            missing = 0
+            ringing = [c for c in calls if c[2] in ("4", "5") and self.unwanted(c[4])]
+            if ringing:
+                self.at.cmd("AT+CHLD=0" if ringing[0][2] == "5" else "AT+CHUP")
+                if ringing[0][0] not in self.refused:
+                    self.refused.add(ringing[0][0])
+                    self.history.all.append({"number": ringing[0][4] or "Unknown", "way": "blocked",
+                                             "time": int(time.time()), "length": 0, "new": False})
+                    self.history.write()
+                    self.send_all({"calls": self.history.all})
+                calls = [c for c in calls if c != ringing[0]]
+                if not calls:
+                    continue
+            else:
+                self.refused.clear()
+            for cid, way, stat, _, num in calls:
+                self.history.seen(cid, num or "", way == "1", stat in ("0", "1"))
+            self.ended(self.history.finish([c[0] for c in calls]))
+            by = {}
+            for cid, way, stat, party, num in calls:
+                by.setdefault(stat, []).append((num or "Unknown", party))
+            # 0 active, 1 held, 2/3 dialing, 4 ringing, 5 waiting behind another call
+            call, num = next(((name, by[k][0][0]) for k, name in
+                              (("0", "active"), ("2", "dialing"), ("3", "dialing"), ("4", "ringing"),
+                               ("1", "active"), ("5", "ringing")) if k in by))
+            waiting = by["5"][0][0] if "5" in by and ("0" in by or "1" in by) else ""
+            held = by["1"][0][0] if "1" in by and ("0" in by or "2" in by or "3" in by) else ""
+            conference = any(party == "1" for _, party in by.get("0", []))
+            since = self.state["since"]
+            if call == "active" and (self.state["call"] != "active" or num != self.state["number"]):
+                since = time.time()
+            self.audio.waiting = bool(waiting)
+            if waiting and not self.state["waiting"] and prefs()["vib_waiting"]:
+                buzz(200)
+            self.in_call(call, since)
+            self.push(call=call, number=num, since=since, note="", waiting=waiting, held=held,
+                      conference=conference)
+            if call == "ringing":
+                self.ringer.start()
+            else:
+                self.ringer.end()
+            if call in ("dialing", "active"):          # while dialing too, so ringing is heard
+                self.audio.start()
+
+    def ended(self, done):
+        if not done:
+            return
+        self.send_all({"calls": self.history.all})
+        for c in done:
+            if c["way"] == "missed":
+                notify(self.contacts.name(c["number"]) or c["number"], "Missed call", "Phone")
+        self.recount()
+
+    def client(self, c):
+        self.clients.append(c)
+        try:
+            try:
+                c.sendall((json.dumps(self.state) + "\n").encode())
+                c.sendall((json.dumps(self.shared()) + "\n").encode())
+                c.sendall((json.dumps({"messages": self.sms.all[-500:]}) + "\n").encode())
+                c.sendall((json.dumps({"calls": self.history.all}) + "\n").encode())
+                c.sendall((json.dumps({"contacts": self.contacts.all}) + "\n").encode())
+            except OSError:
+                pass            # a button that hangs up early has still asked for something: read it below
+            for line in c.makefile("r"):
+                try:
+                    self.command(json.loads(line))
+                except (ValueError, OSError, AttributeError) as e:
+                    log("command:", e)
+        except OSError:
+            pass
+        finally:
+            if c in self.clients:
+                self.clients.remove(c)
+            c.close()
+
+    def serve(self):
+        if os.path.exists(SOCK):
+            os.unlink(SOCK)
+        s = socket.socket(socket.AF_UNIX)
+        s.bind(SOCK)
+        os.chown(SOCK, 0, grp.getgrnam("alarm").gr_gid)
+        os.chmod(SOCK, 0o660)
+        s.listen(4)
+        threading.Thread(target=self.poll, daemon=True).start()
+        threading.Thread(target=Proximity(self).run, daemon=True).start()
+        threading.Thread(target=self.data.run, daemon=True).start()
+        threading.Thread(target=self.mail.run, daemon=True).start()
+        if settings().get("cellular", True) and not self.state["airplane"]:     # on by itself at startup
+            threading.Thread(target=self.power_on, daemon=True).start()
+        while True:
+            c, _ = s.accept()
+            threading.Thread(target=self.client, args=(c,), daemon=True).start()
+
+if __name__ == "__main__":
+    Phone().serve()

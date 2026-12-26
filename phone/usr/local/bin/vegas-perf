@@ -1,0 +1,8 @@
+#!/bin/sh
+case "${1:-is-on}" in
+  on|true) a=on ;;
+  off|false) a=off ;;
+  *) a=is-on ;;
+esac
+if [ "$(id -u)" -eq 0 ]; then exec /usr/local/sbin/vegas-perf-ctl $a; fi
+exec sudo -n /usr/local/sbin/vegas-perf-ctl $a

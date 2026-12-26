@@ -1,0 +1,12 @@
+[Unit]
+Description=Bring up MediaTek Wi-Fi on Moto G Power 2026 (vegas)
+After=vegas-modules.service
+Before=NetworkManager.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+KillMode=process
+ExecStart=/usr/local/sbin/vegas-wifi-start
+TimeoutStartSec=90
+[Install]
+WantedBy=multi-user.target

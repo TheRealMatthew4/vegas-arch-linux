@@ -119,7 +119,7 @@ class Screen:
                 except OSError:
                     pass
             self.grabbed = []
-            self.brightness(self.saved or DEFAULT_BRIGHTNESS)
+            self.brightness(self.saved if (self.saved or 0) >= 100 else DEFAULT_BRIGHTNESS)
         else:
             cur = self.brightness()
             if cur > 0:
@@ -169,7 +169,7 @@ def show_power_menu():
 def main():
     read_conf()
     scr = Screen()
-    if scr.brightness() == 0:      # e.g. left off by a previous crash
+    if scr.brightness() < 100:      # e.g. left off by a previous crash
         scr.brightness(DEFAULT_BRIGHTNESS)
     os.makedirs(CTL_DIR, exist_ok=True)
     if not os.path.exists(CTL):

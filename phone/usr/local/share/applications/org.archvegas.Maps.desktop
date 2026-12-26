@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Google Maps
+NoDisplay=true
+Exec=/usr/local/bin/vegas-maps
+Icon=/usr/local/share/icons/hicolor/scalable/apps/org.archvegas.Maps.svg
+StartupWMClass=chrome-www.google.com__maps-Default
+Categories=Utility;Maps;

@@ -4,7 +4,7 @@ import os as _os, sys as _sys
 if _os.environ.get("VEGAS_GPU") != "vegas-settings" and _os.path.exists("/usr/local/bin/vegas-gpu"):
     _os.execv("/usr/local/bin/vegas-gpu", ["vegas-gpu", "vegas-settings", "/usr/bin/python3", __file__, *_sys.argv[1:]])
 
-import json, os, shutil, subprocess, threading, time
+import json, os, shutil, socket, subprocess, threading, time
 os.environ.setdefault("GSK_RENDERER", "cairo")
 
 import gi
@@ -135,27 +135,18 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         scan_row.add_suffix(scan_btn)
         wifi_grp.add(scan_row)
 
-        cell_grp = Adw.PreferencesGroup(title="Mobile Data")
+        cell_grp = Adw.PreferencesGroup(title="Cellular")
         page.add(cell_grp)
-        self.cell_sw = Adw.SwitchRow(title="Mobile data (eSIM)", subtitle="Off")
         self.cell_sw_block = False
+        self.cell_wait = 0
+        self.cell_sw = Adw.SwitchRow(title="Mobile data", subtitle="Off")
         self.cell_sw.connect("notify::active", self.on_cell_toggle)
         cell_grp.add(self.cell_sw)
-        apn_row = Adw.EntryRow(title="APN (empty = built-in bicsapn)", show_apply_button=True)
-        try:
-            with open("/etc/vegas-phone/apn") as f:
-                apn_row.set_text(f.read().strip())
-        except OSError:
-            pass
-        apn_row.connect("apply", self.on_apn_apply)
-        cell_grp.add(apn_row)
-        esim_row = Adw.ActionRow(
-            title="eSIMs", subtitle="Add, switch or remove. May turn the radio on for a few seconds",
-            activatable=True)
-        esim_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-        esim_row.connect("activated", lambda *_: self.open_esim())
+        self.air_sw = Adw.SwitchRow(title="Airplane mode", subtitle="Turns off cellular, Wi-Fi, Bluetooth and NFC")
+        self.air_sw.connect("notify::active", self.on_air_toggle)
+        cell_grp.add(self.air_sw)
+        esim_row = Adw.ActionRow(title="eSIMs", subtitle="Not available on this system yet", sensitive=False)
         cell_grp.add(esim_row)
-        self.cell_wait = 0
         self.refresh_cell_status()
         GLib.timeout_add_seconds(2, self.refresh_cell_status)
 
@@ -197,46 +188,90 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         from vegas_esim_ui import EsimDialog
         EsimDialog().present(self)
 
+    # The phone service (vegas-phoned) runs the modem; these rows only ask it.
+    def phone_socket(self):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(3)
+        s.connect("/run/vegas-phone.sock")
+        return s, s.makefile("r")
+
+    def phone_send(self, *messages):
+        try:
+            s, f = self.phone_socket()
+            f.readline()                      # it greets first; hanging up before that loses the request
+            for m in messages:
+                s.sendall((json.dumps(m) + "\n").encode())
+            s.close()
+        except OSError:
+            self.toast("The phone service is not running")
+
     def refresh_cell_status(self):
         try:
-            with open("/run/vegas-cell/state") as f:
-                st = json.load(f)
+            s, f = self.phone_socket()
+            st = json.loads(f.readline())
+            s.close()
         except (OSError, ValueError):
-            st = {"state": "off"}
-        state = st.get("state", "off")
+            st = {}
+        self.cell_state = st
         if self.cell_wait > time.monotonic():     # just toggled: give the service time to react
             return True
+        radio, data = st.get("radio", "off"), st.get("data", "off")
         self.cell_sw_block = True
-        self.cell_sw.set_active(state != "off")
+        self.cell_sw.set_active(radio != "off" and data != "off")
+        self.air_sw.set_active(bool(st.get("airplane")))
         self.cell_sw_block = False
-        if state == "on":
-            text = " · ".join(x for x in (
-                "Connected", st.get("operator"), st.get("tech"), f"signal {st.get('bars', 0)}/4") if x)
-        elif state == "connecting":
-            text = "Connecting: " + st.get("note", "")
-        elif state == "error":
-            text = f"Not connected: {st.get('note', '')}. Retrying"
+        network = " · ".join(x for x in (st.get("carrier"), st.get("net"), f"signal {st.get('bars', 0)}/4") if x)
+        if not st:
+            text = "The phone service is not running"
+        elif st.get("airplane"):
+            text = "Airplane mode"
+        elif radio == "starting":
+            text = "Connecting to the network"
+        elif radio != "on":
+            text = st.get("note") or "Cellular is off"
+        elif data == "on":
+            text = "Connected · " + network
+        elif data == "starting":
+            text = "Connecting data · " + network
         else:
-            text = "Off"
+            text = "Off · " + network
         self.cell_sw.set_subtitle(GLib.markup_escape_text(text))
         return True
 
     def on_cell_toggle(self, sw, _p):
         if self.cell_sw_block:
             return
-        state = "on" if sw.get_active() else "off"
-        self.cell_wait = time.monotonic() + 4
-        sw.set_subtitle("Starting..." if state == "on" else "Turning off...")
-        run_bg(lambda: sh(["sudo", "-n", "/usr/local/sbin/vegas-cell-ctl", state]),
-               lambda res: res[0] and self.toast("Could not change mobile data"))
+        on = sw.get_active()
+        self.cell_wait = time.monotonic() + 3
+        sw.set_subtitle("Starting..." if on else "Turning off...")
+        extra = [{"cmd": "on"}] if on and self.cell_state.get("radio") == "off" else []
+        self.phone_send({"cmd": "data", "on": on}, *extra)
 
-    def on_apn_apply(self, row):
-        apn = row.get_text().strip()
-        if len(apn) > 63 or not all(c.isascii() and (c.isalnum() or c in "._-") for c in apn):
-            self.toast("APN: letters, digits, dot and dash only")
+    def on_air_toggle(self, sw, _p):
+        if self.cell_sw_block:
             return
-        run_bg(lambda: sh(["sudo", "-n", "/usr/local/sbin/vegas-cell-ctl", "apn", apn]),
-               lambda res: self.toast("Could not save APN" if res[0] else "APN saved"))
+        self.cell_wait = time.monotonic() + 3
+        self.phone_send({"cmd": "airplane", "on": sw.get_active()})
+
+    def show_imei(self, row, button):
+        def ask():
+            try:
+                s, f = self.phone_socket()
+                s.settimeout(20)
+                s.sendall(b'{"cmd": "identity"}\n')
+                for line in f:
+                    m = json.loads(line)
+                    if "imei" in m:
+                        return m["imei"]
+            except (OSError, ValueError):
+                pass
+            return ""
+
+        def done(imei):
+            row.set_subtitle(imei or "Could not read it (is the modem running?)")
+            row.set_subtitle_selectable(bool(imei))
+
+        run_bg(ask, done)
 
     def refresh_wifi_status(self):
         def fetch():
@@ -1277,13 +1312,13 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         )
         info_grp.add(self.dev_row)
 
-        if "/usr/local/lib/vegas-esim" not in _sys.path:
-            _sys.path.append("/usr/local/lib/vegas-esim")
-        try:
-            from vegas_esim_ui import IdentityGroup
-            page.add(IdentityGroup(self.toast))
-        except ImportError:
-            pass
+        id_grp = Adw.PreferencesGroup(title="Phone Identity")
+        page.add(id_grp)
+        imei_row = Adw.ActionRow(title="IMEI (SIM slot)", subtitle="Carriers ask for this")
+        imei_btn = Gtk.Button(label="Show", valign=Gtk.Align.CENTER)
+        imei_btn.connect("clicked", lambda b: self.show_imei(imei_row, b))
+        imei_row.add_suffix(imei_btn)
+        id_grp.add(imei_row)
 
         if _os.path.exists("/usr/local/bin/vegas-gpu-turbo") and \
                 _os.path.exists("/sys/class/devfreq/13000000.gpu/max_freq"):

@@ -1,0 +1,55 @@
+#!/usr/bin/python3
+"""vegas-next-alarm: seconds until the next alarm set in the Clocks app (prints nothing if there is none).
+vegas-next-alarm --recent: exit 0 while an alarm may still be ringing or snoozed (the app keeps snoozes to itself).
+Run as root; reads the phone user's settings."""
+import ast
+import datetime as dt
+import re
+import subprocess
+import sys
+
+CMD = ["runuser", "-u", "alarm", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000",
+       "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus", "gsettings", "get", "org.gnome.clocks", "alarms"]
+
+
+def alarms():
+    out = subprocess.run(CMD, capture_output=True, text=True, timeout=10).stdout.strip()
+    # GVariant text to Python: drop the <> wrappers and type notes outside the quoted strings
+    parts = re.split(r"('(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\")", out)
+    for i in range(0, len(parts), 2):
+        p = re.sub(r"@\S+ ", "", parts[i]).replace("<", "").replace(">", "")
+        parts[i] = re.sub(r"\b(?:u?int(?:16|32|64)|byte) ", "", p).replace("true", "True").replace("false", "False")
+    return ast.literal_eval("".join(parts) or "[]")
+
+
+def times(a, now):
+    """The alarm's times from yesterday to a week ahead. Days count from Monday = 1; none means the next one only."""
+    for d in range(-1, 9):
+        t = (now + dt.timedelta(days=d)).replace(hour=a["hour"], minute=a["minute"], second=0, microsecond=0)
+        if not a.get("days") or t.isoweekday() in a["days"]:
+            yield t
+
+
+def main():
+    now = dt.datetime.now()
+    recent = "--recent" in sys.argv
+    best = None
+    for a in alarms():
+        try:
+            if recent:
+                hold = dt.timedelta(minutes=a.get("ring_minutes", 5) + a.get("snooze_minutes", 10) + 1)
+                if any(t <= now < t + hold for t in times(a, now)):
+                    return 0
+            elif a.get("active", True):
+                s = min((t.timestamp() - now.timestamp() for t in times(a, now) if t > now), default=None)
+                best = s if best is None else min(best, s if s is not None else best)
+        except (KeyError, TypeError, ValueError) as e:
+            print(f"skipped an alarm: {e!r}", file=sys.stderr)
+    if recent:
+        return 1
+    if best is not None:
+        print(int(best))
+    return 0
+
+
+sys.exit(main())

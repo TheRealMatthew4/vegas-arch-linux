@@ -218,6 +218,17 @@ def power_menu(on_close):
         return None
 
 
+def call_screen():
+    """Answer and hang up from the lock screen. Like the power menu, a fault here must never stop the lock."""
+    try:
+        sys.path.append("/usr/local/lib/vegas-phone")
+        import lockcall
+        return lockcall
+    except Exception as e:
+        print(f"vegas-lock: no call screen: {e}", flush=True)
+        return None
+
+
 class LockScreen:
     """The content shown on one monitor while locked: clock page, swipe up to the PIN pad."""
 
@@ -245,6 +256,13 @@ class LockScreen:
         self.carousel.append(page)
         self.carousel.connect("page-changed", self.page_changed)
         self.window = framed(self.carousel)
+        self.call = None
+        if service.calls is not None:
+            try:
+                self.call = service.lockcall.CallView(service.calls, service.touch)
+                self.window.get_child().add_overlay(self.call)
+            except Exception as e:
+                print(f"vegas-lock: no call screen: {e}", flush=True)
         self.power = power_menu(service.touch)
         if self.power is not None:
             self.window.get_child().add_overlay(self.power)
@@ -302,6 +320,12 @@ class Service:
         self.last_touch = time.monotonic()
         self.screen_on = self.read_screen()
         load_css()
+        self.calls, self.lockcall = None, call_screen()
+        if self.lockcall is not None:
+            try:
+                self.calls = self.lockcall.Feed(self.call_changed)
+            except Exception as e:
+                print(f"vegas-lock: no call screen: {e}", flush=True)
         self.watch = Gio.File.new_for_path(SCREEN_STATE).monitor_file(Gio.FileMonitorFlags.NONE, None)
         self.watch.connect("changed", lambda *_: self.screen_changed())
         GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, self.on_signal, self.unlock)
@@ -325,6 +349,13 @@ class Service:
         except OSError:
             return True
 
+    def call_changed(self):
+        if self.calls is not None and self.calls.state.get("call") == "ringing":
+            self.touch()
+        for s in self.screens:
+            if s.call is not None:
+                s.call.update()
+
     def touch(self):
         self.last_touch = time.monotonic()
 
@@ -340,7 +371,7 @@ class Service:
             return
         self.screen_on = on
         self.touch()
-        if not on:
+        if not on and not os.path.exists("/run/vegas-proximity"):     # at your ear in a call: blank only
             subprocess.Popen(["swaync-client", "-cp", "-sw"])
             self.engage()
         for s in self.screens:
@@ -383,6 +414,10 @@ class Service:
         if self.lock is not None:
             for s in self.screens:
                 s.tick()
+            if self.calls is not None and self.calls.state.get("call") != "idle":
+                self.call_changed()                          # the call timer
+                if self.calls.state.get("call") == "ringing":
+                    self.touch()                             # stay lit while it rings
             if self.screen_on and time.monotonic() - self.last_touch > IDLE_SECONDS:
                 self.touch()
                 subprocess.Popen(["/usr/local/bin/vegas-screen", "off"])

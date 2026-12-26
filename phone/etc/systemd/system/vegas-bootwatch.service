@@ -1,0 +1,9 @@
+[Unit]
+Description=Record desktop state after boot to diagnose screen freezes
+
+[Service]
+ExecStart=/usr/local/sbin/vegas-bootwatch
+Nice=10
+
+[Install]
+WantedBy=multi-user.target

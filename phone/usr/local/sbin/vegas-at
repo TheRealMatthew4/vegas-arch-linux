@@ -1,0 +1,30 @@
+#!/usr/bin/python3
+"""Send AT commands to the modem; long digit/hex runs (identifiers) are masked."""
+import fcntl, os, re, select, sys, termios, time, tty
+
+port = os.environ.get("VEGAS_AT_PORT", "/dev/ttyC0")
+fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+fcntl.flock(fd, fcntl.LOCK_EX)          # one user of the AT channel at a time
+try:
+    tty.setraw(fd)
+except termios.error:
+    pass
+
+def read_reply(wait):
+    out, end = b"", time.time() + wait
+    while time.time() < end:
+        if select.select([fd], [], [], 0.2)[0]:
+            try:
+                out += os.read(fd, 4096)
+            except BlockingIOError:
+                continue
+            if re.search(rb"\r\n(OK|ERROR|\+CM[ES] ERROR:[^\r]*)\r\n", out):
+                break
+    return out.decode("latin1")
+
+read_reply(0.5)
+for cmd in sys.argv[1:]:
+    os.write(fd, (cmd + "\r").encode())
+    text = read_reply(8)
+    text = re.sub(r"[0-9A-Fa-f]{10,}", "<hidden>", text)
+    print(cmd, "->", " | ".join(l for l in text.split() and text.splitlines() if l.strip() and l.strip() != cmd) or "(no reply)")

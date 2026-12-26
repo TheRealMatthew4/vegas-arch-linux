@@ -1,0 +1,16 @@
+#!/bin/bash
+# Firefox Mobile: desktop Firefox dressed as Firefox for Android (Fenix look; see ~/.mozilla/firefox-mobile/chrome/)
+PROF="$HOME/.mozilla/firefox-mobile"
+mkdir -p "$PROF/chrome"
+{
+  cat <<UJS
+user_pref("general.useragent.override", "Mozilla/5.0 (Android 15; Mobile; rv:136.0) Gecko/136.0 Firefox/136.0");
+user_pref("dom.w3c_touch_events.enabled", 1);
+user_pref("dom.meta-viewport.enabled", true);
+user_pref("apz.allow_zooming", true);
+user_pref("ui.pointerCapabilities", 2);
+user_pref("ui.hoverCapabilities", 0);
+UJS
+  cat /usr/local/lib/vegas-firefox/fenix-prefs.js 2>/dev/null
+} > "$PROF/user.js"
+exec /usr/local/bin/firefox-gpu --profile "$PROF" --no-remote "$@"

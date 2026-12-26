@@ -1,0 +1,10 @@
+[Unit]
+Description=USB-C NCM network gadget (10.55.0.1)
+After=vegas-modules.service
+Before=systemd-networkd.service
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vegas-usb-gadget
+[Install]
+WantedBy=multi-user.target

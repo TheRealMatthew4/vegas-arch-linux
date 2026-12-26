@@ -1,0 +1,5 @@
+#!/bin/sh
+eval "$(sed -n "/^d=/,/^}$/p" /usr/local/sbin/vegas-load-modules)"
+load bt_drv_connac1x.ko
+grep -q "^hci_vhci " /proc/modules || insmod /usr/lib/modules/$(uname -r)/archvegas/extra/hci_vhci.ko
+exec python3 /usr/local/bin/vegas-bt-bridge.py

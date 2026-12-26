@@ -1,0 +1,5 @@
+#!/bin/sh
+eval "$(sed -n '/^d=/,/^}$/p' /usr/local/sbin/vegas-load-modules)"
+load gps_pwr.ko
+load gps_drv_stp.ko
+mkdir -p /opt/android-full/data/vendor/gps /opt/android-full/data/vendor/agps_supl

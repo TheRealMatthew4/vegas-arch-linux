@@ -1,0 +1,45 @@
+#!/bin/sh
+# Quick Settings GPU button. Press: Normal -> Turbo -> Ultra Turbo -> Battery Saver -> Normal.
+#   vegas-gpu-qs          step to the next mode (the button's command)
+#   vegas-gpu-qs label    button text          vegas-gpu-qs is-on   true unless Normal
+# On kernels without Panfrost devfreq (5.15) it stays the old Performance toggle.
+if [ ! -e /sys/class/devfreq/13000000.gpu/max_freq ]; then
+  case "$1" in
+    is-on) exec /usr/local/bin/vegas-perf is-on ;;
+    label) echo "󰓅  Performance"; exit 0 ;;
+    *) exec /usr/local/bin/vegas-perf-qs ;;
+  esac
+fi
+# The real switch takes ~2 s (the overclock waits for the voltage to settle). The button shows the
+# mode being switched to straight away: that target is kept in $PEND until the switch is done.
+PEND=${XDG_RUNTIME_DIR:-/tmp}/vegas-gpu-pending
+SNAP=${XDG_RUNTIME_DIR:-/tmp}/vegas-gpu-snap
+# The panel asks for the label and then, straight away, for the colour (is-on). Both must come from
+# the same moment or a tap in between makes them disagree: "label" takes a snapshot of the state and
+# "is-on" reuses it if it is fresh.
+fresh() { [ -s "$SNAP" ] && [ $(( $(date +%s) - $(stat -c %Y "$SNAP") )) -le 2 ]; }
+cur=
+[ "$1" = is-on ] && fresh && cur=$(cat "$SNAP")
+if [ -z "$cur" ]; then
+  cur=$(cat "$PEND" 2>/dev/null)
+  [ -n "$cur" ] || cur=$(/usr/local/bin/vegas-gpu-turbo)
+fi
+[ "$1" = label ] && [ -n "$cur" ] && echo "$cur" > "$SNAP"
+case "$1" in
+  is-on) [ "$cur" = normal ] && echo false || echo "$cur"; exit 0 ;;   # state word -> button colour
+  label) case "$cur" in turbo) echo "󰓅  Turbo" ;; ultra) echo "󰓅  Ultra Turbo" ;; saver) echo "󰌪  Battery Saver" ;; *) echo "󰓅  GPU Normal" ;; esac; exit 0 ;;
+esac
+case "$cur" in normal) n=turbo ;; turbo) n=ultra ;; ultra) n=saver ;; *) n=normal ;; esac
+echo "$n" > "$PEND"
+# One worker at a time. It waits until the taps stop, then goes straight to the last mode shown
+# (no passing through the modes in between), and picks up any tap that arrives while it works.
+setsid sh -c '
+  PEND=$1; exec 9>"$PEND.lock"; flock -n 9 || exit 0
+  while :; do
+    t=$(cat "$PEND" 2>/dev/null) || exit 0
+    sleep 0.7
+    [ "$(cat "$PEND" 2>/dev/null)" = "$t" ] || continue
+    [ "$(/usr/local/bin/vegas-gpu-turbo)" = "$t" ] || /usr/local/bin/vegas-gpu-turbo "$t" >/dev/null 2>&1
+    [ "$(cat "$PEND" 2>/dev/null)" = "$t" ] && { rm -f "$PEND"; exit 0; }
+  done' sh "$PEND" >/dev/null 2>&1 &
+exit 0

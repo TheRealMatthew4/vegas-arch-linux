@@ -1,0 +1,8 @@
+[Unit]
+Description=Check that the Panfrost desktop came up, else fall back to the Arm GPU driver
+After=multi-user.target getty@tty1.service
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/vegas-gpu-healthy
+[Install]
+WantedBy=multi-user.target

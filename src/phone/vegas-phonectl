@@ -1,0 +1,27 @@
+#!/usr/bin/python3
+"""vegas-phonectl data-toggle | data-is-on | airplane-toggle | airplane-is-on: Quick Settings buttons."""
+import json, os, socket, sys
+
+try:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(3)
+    s.connect("/run/vegas-phone.sock")
+    state = json.loads(s.makefile("r").readline())
+except (OSError, ValueError):
+    print("false")
+    sys.exit(0)
+if sys.argv[1:] == ["airplane-is-on"]:
+    print("true" if state.get("airplane") else "false")
+    sys.exit(0)
+if sys.argv[1:] == ["airplane-toggle"]:
+    want = os.environ.get("SWAYNC_TOGGLE_STATE", "false" if state.get("airplane") else "true") == "true"
+    s.sendall((json.dumps({"cmd": "airplane", "on": want}) + "\n").encode())
+    sys.exit(0)
+on = state.get("data") != "off" and state.get("radio") == "on"
+if sys.argv[1:] == ["data-is-on"]:
+    print("true" if on else "false")
+elif sys.argv[1:] == ["data-toggle"]:
+    want = os.environ.get("SWAYNC_TOGGLE_STATE", "false" if on else "true") == "true"
+    s.sendall((json.dumps({"cmd": "data", "on": want}) + "\n").encode())
+    if want and state.get("radio") == "off":          # asking for data means turning cellular on
+        s.sendall(b'{"cmd": "on"}\n')

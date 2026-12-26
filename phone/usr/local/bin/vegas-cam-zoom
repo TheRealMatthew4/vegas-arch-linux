@@ -1,0 +1,19 @@
+#!/bin/sh
+# Quick Settings camera zoom slider helper: get | set <0..100>
+# Returns empty when vegas-webcam is off so swaync hides the slider natively.
+ZOOM_FILE=/run/vegas-cam-zoom
+case "${1:-get}" in
+get)
+    systemctl is-active -q vegas-webcam || exit 0
+    z=$(cat "$ZOOM_FILE" 2>/dev/null)
+    awk -v z="${z:-1.0}" 'BEGIN {
+        if (z < 1.0) z = 1.0; if (z > 4.0) z = 4.0;
+        printf "%d\n", int((z - 1.0) / 3.0 * 100.0 + 0.5)
+    }' ;;
+set)
+    v="${2:-0}"
+    awk -v v="$v" 'BEGIN {
+        if (v < 0) v = 0; if (v > 100) v = 100;
+        printf "%.2f\n", 1.0 + 3.0 * (v / 100.0)
+    }' > "$ZOOM_FILE" 2>/dev/null || true ;;
+esac
