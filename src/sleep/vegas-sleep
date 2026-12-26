@@ -27,8 +27,10 @@ async=$(cat /sys/power/pm_async)
 v7=0; case $(uname -r) in 7.*) v7=1 ;; esac
 bt=0
 wifi=
+watchdog=
 
 restore() {
+    [ -z "$watchdog" ] || echo "$watchdog" > /proc/sys/kernel/watchdog
     udevadm control --start-exec-queue
     rmmod vegas_btif_delay 2>/dev/null
     echo "$async" > /sys/power/pm_async
@@ -72,6 +74,9 @@ if [ -n "$next" ]; then
 fi
 [ -n "$wake" ] && echo "+$wake" > /sys/class/rtc/rtc0/wakealarm
 sync
+# the stuck-processor watchdog can take a processor that is asleep in s2idle for a stuck one and panic
+watchdog=$(cat /proc/sys/kernel/watchdog)
+echo 0 > /proc/sys/kernel/watchdog
 echo mem > /sys/power/state
 rc=$?
 # undo the pre-sleep changes first: with them still in place the display reset had no effect

@@ -54,6 +54,8 @@ def reason_to_stay_awake():
         return "switched off"
     if os.path.exists("/run/vegas-nosleep"):
         return "/run/vegas-nosleep"
+    if float(read("/proc/uptime").split()[0] or 0) < 240:
+        return "modem still starting"    # sleeping now makes its start fail
     if read("/run/vegas-screen/state") != "off":
         return "screen on"
     if read("/sys/class/power_supply/battery/status") != "Discharging":
