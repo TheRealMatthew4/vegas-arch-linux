@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-27 (remote mouse after rotating)
+- **Screen sharing:** the mouse from a viewer now lands where you point after the phone's screen rotates. Before, it was a quarter turn off. Patch for labwc 0.20.3: `panfrost-work/wlr-mesa/apply-vptr-rotate-labwc.py`. Checked upright, both sideways positions and upside down, with a viewer connected while rotating.
+
 ## 2026-12-27 (sleep with cellular on, Linux 7.4)
 - **The phone stays asleep:** after a wake that was only the modem saving its settings, the sleep service goes back to sleep. It stays up for a call, a picture message download, a screen press or an alarm.
 - **Texts** are picked up straight after a wake.
