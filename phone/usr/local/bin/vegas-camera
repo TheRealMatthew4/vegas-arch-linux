@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Camera app for the phone: live preview and photos through Android's camera service (vegas-camera-ctl)."""
-import glob, os, shutil, struct, subprocess, threading, time
+import glob, os, queue, shutil, signal, struct, subprocess, threading, time
 os.environ.setdefault("GSK_RENDERER", "cairo")
 
 import gi
@@ -13,6 +13,7 @@ from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Graphene, Gtk
 CTL = ["sudo", "-n", "/usr/local/sbin/vegas-camera-ctl"]
 INCOMING = "/var/lib/android-data/local/camera-out"
 PHOTOS = os.path.expanduser("~/Pictures/Camera")
+VIDEOS = os.path.expanduser("~/Videos/Camera")
 CSS = b"""
 window.cam { background: #0d1119; }
 .cam button { border: none; box-shadow: none; }
@@ -20,6 +21,10 @@ window.cam { background: #0d1119; }
            outline: 4px solid #fff; outline-offset: 4px; }
 .shutter:active { background: #bbb; }
 .shutter:disabled { background: #555; outline-color: #555; }
+.shutter.video { background: #e5383b; }
+.shutter.recording { background: #e5383b; border-radius: 18px; min-width: 48px; min-height: 48px;
+                     margin: 12px; outline-offset: 16px; }
+.rectime { background: #e5383b; color: #fff; border-radius: 999px; padding: 4px 14px; font-weight: bold; }
 .round { min-width: 56px; min-height: 56px; border-radius: 999px; padding: 0; background: #2b2b2b; color: #fff; }
 .zoom { min-width: 40px; min-height: 40px; border-radius: 999px; padding: 0; background: #1c1c1c; color: #fff;
         font-weight: bold; }
@@ -117,6 +122,28 @@ def screen_off():
         return open("/run/vegas-screen/state").read().strip() == "off"
     except OSError:
         return False
+
+
+def has_encoder():
+    """The hardware video encoder is there (kernel module vegas_venc)."""
+    for n in glob.glob("/sys/class/video4linux/video*/name"):
+        try:
+            if open(n).read().strip() == "mtk-vcodec-enc":
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def record_command(path, w, h, turn):
+    """ffmpeg taking the preview frames on stdin (only one program can read the camera device) and the
+    microphone. turn: how far to show the video rotated, degrees."""
+    return ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-display_rotation", str(turn), "-use_wallclock_as_timestamps", "1",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-framerate", "15", "-i", "pipe:0",
+            "-use_wallclock_as_timestamps", "1", "-f", "pulse", "-i", "default",
+            "-map", "0:v", "-map", "1:a", "-vf", "format=nv12", "-fps_mode", "vfr",
+            "-c:v", "h264_v4l2m2m", "-b:v", "6M", "-g", "30", "-c:a", "aac", "-b:a", "128k", path]
 
 
 def photos():
@@ -301,6 +328,8 @@ class Camera(Gtk.ApplicationWindow):
         self.cam, self.proc, self.rotation, self.zoom = "0", None, -1, 1.0
         self.frame, self.pending, self.inactive_since, self.shooting = None, False, None, False
         self.released = False
+        self.video_mode, self.rec, self.rec_path, self.rec_since = False, None, None, 0.0
+        self.rec_frames = None
         os.makedirs(PHOTOS, exist_ok=True)
 
         self.picture = Gtk.Picture(content_fit=Gtk.ContentFit.CONTAIN, vexpand=True, hexpand=True, can_shrink=True)
@@ -316,7 +345,9 @@ class Camera(Gtk.ApplicationWindow):
             self.chips.append((z, chip))
             zoombar.append(chip)
         view = Gtk.Overlay(child=self.picture, vexpand=True, hexpand=True)
-        for w in (self.blink, zoombar, self.note):
+        self.rectime = Gtk.Label(css_classes=["rectime"], halign=Gtk.Align.CENTER, valign=Gtk.Align.START,
+                                 margin_top=12, visible=False)
+        for w in (self.blink, zoombar, self.note, self.rectime):
             view.add_overlay(w)
         pinch = Gtk.GestureZoom()
         pinch.connect("begin", lambda *_: setattr(self, "pinch_from", self.zoom))
@@ -331,7 +362,13 @@ class Camera(Gtk.ApplicationWindow):
         self.shutter = Gtk.Button(css_classes=["shutter"], valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER,
                                   sensitive=False)
         self.shutter.connect("clicked", lambda *_: self.shoot())
-        spacer = Gtk.Box(width_request=56, height_request=56)
+        if has_encoder():
+            spacer = Gtk.Button(icon_name="camera-video-symbolic", css_classes=["round"], valign=Gtk.Align.CENTER,
+                                halign=Gtk.Align.CENTER, width_request=56, height_request=56)
+            spacer.connect("clicked", lambda *_: self.toggle_mode())
+        else:
+            spacer = Gtk.Box(width_request=56, height_request=56)
+        self.modebtn = spacer
 
         self.buttons = Gtk.CenterBox(start_widget=thumbframe, center_widget=self.shutter, end_widget=spacer)
         self.cambar = Gtk.Box(spacing=6, css_classes=["cambar"], halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
@@ -445,6 +482,7 @@ class Camera(Gtk.ApplicationWindow):
         threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
 
     def stop(self):
+        self.stop_recording()
         proc, self.proc = self.proc, None
         self.shooting = False
         self.shutter.set_sensitive(False)
@@ -479,6 +517,12 @@ class Camera(Gtk.ApplicationWindow):
                 if len(data) < w * h * 3:
                     break
                 self.frame = (proc, w, h, data)
+                frames = self.rec_frames
+                if frames is not None and proc is self.proc:
+                    try:
+                        frames.put_nowait(data)
+                    except queue.Full:     # a slow encoder drops frames, never the preview
+                        pass
                 if not self.pending:
                     self.pending = True
                     GLib.idle_add(self.show_frame)
@@ -537,7 +581,100 @@ class Camera(Gtk.ApplicationWindow):
             self.zoom_sent = now
             self.send(f"zoom {self.zoom:.2f}")
 
+    # ---- video
+    def toggle_mode(self):
+        if self.rec:
+            return
+        self.video_mode = not self.video_mode
+        self.modebtn.set_icon_name("camera-photo-symbolic" if self.video_mode else "camera-video-symbolic")
+        if self.video_mode:
+            self.shutter.add_css_class("video")
+        else:
+            self.shutter.remove_css_class("video")
+
+    def start_recording(self):
+        try:
+            os.makedirs(VIDEOS, exist_ok=True)
+            self.rec_path = os.path.join(VIDEOS, time.strftime("VID_%Y%m%d_%H%M%S.mp4"))
+            r = display_rotation()
+            turn = (360 - r) % 360 if self.cam == "1" else r
+            log = open(os.path.join(GLib.get_user_runtime_dir(), "vegas-camera.log"), "ab")
+            _, w, h, _ = self.frame
+            self.rec = subprocess.Popen(record_command(self.rec_path, w, h, turn), stdin=subprocess.PIPE,
+                                        stdout=log, stderr=log)
+            self.rec_frames = queue.Queue(maxsize=8)
+            threading.Thread(target=self.feed, args=(self.rec, self.rec_frames), daemon=True).start()
+        except OSError as e:
+            self.say(f"Could not record: {e.strerror}")
+            return
+        self.note.set_visible(False)
+        self.rec_since = time.monotonic()
+        self.shutter.add_css_class("recording")
+        self.cambar.set_sensitive(False)
+        self.modebtn.set_sensitive(False)
+        self.get_application().inhibit(self, Gtk.ApplicationInhibitFlags.IDLE, "Recording video")
+        self.rectime.set_label("0:00")
+        self.rectime.set_visible(True)
+        GLib.timeout_add(250, self.rec_tick, self.rec)
+
+    def feed(self, rec, frames):
+        try:
+            while True:
+                data = frames.get()
+                if data is None:
+                    break
+                rec.stdin.write(data)
+                rec.stdin.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            rec.stdin.close()
+        except OSError:
+            pass
+
+    def rec_tick(self, rec):
+        if self.rec is not rec:
+            return False
+        if rec.poll() is not None:
+            self.stop_recording()
+            self.say("Recording stopped: the video could not be saved")
+            return False
+        t = int(time.monotonic() - self.rec_since)
+        self.rectime.set_label(f"{t // 60}:{t % 60:02d}")
+        return True
+
+    def stop_recording(self):
+        rec, self.rec = self.rec, None
+        if not rec:
+            return
+        frames, self.rec_frames = self.rec_frames, None
+        while True:                                  # end of the video: tell the feeder to close the pipe
+            try:
+                frames.put(None, timeout=1)
+                break
+            except queue.Full:
+                break
+        if rec.poll() is None:
+            rec.send_signal(signal.SIGINT)     # ffmpeg finishes the file
+            try:
+                rec.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                rec.kill()
+                rec.wait()
+        self.shutter.remove_css_class("recording")
+        self.cambar.set_sensitive(True)
+        self.modebtn.set_sensitive(True)
+        self.rectime.set_visible(False)
+
     def shoot(self):
+        if self.video_mode:
+            if self.rec:
+                self.stop_recording()
+                self.say("Saved to Videos")
+                GLib.timeout_add(1800, lambda: self.note.set_visible(False))
+            else:
+                self.start_recording()
+            return
         if self.shooting:
             return
         self.shooting = True

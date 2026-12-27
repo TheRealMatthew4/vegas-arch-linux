@@ -1,7 +1,7 @@
 #!/bin/bash
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 TheRealMatthew4
-# Load the hardware video decoder. If a load ever takes the phone down, the marker
+# Load the hardware video decoder and encoder. If a load ever takes the phone down, the marker
 # stays behind and the next boot skips it (remove the file to try again).
 mark=/var/lib/vegas-video.loading
 sync_switch=/sys/module/mtk_iommu/parameters/vegas_hyp_sync
@@ -11,5 +11,6 @@ if [ -e "$mark" ]; then echo "skipped: the last load did not finish ($mark)"; ex
 echo Y > "$sync_switch"
 rc=0
 for m in vegas_mbox vegas_vcp vegas_vdec; do modprobe "$m" || { rc=1; break; }; sleep 1; done
+[ $rc = 0 ] && { modprobe vegas_venc 2>/dev/null || echo "no video encoder"; }
 rm -f "$mark"; sync
 exit $rc

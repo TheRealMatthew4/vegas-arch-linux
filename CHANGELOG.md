@@ -1,5 +1,9 @@
 # Change log
 
+## 2026-12-26 (video recording)
+- **Video recording** in the Camera app: a video button next to the shutter, saving MP4 with microphone sound to `~/Videos/Camera`. About 14 frames a second at 768x1024. Needs the 7.4 kernel with the encoder. Tested in a dark scene only; front and wide cameras and long recordings are not tried.
+- **Video loader** (`src/video/`) also loads the hardware encoder.
+
 ## 2026-12-26 (video, charging, Photos)
 - **Hardware video decoding** (`src/video/`): loader service, FFmpeg patch and Firefox settings. H.264 only in Firefox.
 - **Photos app** (`src/gallery/`): a touch gallery. Its touch gestures are not yet tested.
