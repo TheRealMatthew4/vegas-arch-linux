@@ -30,19 +30,37 @@ def times(a, now):
             yield t
 
 
+def ring_time(a):
+    """When Clocks will ring this alarm, from what it saves. None: the alarm is switched off.
+    Clocks keeps no on/off flag: an alarm that is off has no ring_time (old versions saved "active")."""
+    if a.get("ring_time"):
+        return dt.datetime.fromisoformat(a["ring_time"]).astimezone()
+    return dt.datetime.now().astimezone() if a.get("active") else None
+
+
 def main():
-    now = dt.datetime.now()
+    now = dt.datetime.now().astimezone()
     recent = "--recent" in sys.argv
     best = None
     for a in alarms():
         try:
+            rt = ring_time(a)
+            if rt is None:
+                continue
             if recent:
                 hold = dt.timedelta(minutes=a.get("ring_minutes", 5) + a.get("snooze_minutes", 10) + 1)
-                if any(t <= now < t + hold for t in times(a, now)):
+                if rt <= now < rt + hold:
                     return 0
-            elif a.get("active", True):
-                s = min((t.timestamp() - now.timestamp() for t in times(a, now) if t > now), default=None)
-                best = s if best is None else min(best, s if s is not None else best)
+                continue
+            s = (rt - now).total_seconds()
+            if s <= 0:
+                # already rung; a repeating alarm rings again even if Clocks has not saved the new time yet
+                if not a.get("days"):
+                    continue
+                s = min(((t.astimezone() - now).total_seconds() for t in times(a, now.replace(tzinfo=None))
+                         if t.astimezone() > now), default=None)
+            if s is not None and (best is None or s < best):
+                best = s
         except (KeyError, TypeError, ValueError) as e:
             print(f"skipped an alarm: {e!r}", file=sys.stderr)
     if recent:

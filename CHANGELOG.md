@@ -1,5 +1,11 @@
 # Change log
 
+## 2026-12-26 (alarms and sleep)
+- **Alarms after a restart:** Clocks quits on its own when no window is open, so the sleep service now opens it and lights the screen a minute before each alarm. Seen ringing after sleep with the speaker muted; not yet checked by ear.
+- **Switched-off alarms** no longer count as set, so they do not wake the phone. Snoozed alarms use the snoozed time.
+- **Wi-Fi** is turned back on if the phone restarted during sleep.
+- **Known:** a mobile data packet can wake the phone from sleep.
+
 ## 2026-12-26 (video recording)
 - **Video recording** in the Camera app: a video button next to the shutter, saving MP4 with microphone sound to `~/Videos/Camera`. About 14 frames a second at 768x1024. Needs the 7.4 kernel with the encoder. Tested in a dark scene only; front and wide cameras and long recordings are not tried.
 - **Video loader** (`src/video/`) also loads the hardware encoder.

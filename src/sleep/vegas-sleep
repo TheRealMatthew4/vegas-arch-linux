@@ -27,6 +27,8 @@ async=$(cat /sys/power/pm_async)
 v7=0; case $(uname -r) in 7.*) v7=1 ;; esac
 bt=0
 wifi=
+# left behind if the phone restarts in its sleep: vegas-autosleep then turns Wi-Fi back on
+WIFI_MARK=/var/lib/vegas-sleep.wifi-off
 watchdog=
 
 restore() {
@@ -37,7 +39,7 @@ restore() {
     [ ! -d $CHK ] || [ -e $CHK/pd-chk-mt6835 ] || echo pd-chk-mt6835 > $CHK/bind
     [ $v7 = 0 ] || /usr/local/sbin/vegas74-wifi on
     # NetworkManager loops in the password handshake unless it is switched off across the sleep
-    [ "$wifi" != enabled ] || nmcli radio wifi on
+    [ "$wifi" != enabled ] || { nmcli radio wifi on && rm -f $WIFI_MARK; }
     [ $bt = 1 ] && systemctl start --no-block vegas-bt
 }
 trap restore EXIT
@@ -55,7 +57,7 @@ udevadm settle --timeout=10
 udevadm control --stop-exec-queue
 echo 0 > /sys/power/pm_async
 if [ $v7 = 1 ]; then
-    wifi=$(nmcli radio wifi); [ "$wifi" != enabled ] || nmcli radio wifi off
+    wifi=$(nmcli radio wifi); [ "$wifi" != enabled ] || { touch $WIFI_MARK; sync; nmcli radio wifi off; }
     /usr/local/sbin/vegas74-wifi off
 fi
 

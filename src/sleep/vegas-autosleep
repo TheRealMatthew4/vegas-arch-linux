@@ -13,6 +13,7 @@ DELAY = int(os.environ.get("VEGAS_SLEEP_DELAY", "120"))
 ALARM = os.environ.get("VEGAS_SLEEP_ALARM", "")
 POLL = 5
 OFF_FLAG = "/home/alarm/.config/vegas-autosleep-off"
+WIFI_MARK = "/var/lib/vegas-sleep.wifi-off"    # see vegas-sleep
 AS_USER = ["runuser", "-u", "alarm", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000", "LC_ALL=C"]
 
 
@@ -69,10 +70,48 @@ def reason_to_stay_awake():
     return None
 
 
+def open_clocks(opened):
+    """Alarms only ring while Clocks runs, and it quits when closed (also after a restart): open it, and light
+    the screen, a minute before an alarm. opened: the minute already handled. Returns the new one."""
+    try:
+        left = subprocess.run(["/usr/local/sbin/vegas-next-alarm"], capture_output=True, text=True,
+                              timeout=15).stdout.strip()
+        if not left or int(left) > 60:
+            return opened
+        minute = round((time.time() + int(left)) / 60)
+        if minute == opened:
+            return opened
+        subprocess.run(["systemd-run", "--user", "-M", "alarm@", "-q", "--collect",
+                        "/usr/local/bin/vegas-gpu", "clocks", "gnome-clocks"], timeout=20, check=True)
+        subprocess.run(["/usr/local/bin/vegas-screen", "on"], timeout=10)
+        print("opened Clocks for an alarm", flush=True)
+        return minute
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        print("could not open Clocks:", e, flush=True)
+        return opened
+
+
+def wifi_back():
+    """After a restart during sleep Wi-Fi is still switched off. NetworkManager starts after us: keep trying."""
+    for _ in range(30):
+        if not os.path.exists(WIFI_MARK):
+            return
+        if subprocess.run(["nmcli", "radio", "wifi", "on"], capture_output=True).returncode == 0:
+            os.remove(WIFI_MARK)
+            print("turned Wi-Fi back on after a restart during sleep", flush=True)
+            return
+        time.sleep(2)
+
+
 def main():
+    wifi_back()
     since = None
+    opened, polls = None, 0
     while True:
         time.sleep(POLL)
+        if polls % 3 == 0:
+            opened = open_clocks(opened)
+        polls += 1
         if reason_to_stay_awake():
             since = None
             continue
