@@ -1,5 +1,11 @@
 # Change log
 
+## 2026-12-27 (sleep with cellular on, Linux 7.4)
+- **The phone stays asleep:** after a wake that was only the modem saving its settings, the sleep service goes back to sleep. It stays up for a call, a picture message download, a screen press or an alarm.
+- **Texts** are picked up straight after a wake.
+- **Mobile data no longer wakes the phone** with the 7.4 modem driver from the same day. A text and a call each woke it in a test. In 10 minutes on the cable it was asleep for 424 seconds; battery drain is not measured.
+- **README:** says at the top that the current software is for Linux 7.4.
+
 ## 2026-12-26 (alarms and sleep)
 - **Alarms after a restart:** Clocks quits on its own when no window is open, so the sleep service now opens it and lights the screen a minute before each alarm. Seen ringing after sleep with the speaker muted; not yet checked by ear.
 - **Switched-off alarms** no longer count as set, so they do not wake the phone. Snoozed alarms use the snoozed time.

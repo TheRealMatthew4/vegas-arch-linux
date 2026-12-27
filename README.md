@@ -1,4 +1,21 @@
-# Arch Linux ARM for Motorola Moto G Power 2026 (`XT2617V` / `vegas`)
+# Arch Linux for the Motorola Moto G Power 2026, on Linux 7.4 (`XT2617V` / `vegas`)
+
+**The current software here is for Linux 7.4.** The kernel is in
+[`mt6835-linux-7.4`](https://github.com/TheRealMatthew4/mt6835-linux-7.4); this repository holds the system scripts,
+services and phone apps that run on it. The first version of this project ran on Linux 5.15, and its instructions are
+kept [further down](#earlier-bring-up-on-linux-515-history) as history.
+
+## Phone software on Linux 7.4
+
+[`src/phone/`](src/phone/) has the Phone and Messages apps and the cellular service (calls, texts, mobile data).
+[`phone/`](phone/) has the system scripts, services and desktop settings.
+
+## Calls, texts and mobile data
+
+[`modem-setup/SETUP.md`](modem-setup/SETUP.md) sets these up with files taken from your own phone, step by step,
+for a person or an AI assistant. No Motorola or MediaTek files are included. Tested on one phone and one carrier.
+
+## Earlier bring-up on Linux 5.15 (history)
 
 Non-destructive Arch Linux ARM bring-up for the **Motorola Moto G Power 2026** (`MT6835` Dimensity 6300, `Mali-G57 MC2`, `1080x2388` 120 Hz DSI display), modeled on `Mattcabrices/moto-pad-2026-arch-linux` and adapted for **RAM-only `fastboot boot` + microSD dual-boot** so internal Android storage (`userdata`, `boot_a`, `vendor_boot_a`, `lk_a`) stays 100% untouched.
 
@@ -13,17 +30,6 @@ Non-destructive Arch Linux ARM bring-up for the **Motorola Moto G Power 2026** (
 - **Built artifacts (`out/`):**
   - `out/boot-archvegas.img` — Android boot image header v4 (`Image.gz` + embedded non-destructive `/archinit`), for **RAM-only `fastboot boot`**
   - `out/archvegas-sdcard.img` — `ext4` (`LABEL=archvegas`) Arch Linux ARM rootfs pre-loaded with all `399` stock `vegas` `.ko` modules, `hci_vhci.ko`, `17 MB` stock `vegas` firmware, USB-C Ethernet (`10.55.0.1` + DHCP), and SSH key login (`out/archvegas_ed25519`)
-
-## Phone software on Linux 7.4
-
-[`src/phone/`](src/phone/) has the Phone and Messages apps and the cellular service (calls, texts, mobile data).
-[`phone/`](phone/) has the system scripts, services and desktop settings. The sections below describe the
-earlier Linux 5.15 bring-up.
-
-## Calls, texts and mobile data
-
-[`modem-setup/SETUP.md`](modem-setup/SETUP.md) sets these up with files taken from your own phone, step by step,
-for a person or an AI assistant. No Motorola or MediaTek files are included. Tested on one phone and one carrier.
 
 ## Safety Guarantees
 

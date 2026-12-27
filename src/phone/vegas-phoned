@@ -543,6 +543,7 @@ class History:
         os.replace(CALLS + ".new", CALLS)
 
 NOSLEEP = "/run/vegas-nosleep"
+BUSY = "/run/vegas-phone.busy"
 
 CONTACTS = "/var/lib/vegas-phone/contacts.json"
 
@@ -903,6 +904,7 @@ class Mail:
             if not (self.phone.data.ifc and self.phone.state["call"] == "idle"):
                 continue
             for item in [x for x in self.q["mms"] if x["next"] <= time.time()]:
+                open(BUSY, "w").close()                     # vegas-sleep waits for this
                 try:
                     self.download(item)
                     done = True
@@ -913,6 +915,8 @@ class Mail:
                     done = item["tries"] >= 12
                     if done:
                         self.phone.arrived(item["from"], "A picture message could not be downloaded", item["time"])
+                finally:
+                    os.unlink(BUSY)
                 with self.lock:
                     if done:
                         self.q["mms"].remove(item)
@@ -1502,9 +1506,14 @@ class Phone:
             self.radio_off("Cellular is off")
 
     def poll(self):
-        missing, ticks, silent = 0, 0, 0
+        missing, ticks, silent, asleep = 0, 0, 0, 0
         while True:
             time.sleep(1)
+            # this clock runs on through a sleep: after one, look for new messages at once
+            gap = time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+            if gap - asleep > 1:
+                ticks = 4
+            asleep = gap
             if self.state["radio"] != "on":
                 continue
             try:

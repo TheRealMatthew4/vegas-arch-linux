@@ -31,6 +31,21 @@ wifi=
 WIFI_MARK=/var/lib/vegas-sleep.wifi-off
 watchdog=
 
+# true if the last wake was only the modem asking for something (it saves its settings about once a minute)
+modem_wake() {
+    local irq
+    irq=$(cat /sys/power/pm_wakeup_irq 2>/dev/null) || return 1
+    awk -v n="$irq:" '$1 == n && $NF ~ /^CCIF/ {found = 1} END {exit !found}' /proc/interrupts
+}
+# false while there is a call (the phone service notices one within a second or two)
+no_call() {
+    timeout 5 python3 -c 'import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.settimeout(3)
+s.connect("/run/vegas-phone.sock")
+sys.exit(json.loads(s.makefile().readline()).get("call", "idle") != "idle")' 2>/dev/null
+}
+
 restore() {
     [ -z "$watchdog" ] || echo "$watchdog" > /proc/sys/kernel/watchdog
     udevadm control --start-exec-queue
@@ -79,8 +94,21 @@ sync
 # the stuck-processor watchdog can take a processor that is asleep in s2idle for a stuck one and panic
 watchdog=$(cat /proc/sys/kernel/watchdog)
 echo 0 > /proc/sys/kernel/watchdog
-echo mem > /sys/power/state
-rc=$?
+# like Android: serve the modem and go straight back to sleep, with everything still prepared
+modem=0
+while :; do
+    echo mem > /sys/power/state
+    rc=$?
+    [ $rc = 0 ] && modem_wake || break
+    sleep 4    # its request is served, and a call or text shows up
+    n=0; while [ -e /run/vegas-phone.busy ] && [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done    # picture message
+    [ "$(cat /run/vegas-screen/state)" = off ] || break
+    no_call || break
+    # the timed wake passed while we were up
+    [ -z "$wake" ] || [ -n "$(cat /sys/class/rtc/rtc0/wakealarm)" ] || break
+    modem=$((modem + 1))
+done
+[ $modem = 0 ] || echo "went back to sleep $modem times after waking for the modem"
 # undo the pre-sleep changes first: with them still in place the display reset had no effect
 trap - EXIT INT TERM
 restore
