@@ -11,7 +11,16 @@ if [ ! -e /run/vegas-modem-booted ] && ! systemctl is-active -q mdtest; then
   systemctl reset-failed mdtest 2>/dev/null
   systemd-run -q --unit=mdtest /usr/local/sbin/vegas-modem-start619
   for i in $(seq 1 30); do sleep 3; dmesg | grep -qE "md_state change from 3 to 4|MD_BOOT_HS._FAIL" && break; done
-  dmesg | grep -q "md_state change from 3 to 4" || exit 7
+  if ! dmesg | grep -q "md_state change from 3 to 4"; then
+    # a modem that fails its first handshake stays dead until a restart: restart once, never twice running
+    if [ ! -e /var/lib/vegas-phone/modem-restarted ]; then
+      date > /var/lib/vegas-phone/modem-restarted; sync
+      echo "modem did not start, restarting the phone once" | logger -t modem-up
+      systemctl reboot
+    fi
+    exit 7
+  fi
+  rm -f /var/lib/vegas-phone/modem-restarted
   sleep 8
 fi
 : > /run/vegas-modem-booted

@@ -1,0 +1,9 @@
+[Unit]
+Description=Tailscale on Linux 7.4 (loads tun, lifts the boot-time mask)
+After=network.target
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'modprobe tun; rm -f /run/systemd/system.control/tailscaled.service; systemctl daemon-reload; systemctl --no-block start tailscaled'
+[Install]
+WantedBy=multi-user.target

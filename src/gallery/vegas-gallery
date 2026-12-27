@@ -1,0 +1,421 @@
+#!/usr/bin/python3
+"""Photos: a touch gallery for ~/Pictures and ~/Videos.
+
+Grid by day, newest first. In the viewer: swipe left/right, pinch or double-tap to zoom, tap to hide
+the buttons, Delete moves to the trash. Videos open in the video player.
+Test aids: VEGAS_GALLERY_DIRS=a:b, VEGAS_GALLERY_SIZE=WxH, VEGAS_GALLERY_SHOT=/tmp/x.png (save the
+window and quit), VEGAS_GALLERY_OPEN=N (open item N first).
+MIT licence. Copyright (c) 2026 TheRealMatthew4
+"""
+import hashlib
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("GdkPixbuf", "2.0")
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Graphene, Gtk
+
+APP_ID = "org.vegas.Photos"
+IMAGES = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+VIDEOS = (".mp4", ".mkv", ".webm", ".mov", ".3gp")
+DIRS = [os.path.expanduser(d) for d in os.environ.get("VEGAS_GALLERY_DIRS", "~/Pictures:~/Videos").split(":")]
+CACHE = os.path.expanduser("~/.cache/vegas-gallery")
+
+CSS = """
+window.vegas-gallery { background-color: #0d1119; color: #eef2f8; }
+window.vegas-gallery headerbar { background: #0d1119; color: #eef2f8; min-height: 36px; border: none; box-shadow: none; }
+.title { font-size: 24px; font-weight: 800; padding: 6px 14px; }
+.day { font-size: 15px; font-weight: 700; color: rgba(238, 242, 248, 0.65); padding: 14px 14px 6px 14px; }
+.tile { background: rgba(255, 255, 255, 0.06); border: none; box-shadow: none; padding: 0; border-radius: 10px; }
+.tile:active { opacity: 0.6; }
+.badge { background: rgba(0, 0, 0, 0.55); border-radius: 999px; padding: 6px; color: #ffffff; }
+.viewer { background: #000000; }
+.bar { background: rgba(0, 0, 0, 0.55); padding: 8px; }
+.bar label { color: #ffffff; }
+.act { background: rgba(255, 255, 255, 0.12); border: none; box-shadow: none; border-radius: 18px; min-height: 56px; min-width: 56px; padding: 0 16px; color: #eef2f8; font-weight: 700; }
+.act:active { background: rgba(255, 255, 255, 0.28); }
+.danger { color: #ff9a9a; }
+.sure { background: #d9363e; color: #ffffff; }
+.empty { font-size: 17px; color: rgba(238, 242, 248, 0.6); }
+"""
+
+
+def scan():
+    items = []
+    for top in DIRS:
+        for root, dirs, files in os.walk(top):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            for name in files:
+                ext = os.path.splitext(name)[1].lower()
+                if name.startswith(".") or ext not in IMAGES + VIDEOS:
+                    continue
+                path = os.path.join(root, name)
+                try:
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                if st.st_size:
+                    items.append((st.st_mtime, path, ext in VIDEOS))
+    return sorted(items, reverse=True)
+
+
+def day_name(stamp):
+    day = time.localtime(stamp)[:3]
+    if day == time.localtime()[:3]:
+        return "Today"
+    if day == time.localtime(time.time() - 86400)[:3]:
+        return "Yesterday"
+    return time.strftime("%A, %B %-d", time.localtime(stamp))
+
+
+def load(path, limit):
+    """Upright pixbuf no larger than limit on either side."""
+    info, w, h = GdkPixbuf.Pixbuf.get_file_info(path)
+    if info is None:
+        raise GLib.Error("not an image")
+    if max(w, h) > limit:
+        pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, limit, limit, True)
+    else:
+        pix = GdkPixbuf.Pixbuf.new_from_file(path)
+    return pix.apply_embedded_orientation() or pix
+
+
+def thumbnail(mtime, path, video, side):
+    """Square thumbnail, cached on disk. None if it cannot be made."""
+    key = hashlib.sha1(f"{path}|{mtime}|{side}".encode()).hexdigest()
+    cached = os.path.join(CACHE, key + ".png")
+    try:
+        if os.path.exists(cached):
+            return GdkPixbuf.Pixbuf.new_from_file(cached)
+        source = path
+        if video:
+            source = cached + ".frame.jpg"
+            os.spawnlp(os.P_WAIT, "ffmpeg", "ffmpeg", "-loglevel", "quiet", "-y", "-i", path,
+                       "-frames:v", "1", "-vf", "scale=640:-2", source)
+        _, w, h = GdkPixbuf.Pixbuf.get_file_info(source)
+        scale = side / min(w, h)
+        pix = GdkPixbuf.Pixbuf.new_from_file_at_scale(source, round(w * scale), round(h * scale), True)
+        pix = pix.apply_embedded_orientation() or pix
+        s = min(pix.get_width(), pix.get_height())
+        pix = pix.new_subpixbuf((pix.get_width() - s) // 2, (pix.get_height() - s) // 2, s, s).copy()
+        pix.savev(cached, "png", [], [])
+        if video:
+            os.unlink(source)
+        return pix
+    except (GLib.Error, OSError, TypeError, ZeroDivisionError):
+        return None
+
+
+class Zoom(Gtk.Widget):
+    """One picture that fits the widget, zooms about a point and pans."""
+
+    def __init__(self, on_swipe, on_tap):
+        super().__init__(hexpand=True, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
+        self.on_swipe, self.on_tap = on_swipe, on_tap
+        self.tex = None
+        self.reset()
+        pinch = Gtk.GestureZoom()
+        pinch.connect("begin", self.pinch_begin)
+        pinch.connect("scale-changed", self.pinch_change)
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.drag_begin)
+        drag.connect("drag-update", self.drag_update)
+        drag.connect("drag-end", self.drag_end)
+        click = Gtk.GestureClick()
+        click.connect("released", self.released)
+        for g in (pinch, drag, click):
+            self.add_controller(g)
+        pinch.group(drag)
+        self.tap_timer = 0
+        self.pinching = False
+
+    def reset(self):
+        self.scale, self.x, self.y, self.slide = 1.0, 0.0, 0.0, 0.0
+
+    def show_texture(self, tex):
+        self.tex = tex
+        self.reset()
+        self.queue_draw()
+
+    def fitted(self):
+        w, h = self.get_width(), self.get_height()
+        f = min(w / self.tex.get_width(), h / self.tex.get_height())
+        return self.tex.get_width() * f * self.scale, self.tex.get_height() * f * self.scale
+
+    def clamp(self):
+        if not self.tex:
+            return
+        pw, ph = self.fitted()
+        mx, my = max(0, (pw - self.get_width()) / 2), max(0, (ph - self.get_height()) / 2)
+        self.x, self.y = min(mx, max(-mx, self.x)), min(my, max(-my, self.y))
+
+    def do_snapshot(self, snap):
+        if not self.tex:
+            return
+        pw, ph = self.fitted()
+        r = Graphene.Rect().init((self.get_width() - pw) / 2 + self.x + self.slide,
+                                 (self.get_height() - ph) / 2 + self.y, pw, ph)
+        snap.append_texture(self.tex, r)
+
+    def zoom_to(self, scale, cx, cy, start=None):
+        s0, x0, y0 = start or (self.scale, self.x, self.y)
+        scale = min(8.0, max(1.0, scale))
+        dx, dy = cx - self.get_width() / 2, cy - self.get_height() / 2
+        self.x, self.y = dx - (dx - x0) * scale / s0, dy - (dy - y0) * scale / s0
+        self.scale = scale
+        self.clamp()
+        self.queue_draw()
+
+    def pinch_begin(self, g, _seq):
+        self.pinching = True
+        ok, cx, cy = g.get_bounding_box_center()
+        self.pinch_start = (self.scale, self.x, self.y)
+        self.center = (cx, cy) if ok else (self.get_width() / 2, self.get_height() / 2)
+
+    def pinch_change(self, _g, factor):
+        self.zoom_to(self.pinch_start[0] * factor, *self.center, start=self.pinch_start)
+
+    def drag_begin(self, *_):
+        self.pinching = False
+        self.pan_start = (self.x, self.y)
+
+    def drag_update(self, _g, dx, dy):
+        if self.pinching:
+            return
+        if self.scale > 1.01:
+            self.x, self.y = self.pan_start[0] + dx, self.pan_start[1] + dy
+            self.clamp()
+        else:
+            self.slide = dx
+        self.queue_draw()
+
+    def drag_end(self, _g, dx, dy):
+        slide, self.slide = self.slide, 0.0
+        self.queue_draw()
+        if not self.pinching and self.scale <= 1.01 and abs(slide) > self.get_width() * 0.18:
+            self.on_swipe(1 if slide < 0 else -1)
+
+    def released(self, g, n, x, y):
+        if self.tap_timer:
+            GLib.source_remove(self.tap_timer)
+            self.tap_timer = 0
+        if self.pinching or abs(self.slide) > 8:
+            return
+        if n == 2:
+            self.zoom_to(1.0 if self.scale > 1.01 else 3.0, x, y)
+        elif n == 1:
+            self.tap_timer = GLib.timeout_add(280, self.single_tap)
+
+    def single_tap(self):
+        self.tap_timer = 0
+        self.on_tap()
+        return False
+
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="Photos")
+        self.add_css_class("vegas-gallery")
+        size = os.environ.get("VEGAS_GALLERY_SIZE")
+        if size:
+            self.set_default_size(*[int(v) for v in size.split("x")])
+        else:
+            self.maximize()
+        self.items, self.index, self.built = [], 0, None
+        self.pool = ThreadPoolExecutor(max_workers=3)
+        self.generation = 0
+
+        self.stack = Gtk.Stack()
+        self.grid_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_bottom=20)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=self.grid_box)
+        self.stack.add_named(scroll, "grid")
+
+        self.zoom = Zoom(self.step, self.toggle_bars)
+        overlay = Gtk.Overlay(child=self.zoom)
+        overlay.add_css_class("viewer")
+        self.top = Gtk.Box(spacing=12, valign=Gtk.Align.START)
+        self.top.add_css_class("bar")
+        self.top.append(self.button("go-previous-symbolic", None, self.back))
+        self.caption = Gtk.Label(hexpand=True, xalign=0, ellipsize=3)
+        self.top.append(self.caption)
+        self.bottom = Gtk.Box(spacing=12, valign=Gtk.Align.END, halign=Gtk.Align.FILL, homogeneous=True)
+        self.bottom.add_css_class("bar")
+        self.bottom.append(self.button("go-previous-symbolic", None, lambda: self.step(-1)))
+        self.play = self.button("media-playback-start-symbolic", "Play", self.open_video)
+        self.bottom.append(self.play)
+        self.delete = self.button("user-trash-symbolic", "Delete", self.ask_delete)
+        self.delete.add_css_class("danger")
+        self.bottom.append(self.delete)
+        self.bottom.append(self.button("go-next-symbolic", None, lambda: self.step(1)))
+        overlay.add_overlay(self.top)
+        overlay.add_overlay(self.bottom)
+        self.stack.add_named(overlay, "view")
+        self.set_child(self.stack)
+
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.key)
+        self.add_controller(keys)
+        self.connect("notify::is-active", lambda *_: self.is_active() and self.refresh())
+        self.refresh()
+
+    def button(self, icon, text, action):
+        box = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+        box.append(Gtk.Image(icon_name=icon, pixel_size=24))
+        if text:
+            box.append(Gtk.Label(label=text))
+        b = Gtk.Button(child=box)
+        b.add_css_class("act")
+        b.label = box.get_last_child() if text else None
+        b.connect("clicked", lambda *_: action())
+        return b
+
+    # grid
+    def refresh(self):
+        items = scan()
+        if items == self.built:
+            return
+        self.items = self.built = items
+        self.generation += 1
+        while child := self.grid_box.get_first_child():
+            self.grid_box.remove(child)
+        title = Gtk.Label(label="Photos", xalign=0)
+        title.add_css_class("title")
+        self.grid_box.append(title)
+        if not items:
+            empty = Gtk.Label(label="No photos or videos yet.\nPictures you take show up here.",
+                              justify=Gtk.Justification.CENTER, margin_top=80)
+            empty.add_css_class("empty")
+            self.grid_box.append(empty)
+            return
+        width = self.get_width() or int(os.environ.get("VEGAS_GALLERY_SIZE", "412x900").split("x")[0])
+        cols = max(3, width // 130)
+        side = (width - 4 * (cols + 1)) // cols
+        day, grid, n = None, None, 0
+        for i, (mtime, path, video) in enumerate(items):
+            if day_name(mtime) != day:
+                day, n = day_name(mtime), 0
+                label = Gtk.Label(label=day, xalign=0)
+                label.add_css_class("day")
+                self.grid_box.append(label)
+                grid = Gtk.Grid(row_spacing=4, column_spacing=4, margin_start=4)
+                self.grid_box.append(grid)
+            pic = Gtk.Picture(content_fit=Gtk.ContentFit.COVER, can_shrink=True)
+            over = Gtk.Overlay(child=pic)
+            over.set_size_request(side, side)
+            if video:
+                badge = Gtk.Image(icon_name="media-playback-start-symbolic", pixel_size=22,
+                                  halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+                badge.add_css_class("badge")
+                over.add_overlay(badge)
+            tile = Gtk.Button(child=over, overflow=Gtk.Overflow.HIDDEN)
+            tile.add_css_class("tile")
+            tile.connect("clicked", lambda _b, i=i: self.view(i))
+            grid.attach(tile, n % cols, n // cols, 1, 1)
+            n += 1
+            self.pool.submit(self.make_thumb, self.generation, pic, mtime, path, video, side * 2)
+
+    def make_thumb(self, generation, pic, mtime, path, video, side):
+        if generation != self.generation:
+            return
+        pix = thumbnail(mtime, path, video, side)
+        if pix:
+            GLib.idle_add(lambda: pic.set_paintable(Gdk.Texture.new_for_pixbuf(pix)))
+
+    # viewer
+    def view(self, index):
+        self.index = index
+        mtime, path, video = self.items[index]
+        try:
+            pix = thumbnail(mtime, path, True, 1080) if video else load(path, 3200)
+        except GLib.Error:
+            pix = None
+        self.zoom.show_texture(Gdk.Texture.new_for_pixbuf(pix) if pix else None)
+        self.caption.set_label(f"{day_name(mtime)}, {time.strftime('%-I:%M %p', time.localtime(mtime))}"
+                               f"   {index + 1} of {len(self.items)}")
+        self.play.set_visible(video)
+        self.disarm()
+        self.stack.set_visible_child_name("view")
+
+    def step(self, by):
+        if 0 <= self.index + by < len(self.items):
+            self.view(self.index + by)
+
+    def back(self):
+        self.stack.set_visible_child_name("grid")
+        self.zoom.show_texture(None)
+
+    def toggle_bars(self):
+        show = not self.top.get_visible()
+        self.top.set_visible(show)
+        self.bottom.set_visible(show)
+
+    def open_video(self):
+        Gtk.FileLauncher.new(Gio.File.new_for_path(self.items[self.index][1])).launch(self, None, None)
+
+    def disarm(self):
+        self.armed = False
+        self.delete.label.set_label("Delete")
+        self.delete.remove_css_class("sure")
+
+    def ask_delete(self):
+        if not self.armed:
+            self.armed = True
+            self.delete.label.set_label("Tap again")
+            self.delete.add_css_class("sure")
+            return
+        try:
+            Gio.File.new_for_path(self.items[self.index][1]).trash(None)
+        except GLib.Error as err:
+            self.caption.set_label(f"Could not delete: {err.message}")
+            return
+        index = self.index
+        self.refresh()
+        if self.items:
+            self.view(min(index, len(self.items) - 1))
+        else:
+            self.back()
+
+    def key(self, _c, keyval, *_):
+        if self.stack.get_visible_child_name() == "view":
+            if keyval == Gdk.KEY_Escape:
+                self.back()
+            elif keyval in (Gdk.KEY_Left, Gdk.KEY_Right):
+                self.step(-1 if keyval == Gdk.KEY_Left else 1)
+            return True
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.win = None
+
+    def do_activate(self):
+        if not self.win:
+            os.makedirs(CACHE, exist_ok=True)
+            css = Gtk.CssProvider()
+            css.load_from_string(CSS)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                      Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            self.win = Window(self)
+            if os.environ.get("VEGAS_GALLERY_OPEN"):
+                GLib.timeout_add(1500, lambda: self.win.view(int(os.environ["VEGAS_GALLERY_OPEN"])))
+            if os.environ.get("VEGAS_GALLERY_SHOT"):
+                GLib.timeout_add(int(os.environ.get("VEGAS_GALLERY_WAIT", "4000")), self.snap)
+        self.win.present()
+
+    def snap(self):
+        w = self.win
+        snap = Gtk.Snapshot()
+        Gtk.WidgetPaintable.new(w).snapshot(snap, w.get_width(), w.get_height())
+        w.get_native().get_renderer().render_texture(snap.to_node(), None).save_to_png(
+            os.environ["VEGAS_GALLERY_SHOT"])
+        self.quit()
+
+
+if __name__ == "__main__":
+    App().run(None)

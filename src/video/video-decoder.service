@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 TheRealMatthew4
+[Unit]
+# (no vegas- prefix on the unit: the boot script blocks unknown vegas-* units on this kernel)
+Description=Hardware video decoder
+After=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/vegas-video
+
+[Install]
+WantedBy=multi-user.target

@@ -6,4 +6,5 @@ if [ "$1" = open ]; then
     *) exec gtk-launch org.vegas.Phone ;;
   esac
 fi
-cat /run/vegas-phone-badge 2>/dev/null || echo '{"text": ""}'
+# nothing in the top bar: missed calls and texts are notifications (swipe away, or tap to open)
+echo '{"text": ""}'

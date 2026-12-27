@@ -1388,12 +1388,6 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             pwr_grp.add(row)
 
         add_pwr(
-            "Boot Android (Infinity-X)",
-            "Verify stock boot_a and reboot into Android",
-            "Boot Android",
-            ["sudo", "/usr/local/sbin/boot-android"],
-        )
-        add_pwr(
             "Reboot to Fastboot",
             "Enter bootloader fastboot mode",
             "Fastboot",

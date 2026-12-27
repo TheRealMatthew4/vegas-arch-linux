@@ -1,0 +1,314 @@
+diff -ru ffmpeg-9.1.orig/libavcodec/v4l2_buffers.c ffmpeg-9.1/libavcodec/v4l2_buffers.c
+--- ffmpeg-9.1.orig/libavcodec/v4l2_buffers.c	2026-11-19 19:01:47.000000000 -0500
++++ ffmpeg-9.1/libavcodec/v4l2_buffers.c	2026-12-26 16:50:36.050433989 -0500
+@@ -22,11 +22,13 @@
+  */
+ 
+ #include <linux/videodev2.h>
++#include <fcntl.h>
+ #include <sys/ioctl.h>
+ #include <sys/mman.h>
+ #include <unistd.h>
+ #include <fcntl.h>
+ #include <poll.h>
++#include <drm_fourcc.h>
+ #include "libavcodec/avcodec.h"
+ #include "libavutil/attributes.h"
+ #include "libavutil/pixdesc.h"
+@@ -59,7 +61,10 @@
+ 
+     if (s->avctx->pkt_timebase.num)
+         return s->avctx->pkt_timebase;
+-    return s->avctx->time_base;
++    if (s->avctx->time_base.num)
++        return s->avctx->time_base;
++    /* a caller that sets neither must still get its timestamps back */
++    return v4l2_timebase;
+ }
+ 
+ static inline void v4l2_set_pts(V4L2Buffer *out, int64_t pts)
+@@ -73,6 +78,11 @@
+     v4l2_pts = av_rescale_q(pts, v4l2_get_timebase(out), v4l2_timebase);
+     out->buf.timestamp.tv_usec = v4l2_pts % USEC_PER_SEC;
+     out->buf.timestamp.tv_sec = v4l2_pts / USEC_PER_SEC;
++    /* the kernel takes tv_usec as unsigned: keep it in range before zero too */
++    if (out->buf.timestamp.tv_usec < 0) {
++        out->buf.timestamp.tv_usec += USEC_PER_SEC;
++        out->buf.timestamp.tv_sec--;
++    }
+ }
+ 
+ static inline int64_t v4l2_get_pts(V4L2Buffer *avbuf)
+@@ -252,6 +262,8 @@
+             }
+             else if (avbuf->context->streamon)
+                 ff_v4l2_buffer_enqueue(avbuf);
++            else
++                avbuf->status = V4L2BUF_AVAILABLE; /* queued at the next start */
+         }
+ 
+         av_refstruct_unref(&avbuf->context_ref);
+@@ -438,6 +450,48 @@
+     return v4l2_buffer_swframe_to_buf(frame, out);
+ }
+ 
++/* one NV12 buffer as one DRM layer with two planes */
++static int v4l2_buffer_buf_to_drmframe(AVFrame *frame, V4L2Buffer *avbuf)
++{
++    V4L2m2mContext *s = buf_to_m2mctx(avbuf);
++    const struct v4l2_format *fmt = &avbuf->context->format;
++    const int mp = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type);
++    const unsigned pitch  = avbuf->plane_info[0].bytesperline;
++    const unsigned height = mp ? fmt->fmt.pix_mp.height : fmt->fmt.pix.height;
++    AVDRMFrameDescriptor *d = &avbuf->drm_frame;
++    int ret;
++
++    if (avbuf->num_planes != 1 || !avbuf->drm_fd1)
++        return AVERROR(EINVAL);
++
++    memset(d, 0, sizeof(*d));
++    d->nb_objects = 1;
++    d->objects[0].fd = avbuf->drm_fd1 - 1;
++    d->objects[0].size = avbuf->plane_info[0].length;
++    d->objects[0].format_modifier = DRM_FORMAT_MOD_LINEAR;
++    d->nb_layers = 1;
++    d->layers[0].format = DRM_FORMAT_NV12;
++    d->layers[0].nb_planes = 2;
++    d->layers[0].planes[0].pitch = pitch;
++    d->layers[0].planes[1].offset = pitch * height;
++    d->layers[0].planes[1].pitch = pitch;
++
++    frame->buf[0] = av_buffer_create((uint8_t *)d, sizeof(*d), v4l2_free_buffer,
++                                     avbuf, AV_BUFFER_FLAG_READONLY);
++    if (!frame->buf[0])
++        return AVERROR(ENOMEM);
++    ret = v4l2_buf_increase_ref(avbuf);
++    if (ret) {
++        av_buffer_unref(&frame->buf[0]);
++        return ret;
++    }
++    frame->data[0] = (uint8_t *)d;
++    frame->format = AV_PIX_FMT_DRM_PRIME;
++    s->avctx->sw_pix_fmt = AV_PIX_FMT_NV12;
++
++    return 0;
++}
++
+ int ff_v4l2_buffer_buf_to_avframe(AVFrame *frame, V4L2Buffer *avbuf)
+ {
+     int ret;
+@@ -445,7 +499,10 @@
+     av_frame_unref(frame);
+ 
+     /* 1. get references to the actual data */
+-    ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
++    if (buf_to_m2mctx(avbuf)->output_drm)
++        ret = v4l2_buffer_buf_to_drmframe(frame, avbuf);
++    else
++        ret = v4l2_buffer_buf_to_swframe(frame, avbuf);
+     if (ret)
+         return ret;
+ 
+@@ -465,6 +522,17 @@
+     frame->width = avbuf->context->width;
+     frame->sample_aspect_ratio = avbuf->context->sample_aspect_ratio;
+ 
++    if (buf_to_m2mctx(avbuf)->output_drm) {
++        /* an opaque buffer cannot be cropped: give its full height and say what to cut */
++        const int h = V4L2_TYPE_IS_MULTIPLANAR(avbuf->buf.type) ?
++            avbuf->context->format.fmt.pix_mp.height : avbuf->context->format.fmt.pix.height;
++
++        if (h > frame->height) {
++            frame->crop_bottom = h - frame->height;
++            frame->height = h;
++        }
++    }
++
+     /* 3. report errors upstream */
+     if (avbuf->buf.flags & V4L2_BUF_FLAG_ERROR) {
+         av_log(logger(avbuf), AV_LOG_ERROR, "%s: driver decode error\n", avbuf->context->name);
+@@ -570,6 +638,17 @@
+     if (V4L2_TYPE_IS_OUTPUT(ctx->type))
+         return 0;
+ 
++    if (buf_to_m2mctx(avbuf)->output_drm) {
++        struct v4l2_exportbuffer exp = {
++            .type = ctx->type, .index = index, .flags = O_RDONLY,
++        };
++
++        if (ioctl(buf_to_m2mctx(avbuf)->fd, VIDIOC_EXPBUF, &exp) < 0)
++            return AVERROR(errno);
++        fcntl(exp.fd, F_SETFD, FD_CLOEXEC);
++        avbuf->drm_fd1 = exp.fd + 1;
++    }
++
+     if (V4L2_TYPE_IS_MULTIPLANAR(ctx->type)) {
+         avbuf->buf.m.planes = avbuf->planes;
+         avbuf->buf.length   = avbuf->num_planes;
+diff -ru ffmpeg-9.1.orig/libavcodec/v4l2_buffers.h ffmpeg-9.1/libavcodec/v4l2_buffers.h
+--- ffmpeg-9.1.orig/libavcodec/v4l2_buffers.h	2026-08-03 18:14:47.000000000 -0400
++++ ffmpeg-9.1/libavcodec/v4l2_buffers.h	2026-12-26 16:48:06.041340363 -0500
+@@ -29,6 +29,7 @@
+ #include <linux/videodev2.h>
+ 
+ #include "libavutil/frame.h"
++#include "libavutil/hwcontext_drm.h"
+ #include "packet.h"
+ 
+ enum V4L2Buffer_status {
+@@ -66,6 +67,10 @@
+     int flags;
+     enum V4L2Buffer_status status;
+ 
++    /* capture buffers handed out as DRM PRIME; fd + 1, 0 if not exported */
++    int drm_fd1;
++    AVDRMFrameDescriptor drm_frame;
++
+ } V4L2Buffer;
+ 
+ /**
+diff -ru ffmpeg-9.1.orig/libavcodec/v4l2_context.c ffmpeg-9.1/libavcodec/v4l2_context.c
+--- ffmpeg-9.1.orig/libavcodec/v4l2_context.c	2026-08-03 18:14:47.000000000 -0400
++++ ffmpeg-9.1/libavcodec/v4l2_context.c	2026-12-26 16:48:06.043700431 -0500
+@@ -459,6 +459,10 @@
+                 if (munmap(p->mm_addr, p->length) < 0)
+                     av_log(logger(ctx), AV_LOG_ERROR, "%s unmap plane (%s))\n", ctx->name, av_err2str(AVERROR(errno)));
+         }
++        if (buffer->drm_fd1) {
++            close(buffer->drm_fd1 - 1);
++            buffer->drm_fd1 = 0;
++        }
+     }
+ 
+     return ioctl(ctx_to_m2mctx(ctx)->fd, VIDIOC_REQBUFS, &req);
+diff -ru ffmpeg-9.1.orig/libavcodec/v4l2_m2m_dec.c ffmpeg-9.1/libavcodec/v4l2_m2m_dec.c
+--- ffmpeg-9.1.orig/libavcodec/v4l2_m2m_dec.c	2026-08-03 18:14:47.000000000 -0400
++++ ffmpeg-9.1/libavcodec/v4l2_m2m_dec.c	2026-12-26 16:48:06.045077730 -0500
+@@ -29,6 +29,7 @@
+ #include "libavcodec/avcodec.h"
+ #include "codec_internal.h"
+ #include "libavcodec/decode.h"
++#include "hwconfig.h"
+ 
+ #include "v4l2_context.h"
+ #include "v4l2_m2m.h"
+@@ -63,8 +64,15 @@
+     }
+ 
+     /* 2.1 update the AVCodecContext */
+-    avctx->pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
+-    capture->av_pix_fmt = avctx->pix_fmt;
++    capture->av_pix_fmt = ff_v4l2_format_v4l2_to_avfmt(capture->format.fmt.pix_mp.pixelformat, AV_CODEC_ID_RAWVIDEO);
++    if (s->output_drm) {
++        if (capture->av_pix_fmt != AV_PIX_FMT_NV12) {
++            av_log(avctx, AV_LOG_ERROR, "DRM PRIME output needs NV12 from the driver\n");
++            return AVERROR(ENOSYS);
++        }
++        avctx->sw_pix_fmt = capture->av_pix_fmt;
++    } else
++        avctx->pix_fmt = capture->av_pix_fmt;
+ 
+     /* 3. set the crop parameters */
+     selection.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+@@ -92,6 +100,15 @@
+         }
+     }
+ 
++    /* buffers that came back while stopped (after a flush) */
++    for (int i = 0; i < capture->num_buffers; i++) {
++        if (capture->buffers[i].status != V4L2BUF_AVAILABLE)
++            continue;
++        ret = ff_v4l2_buffer_enqueue(&capture->buffers[i]);
++        if (ret < 0)
++            return ret;
++    }
++
+     /* 5. start the capture process */
+     ret = ff_v4l2_context_set_status(capture, VIDIOC_STREAMON);
+     if (ret) {
+@@ -206,6 +223,18 @@
+     capture->av_pix_fmt = avctx->pix_fmt;
+ 
+     s->avctx = avctx;
++
++    {
++        const enum AVPixelFormat fmts[] = { AV_PIX_FMT_DRM_PRIME, AV_PIX_FMT_NV12,
++                                            AV_PIX_FMT_NONE };
++
++        ret = ff_get_format(avctx, fmts);
++        s->output_drm = ret == AV_PIX_FMT_DRM_PRIME;
++        if (s->output_drm) {
++            avctx->pix_fmt = AV_PIX_FMT_DRM_PRIME;
++            capture->av_pix_fmt = AV_PIX_FMT_NV12;
++        }
++    }
+     ret = ff_v4l2_m2m_codec_init(priv);
+     if (ret) {
+         av_log(avctx, AV_LOG_ERROR, "can't configure decoder\n");
+@@ -215,6 +244,32 @@
+     return v4l2_prepare_decoder(s);
+ }
+ 
++static void v4l2_decode_flush(AVCodecContext *avctx)
++{
++    V4L2m2mContext *s = ((V4L2m2mPriv*)avctx->priv_data)->context;
++    V4L2Context *const capture = &s->capture;
++    V4L2Context *const output = &s->output;
++
++    av_packet_unref(&s->buf_pkt);
++
++    /* stopping a queue takes all of its buffers back from the driver */
++    if (output->streamon)
++        ff_v4l2_context_set_status(output, VIDIOC_STREAMOFF);
++    if (capture->streamon)
++        ff_v4l2_context_set_status(capture, VIDIOC_STREAMOFF);
++    for (int i = 0; i < output->num_buffers; i++)
++        if (output->buffers[i].status == V4L2BUF_IN_DRIVER)
++            output->buffers[i].status = V4L2BUF_AVAILABLE;
++    if (capture->buffers)
++        for (int i = 0; i < capture->num_buffers; i++)
++            if (capture->buffers[i].status == V4L2BUF_IN_DRIVER)
++                capture->buffers[i].status = V4L2BUF_AVAILABLE;
++
++    s->draining = 0;
++    output->done = 0;
++    capture->done = 0;
++}
++
+ static av_cold int v4l2_decode_close(AVCodecContext *avctx)
+ {
+     return ff_v4l2_m2m_codec_end(avctx->priv_data);
+@@ -238,6 +293,11 @@
+         .version    = LIBAVUTIL_VERSION_INT, \
+     };
+ 
++static const AVCodecHWConfigInternal *const v4l2_m2m_hw_configs[] = {
++    HW_CONFIG_INTERNAL(DRM_PRIME),
++    NULL
++};
++
+ #define M2MDEC(NAME, LONGNAME, CODEC, bsf_name) \
+     M2MDEC_CLASS(NAME) \
+     const FFCodec ff_ ## NAME ## _v4l2m2m_decoder = { \
+@@ -250,6 +310,8 @@
+         .init           = v4l2_decode_init, \
+         FF_CODEC_RECEIVE_FRAME_CB(v4l2_receive_frame), \
+         .close          = v4l2_decode_close, \
++        .flush          = v4l2_decode_flush, \
++        .hw_configs     = v4l2_m2m_hw_configs, \
+         .bsfs           = bsf_name, \
+         .p.capabilities = AV_CODEC_CAP_HARDWARE | AV_CODEC_CAP_DELAY | AV_CODEC_CAP_AVOID_PROBING, \
+         .caps_internal  = FF_CODEC_CAP_NOT_INIT_THREADSAFE | \
+diff -ru ffmpeg-9.1.orig/libavcodec/v4l2_m2m.h ffmpeg-9.1/libavcodec/v4l2_m2m.h
+--- ffmpeg-9.1.orig/libavcodec/v4l2_m2m.h	2026-08-03 18:14:47.000000000 -0400
++++ ffmpeg-9.1/libavcodec/v4l2_m2m.h	2026-12-26 16:48:06.041510797 -0500
+@@ -54,6 +54,9 @@
+     atomic_uint refcount;
+     int reinit;
+ 
++    /* hand out capture buffers as DRM PRIME frames */
++    int output_drm;
++
+     /* null frame/packet received */
+     int draining;
+     AVPacket buf_pkt;

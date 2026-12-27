@@ -1,5 +1,14 @@
 # Change log
 
+## 2026-12-26 (video, charging, Photos)
+- **Hardware video decoding** (`src/video/`): loader service, FFmpeg patch and Firefox settings. H.264 only in Firefox.
+- **Photos app** (`src/gallery/`): a touch gallery. Its touch gestures are not yet tested.
+- **9 V charging:** the charge guard caps input to what a USB PD charger offers. Needs the 7.4 kernel from the same day.
+- **Calls and texts:** missed calls and messages are notifications now, not a number in the top bar.
+- **Modem** that fails to start: the phone restarts once by itself to try again.
+- **Tailscale** has a service that starts it on 7.4.
+- **Android** is picked from the start-up menu; the Boot Android entries are gone.
+
 ## 2026-12-26
 - **Sleep with cellular on:** fixes for a crash going to sleep; the phone restarts itself after a kernel panic and does not sleep while the modem is starting. Tested with short sleeps only.
 - **eSIM manager** works on Linux 7.4, with a new screen. Adding a profile is not yet tested on 7.4.

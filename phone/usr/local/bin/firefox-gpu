@@ -10,6 +10,10 @@ if [ "${ARCHPAD_FF_HWDEC:-1}" != 0 ] && [ -e "$SHIM" ] && [ -e "$FFR" ] && [ -w 
   # i420: Firefox only takes planar frames from FFmpeg
   export LD_PRELOAD=$SHIM:$FFR${LD_PRELOAD:+:$LD_PRELOAD} MTK_V4L2_SHIM_FORMAT=i420
 fi
+# Hardware video decoding: a libavcodec that hands Firefox the decoder's frames directly
+if [ -e /usr/local/lib/vegas-ffmpeg/libavcodec.so.63 ]; then
+  export LD_LIBRARY_PATH=/usr/local/lib/vegas-ffmpeg${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH} VEGAS_V4L2=1
+fi
 FF=/usr/lib/firefox/firefox-hybris
 if [ -z "$WAYLAND_DISPLAY" ] && [ -S "/run/user/$(id -u)/wayland-0" ]; then export WAYLAND_DISPLAY=wayland-0; fi
 if [ -x "$FF" ] && [ -n "$WAYLAND_DISPLAY" ] && pgrep -f 'graphics.allocator@4.0-service' >/dev/null; then

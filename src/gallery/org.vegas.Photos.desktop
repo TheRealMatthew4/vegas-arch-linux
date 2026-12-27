@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Photos
+Comment=Touch photo gallery
+Exec=/usr/local/bin/vegas-gpu gallery /usr/local/bin/vegas-gallery
+Icon=org.vegas.Photos
+Terminal=false
+Categories=Graphics;Viewer;
+StartupNotify=true
+X-Purism-FormFactor=Workstation;Mobile;

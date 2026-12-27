@@ -489,8 +489,19 @@ def notify(title, text, app="Messages"):
     """A notification that stays in the notification shade until it is dismissed."""
     subprocess.run(["/usr/local/bin/vegas-vibrate", "400"], check=False)
     icon = "mail-unread-symbolic" if app == "Messages" else "call-missed-symbolic"
-    subprocess.run(["runuser", "-u", "alarm", "--", "env"] + USER_ENV +
-                   ["notify-send", "-a", app, "-u", "critical", "-i", icon, title, text[:120]], check=False)
+    args = ["notify-send", "-a", app, "-u", "critical", "-i", icon]
+    if app != "Phone":
+        as_user(*args, title, text[:120], check=False)
+        return
+
+    def wait():
+        # tapping it opens Phone; swiping it away just dismisses it
+        got = as_user(*args, "-A", "default=Open", title, text[:120], check=False, capture_output=True, text=True)
+        if got.stdout.strip() == "default":
+            as_user("systemd-run", "--user", "--collect", "--quiet", "gtk-launch", "org.vegas.Phone",
+                    check=False, capture_output=True)
+
+    threading.Thread(target=wait, daemon=True).start()
 
 CALLS = "/var/lib/vegas-phone/calls.json"
 

@@ -50,6 +50,16 @@ def vbus_stat():
     return None
 
 
+def pd_contract():
+    """(volts_uV, amps_uA) of a USB PD contract above 5 V, else None (no tcpm port on the normal kernel)."""
+    for d in __import__("glob").glob("/sys/class/power_supply/tcpm-source-psy-*/"):
+        if rd(d + "online", "0") != "0":
+            v, i = int(rd(d + "voltage_now", "0")), int(rd(d + "current_max", "0"))
+            if v > 5_000_000 and i > 0:
+                return v, i
+    return None
+
+
 def main():
     global FULL_I
     if not os.path.exists(REGS):
@@ -77,12 +87,15 @@ def main():
         wr(C + "constant_charge_voltage", cv)
         wr(C + "constant_charge_current", ichg)
         vs = vbus_stat()
-        if vs in INPUT:
+        pd = pd_contract()
+        if pd:                                   # never draw more than the adapter offered, 2 A at most
+            wr(C + "input_current_limit", min(pd[1], 2_000_000))
+        elif vs in INPUT:
             wr(C + "input_current_limit", INPUT[vs])
-        state = (zone, vs)
+        state = (zone, vs, pd)
         if state != last:
             print(f"battery {t:.1f} C: {zone} (CV {cv/1e6:.3f} V, charge {ichg/1e3:.0f} mA); "
-                  f"source {vs} -> input {INPUT.get(vs, 0)/1e3:.0f} mA", flush=True)
+                  f"source {vs}, PD {pd} -> input limit {rd(C + 'input_current_limit')} uA", flush=True)
             last = state
         time.sleep(4)
 

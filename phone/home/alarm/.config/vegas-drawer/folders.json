@@ -54,8 +54,7 @@
   "apps": [
    "vegas-desktop-mode.desktop",
    "vegas-phone-mode.desktop",
-   "vegas-boot-fastboot.desktop",
-   "vegas-boot-android.desktop"
+   "vegas-boot-fastboot.desktop"
   ]
  },
  {

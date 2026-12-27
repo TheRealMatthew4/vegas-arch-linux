@@ -24,6 +24,12 @@ CSS = """
     border-radius: 50px; min-width: 96px; min-height: 96px; }
 .powermenu button.power:active { background: #4b6090; }
 .powermenu label { color: #eef2f8; font-size: 14px; }
+.powermenu label.asktitle { font-size: 20px; font-weight: bold; }
+.powermenu button.askcancel { background: #313a50; border: none; box-shadow: none; border-radius: 28px;
+    min-height: 56px; padding: 0 22px; color: #eef2f8; }
+.powermenu button.askyes { background: #c0392b; border: none; box-shadow: none; border-radius: 28px;
+    min-height: 56px; padding: 0 22px; color: #ffffff; font-weight: bold; }
+.powermenu button.askyes.safe { background: #2f6fd0; }
 """
 
 
@@ -116,9 +122,8 @@ def mode_choice():
     return "Desktop", desktop_icon, ["/usr/local/bin/vegas-ui-mode", "desktop"]
 
 
-# top left, top right, bottom left; the bottom right one is mode_choice()
+# top left, top right; the mode button (mode_choice()) follows. Android is picked in the start-up menu.
 CHOICES = (
-    ("Android", android_icon, ["sudo", "-n", "/usr/local/sbin/boot-android"]),
     ("Power off", power_icon, ["sudo", "-n", "systemctl", "poweroff"]),
     ("Restart", restart_icon, ["sudo", "-n", "systemctl", "reboot"]),
 )
@@ -175,6 +180,23 @@ class PowerMenu(Gtk.Overlay):
         self.message = Gtk.Label(visible=False, wrap=True, max_width_chars=22,
                                  justify=Gtk.Justification.CENTER)
         card.append(self.message)
+        self.ask = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22, visible=False,
+                           halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.ask_title = Gtk.Label(wrap=True, max_width_chars=20, justify=Gtk.Justification.CENTER)
+        self.ask_title.add_css_class("asktitle")
+        self.ask.append(self.ask_title)
+        row = Gtk.Box(spacing=18, homogeneous=True)
+        cancel = Gtk.Button(label="Cancel", focusable=False)
+        cancel.add_css_class("askcancel")
+        cancel.connect("clicked", lambda _b: self.cancel_ask())
+        self.ask_yes = Gtk.Button(focusable=False)
+        self.ask_yes.add_css_class("askyes")
+        self.ask_yes.connect("clicked", lambda _b: self.confirmed())
+        row.append(cancel)
+        row.append(self.ask_yes)
+        self.ask.append(row)
+        self.pending = None
+        card.append(self.ask)
         self.add_overlay(card)
 
         self.watch = Gio.File.new_for_path(SCREEN_STATE).monitor_file(Gio.FileMonitorFlags.NONE, None)
@@ -199,6 +221,8 @@ class PowerMenu(Gtk.Overlay):
         self.set_choice(3, mode_choice())
         self.grid.set_visible(True)
         self.message.set_visible(False)
+        self.ask.set_visible(False)
+        self.pending = None
         # not from 0: with nothing to draw there is no frame, and the fade never starts
         self.set_opacity(0.05)
         self.set_visible(True)
@@ -230,7 +254,38 @@ class PowerMenu(Gtk.Overlay):
         self.message.set_label(text)
         self.message.set_visible(True)
 
+    ASK = {"Android": ("Switch to Android?", "Android", True),
+           "Power off": ("Power off the phone?", "Power off", False),
+           "Restart": ("Restart the phone?", "Restart", False)}
+
     def choose(self, name, command):
+        if name in self.ASK:
+            title, yes, safe = self.ASK[name]
+            self.pending = (name, command)
+            self.grid.set_visible(False)
+            self.ask_title.set_label(title)
+            self.ask_yes.set_label(yes)
+            if safe:
+                self.ask_yes.add_css_class("safe")
+            else:
+                self.ask_yes.remove_css_class("safe")
+            self.ask.set_visible(True)
+            return
+        self.run(name, command)
+
+    def cancel_ask(self):
+        self.pending = None
+        self.ask.set_visible(False)
+        self.grid.set_visible(True)
+
+    def confirmed(self):
+        if self.pending:
+            name, command = self.pending
+            self.pending = None
+            self.ask.set_visible(False)
+            self.run(name, command)
+
+    def run(self, name, command):
         if name == "Android":
             self.say("Starting Android…")
         elif name in ("Power off", "Restart"):

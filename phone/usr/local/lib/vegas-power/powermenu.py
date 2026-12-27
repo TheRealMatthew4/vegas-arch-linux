@@ -122,9 +122,8 @@ def mode_choice():
     return "Desktop", desktop_icon, ["/usr/local/bin/vegas-ui-mode", "desktop"]
 
 
-# top left, top right, bottom left; the bottom right one is mode_choice()
+# top left, top right; the mode button (mode_choice()) follows. Android is picked in the start-up menu.
 CHOICES = (
-    ("Android", android_icon, ["sudo", "-n", "/usr/local/sbin/boot-android"]),
     ("Power off", power_icon, ["sudo", "-n", "systemctl", "poweroff"]),
     ("Restart", restart_icon, ["sudo", "-n", "systemctl", "reboot"]),
 )
