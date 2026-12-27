@@ -30,3 +30,16 @@ and sets everything up. Tested on one phone and one carrier.
 
 MIT, except the icons in `icons/`, which are Google's Material Symbols under the Apache License 2.0
 ([`LICENSES/Apache-2.0.txt`](../../LICENSES/Apache-2.0.txt)).
+
+## Text call
+
+Read what the other person says, live, and type replies that are spoken to them. Tap **Text call** on an incoming
+call or during one. Everything runs on the phone and the conversation is not saved. You do not hear the call while
+text calling, and the lock screen's call view does not have the button yet. The greeting tells the other person
+that text calling is in use.
+
+Run `install.sh` on the phone, then `textcall-setup.sh` on a PC to download the engine
+([sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) and the models: a streaming Zipformer for the live words,
+NVIDIA Parakeet TDT 0.6b v2 to rewrite each sentence at a pause, and the Piper `en_US-lessac-medium` voice. Check
+each model's licence before you pass it on. English only. It uses about 800 MB of memory or more during a call.
+

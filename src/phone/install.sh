@@ -19,6 +19,8 @@ python3 -I qs.py
 install -m 644 mms.py /usr/local/lib/vegas-phone/
 install -d /usr/local/share/vegas-messages/icons
 install -m 644 icons/*.svg /usr/local/share/vegas-messages/icons/
+# text call: the engine and models are fetched separately by textcall-setup.sh, run on a PC
+install -D -m 644 textcall-engine.py /usr/local/lib/vegas-textcall/engine.py
 install -m 755 vegas-dialer vegas-messages /usr/local/bin/
 install -m 644 org.vegas.Phone.desktop org.vegas.Messages.desktop /usr/share/applications/
 install -m 644 phone-calls.service /etc/systemd/system/

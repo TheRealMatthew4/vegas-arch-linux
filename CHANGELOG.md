@@ -1,5 +1,9 @@
 # Change log
 
+## 2026-12-27 (text calling, double tap to wake)
+- **Text call** in the Phone app: the other person's words appear as they talk, and what you type is spoken to them, all on the phone. A second, stronger model rewrites each sentence with punctuation at a pause. Tried on live calls; it still gets some words wrong. The change that splits very long speech at a gap has been tried with recordings only. Set up with `src/phone/textcall-setup.sh`; see `src/phone/README.md`.
+- **Double tap to wake** (`src/vegas-screend`): turns the screen on while the phone is awake with the screen off. It does not work once the phone is asleep. Tested with simulated taps.
+
 ## 2026-12-27 (remote mouse after rotating)
 - **Screen sharing:** the mouse from a viewer now lands where you point after the phone's screen rotates. Before, it was a quarter turn off. Patch for labwc 0.20.3: `panfrost-work/wlr-mesa/apply-vptr-rotate-labwc.py`. Checked upright, both sideways positions and upside down, with a viewer connected while rotating.
 

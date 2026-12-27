@@ -5,13 +5,17 @@ Commands: on, off, dial {number}, answer, hangup, mute {on}, speaker {on}, volum
 sms {number, text},
 contact_save {id?, name, number}, contact_delete {id},
 voicemail, read {number}, seen_calls, data {on}, airplane {on},
-hold, swap, merge, answer_end, reject (a waiting call), hangup. Also sends {"contacts": [...]}, {"messages": [...]} to all clients. Every state change is sent to all clients.
+hold, swap, merge, answer_end, reject (a waiting call), hangup,
+textcall {on} (answer or switch to text: the other person is transcribed, typed text is spoken to them), say {text}. Also sends {"contacts": [...]}, {"messages": [...]} to all clients. Every state change is sent to all clients.
 """
-import array, base64, calendar, glob, grp, json, math, mmap, os, re, select, socket, struct, subprocess, sys, threading, time, wave
+import array, base64, calendar, glob, grp, json, math, mmap, os, queue, re, select, socket, struct, subprocess, sys, threading, time, wave
 sys.path.insert(0, "/usr/local/lib/vegas-phone")
 import mms
 
 SOCK = "/run/vegas-phone.sock"
+TEXTCALL = "/usr/local/lib/vegas-textcall/engine.py"
+INTRO = ("Hi. I am using text calling. What you say is shown to me as text, and what I type is read to you. "
+         "Go ahead.")
 PRIV = "/etc/vegas-phone/private"          # this phone's own captured modem setup, never shared
 
 def log(*a):
@@ -102,6 +106,11 @@ class Audio:
         self.muted = False
         self.waiting = False
         self.regs = None
+        self.text = False               # text call wanted
+        self.texting = False            # and routed: mic and speaker off, typed text goes to the caller
+        self.speech = bytearray()       # spoken text still to be sent
+        self.speech_lock = threading.Lock()
+        self.hear = lambda pcm: None
 
     def rd(self, o):
         return struct.unpack_from("<I", self.regs, o)[0]
@@ -129,6 +138,15 @@ class Audio:
         self.amps()
 
     def amps(self):
+        if self.texting:                                # silent: the player now carries the typed text
+            for side in ("Earpiece", "Left", "Right"):
+                self.amix(side + " PCM Playback Volume", "1023")
+            for side in ("HPL", "HPR"):
+                self.amix(side + " Mux", "Open")
+            return
+        if self.phones:
+            for side in ("HPL", "HPR"):
+                self.amix(side + " Mux", "Audio Playback")
         att = str(self.LEVELS[self.level - 1])
         if self.phones and not self.speaker:
             self.amix("Headset Volume", "%d,%d" % ((self.level + 3,) * 2))
@@ -152,7 +170,15 @@ class Audio:
     def mic(self):
         for o in (0x460, 0x464):                       # AFE_CONN17/18 bit 3: microphone -> modem
             v = self.rd(o)
-            self.wr(o, v & ~(1 << 3) if self.muted else v | (1 << 3))
+            self.wr(o, v & ~(1 << 3) if self.muted or self.texting else v | (1 << 3))
+
+    def route_text(self, on):
+        self.texting = on
+        for o, bit in ((0x460, 5), (0x464, 6)):         # AFE_CONN17/18: player (DL1) -> modem
+            v = self.rd(o)
+            self.wr(o, v | (1 << bit) if on else v & ~(1 << bit))
+        self.mic()
+        self.amps()
 
     def start(self):
         if self.thread:
@@ -217,7 +243,15 @@ class Audio:
                 if routed:
                     top = max((abs(v) for v in array.array("h", b[:len(b) & ~1])), default=0)
                     peak, frames, heard = max(peak, top), frames + 1, heard + (top > 500)
-                if self.waiting and time.time() % 4 < 0.25:        # call waiting: a short beep in the ear
+                if routed and self.text != self.texting:
+                    self.route_text(self.text)
+                if self.texting:
+                    self.hear(b)
+                    with self.speech_lock:
+                        said = bytes(self.speech[:len(b)])
+                        del self.speech[:len(b)]
+                    out = said + bytes(len(b) - len(said))
+                if self.waiting and not self.texting and time.time() % 4 < 0.25:        # call waiting: a short beep in the ear
                     a = array.array("h", out)
                     for i in range(0, len(a), 2):
                         v = int(5000 * math.sin(2 * math.pi * 440 * i / 64000))
@@ -244,8 +278,9 @@ class Audio:
             log("audio:", e)
         finally:
             self.wr(0x53c, 0x56)
-            for o in (0x460, 0x464):
-                self.wr(o, self.rd(o) & ~(1 << 3))
+            for o, bit in ((0x460, 5), (0x464, 6)):
+                self.wr(o, self.rd(o) & ~(1 << 3 | 1 << bit))
+            self.texting = False
             self.wr(0x470, 0); self.wr(0x474, 0)
             os.write(sph, struct.pack("<IHHII", 0xffffffff, 0, 0x2f21, 5, 0)); drain(0.5)
             if play and play.stdin:
@@ -271,6 +306,93 @@ class Audio:
             for a, v in (self.saved or {}).items():
                 self.amix(a + " PCM Playback Volume", v)
             self.speaker = False
+
+class TextCall:
+    """Runs the speech engine for one call and keeps the conversation, in memory only."""
+
+    def __init__(self, phone):
+        self.phone, self.proc, self.lines, self.outbox = phone, None, [], None
+        self.lock = threading.Lock()
+
+    def begin(self):
+        if self.proc:
+            return
+        self.lines = []
+        self.proc = subprocess.Popen(["python3", "-I", TEXTCALL], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.outbox = queue.Queue(500)
+        threading.Thread(target=self.write, args=(self.proc, self.outbox), daemon=True).start()
+        threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
+        audio = self.phone.audio
+        audio.speech.clear()
+        audio.hear, audio.text = self.hear, True
+        self.say(INTRO)
+
+    def end(self):
+        proc, self.proc = self.proc, None
+        audio = self.phone.audio
+        audio.text = False
+        with audio.speech_lock:
+            audio.speech.clear()
+        if proc:
+            if not self.outbox.full():
+                self.outbox.put(None)
+            proc.kill()
+            proc.wait()
+            self.lines = []
+            self.send()
+
+    def put(self, kind, data):
+        if self.proc:
+            try:
+                self.outbox.put_nowait(kind + struct.pack("<I", len(data)) + data)
+            except queue.Full:
+                log("textcall: the engine is not keeping up")
+
+    def hear(self, pcm):                                # 32 kHz stereo from the network -> 16 kHz mono
+        a = array.array("h", pcm[:len(pcm) & ~7])      # two frames averaged into one
+        self.put(b"A", array.array("h", [(x + y) >> 1 for x, y in zip(a[0::4], a[2::4])]).tobytes())
+
+    def say(self, text):
+        self.add("me", text, True)
+        self.put(b"S", text.encode())
+
+    def add(self, who, text, final, sentence=None):
+        with self.lock:
+            # their sentence is rewritten while they say it and once more afterwards; ours can arrive in between
+            old = None if sentence is None else next((x for x in reversed(self.lines) if x.get("id") == sentence), None)
+            if old:
+                old.update(text=text, final=final)
+            else:
+                self.lines.append({"who": who, "text": text, "final": final, "id": sentence})
+                del self.lines[:-200]
+        self.send()
+
+    def send(self):
+        with self.lock:
+            self.phone.send_all({"transcript": [dict(x) for x in self.lines]})
+
+    def write(self, proc, outbox):
+        try:
+            while (item := outbox.get()) is not None and proc.poll() is None:
+                proc.stdin.write(item)
+                proc.stdin.flush()
+        except OSError:
+            pass
+
+    def read(self, proc):
+        for line in proc.stdout:
+            if proc is not self.proc:
+                return
+            d = json.loads(line)
+            if "heard" in d:
+                self.add("them", d["heard"], d["final"], d["id"])
+            elif "speech" in d:
+                with self.phone.audio.speech_lock:
+                    self.phone.audio.speech += base64.b64decode(d["speech"])
+        if proc is self.proc:                           # it died: give the call back to voice
+            log("textcall: the engine stopped")
+            self.end()
+            self.phone.push(textcall=False, note="Text call stopped working")
 
 RING = "/run/vegas-phone-ring.wav"
 USER_ENV = ["XDG_RUNTIME_DIR=/run/user/1000", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"]
@@ -967,6 +1089,7 @@ class Phone:
         self.minute = -1
         self.refused = set()
         self.audio = Audio()
+        self.textcall = TextCall(self)
         self.ringer = Ringer()
         make_ring()
         self.sms = Messages()
@@ -978,7 +1101,8 @@ class Phone:
                       "speaker": False, "level": 4,
                       "unread": 0, "missed": 0, "data": "off", "bars": 0, "carrier": "", "net": "",
                       "airplane": bool(settings().get("airplane")), "voicemail": int(settings().get("voicemail", 0)),
-                      "waiting": "", "waiting_name": "", "held": "", "held_name": "", "conference": False}
+                      "waiting": "", "waiting_name": "", "held": "", "held_name": "", "conference": False,
+                      "textcall": False}
         self.busy = threading.Lock()
         self.holding = False
         self.data = Data(self)
@@ -1484,6 +1608,19 @@ class Phone:
             self.at.cmd("AT+CHLD=1")
         elif cmd == "reject" and self.state["waiting"]:
             self.at.cmd("AT+CHLD=0")
+        elif cmd == "textcall":
+            if not m.get("on"):
+                self.textcall.end()
+                self.push(textcall=False)
+            elif self.state["call"] in ("ringing", "active") and os.path.exists(TEXTCALL):
+                self.textcall.begin()
+                self.push(textcall=True)
+                if self.state["call"] == "ringing":
+                    self.at.cmd("ATA")
+        elif cmd == "say" and self.state["textcall"]:
+            text = " ".join(str(m.get("text", "")).split())[:500]
+            if text:
+                self.textcall.say(text)
         elif cmd == "mute":
             self.audio.muted = bool(m.get("on"))
             if self.audio.thread and self.audio.regs:
@@ -1549,10 +1686,11 @@ class Phone:
                     self.ringer.end()
                     self.audio.end()
                     self.audio.waiting = False
+                    self.textcall.end()
                     self.ended(self.history.finish())
                     self.in_call("idle", 0)
                     self.push(call="idle", muted=False, speaker=False, since=0, note="Call ended",
-                              waiting="", held="", conference=False)
+                              waiting="", held="", conference=False, textcall=False)
                 continue
             missing = 0
             ringing = [c for c in calls if c[2] in ("4", "5") and self.unwanted(c[4])]
@@ -1616,6 +1754,7 @@ class Phone:
                 c.sendall((json.dumps({"messages": self.sms.all[-500:]}) + "\n").encode())
                 c.sendall((json.dumps({"calls": self.history.all}) + "\n").encode())
                 c.sendall((json.dumps({"contacts": self.contacts.all}) + "\n").encode())
+                c.sendall((json.dumps({"transcript": self.textcall.lines}) + "\n").encode())
             except OSError:
                 pass            # a button that hangs up early has still asked for something: read it below
             for line in c.makefile("r"):

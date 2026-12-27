@@ -6,7 +6,8 @@
 - Power button (mtk-pmic-keys): short press toggles the screen; holding it shows the power menu; holding it 8 s
   powers off cleanly, in case the desktop cannot show the menu. The device is
   grabbed so the desktop and logind never see the power key; its other key (volume down) is passed on through uinput.
-- While the screen is off, the touchscreen and the pen are grabbed, so taps go nowhere.
+- While the screen is off, the touchscreen and the pen are grabbed, so taps go nowhere. A double tap turns the screen
+  on (not while the phone is suspended: the touch controller is off then).
 - Cover (hall sensor): closing it turns the screen off, opening it turns it on (codes in HALL_CLOSE/HALL_OPEN).
 - Commands from the desktop (archpad-screen on|off|toggle, e.g. swayidle's idle timeout): /run/vegas-screen/ctl.
 """
@@ -27,6 +28,14 @@ EV_SIZE = struct.calcsize(EV_FMT)
 EV_SYN, EV_KEY = 0, 1
 KEY_POWER, KEY_VOLUMEDOWN = 116, 114
 EVIOCGRAB = 0x40044590
+EV_ABS = 3
+ABS_X, ABS_Y = 0, 1
+BTN_TOOL_FINGERS = {0x14d, 0x14e, 0x14f, 0x148}   # two, three, four, five fingers
+# Double tap to wake, in touch panel units (1080 wide, about 15 per mm) and seconds
+TAP_HOLD = 0.3     # longest a tap may stay down
+TAP_GAP = 0.4      # longest pause between the two taps
+TAP_SLIP = 60      # furthest a finger may move during a tap
+TAP_APART = 150    # furthest the second tap may land from the first
 MENU_PRESS = 0.6
 FORCE_PRESS = 8.0
 USER = "alarm"
@@ -77,6 +86,54 @@ def touching(fd):
     return bool(buf[BTN_TOUCH // 8] & (1 << (BTN_TOUCH % 8)))
 
 
+class DoubleTap:
+    """Recognizes two short, still, one-finger taps close together. Fed with the touchscreen's events."""
+
+    def __init__(self, x=0, y=0):
+        self.x, self.y = x, y        # the kernel only reports a position when it changes
+        self.down = None             # (time, x, y) of the finger now down
+        self.first = None            # (release time, x, y) of the first tap
+        self.pressed = False
+        self.spoiled = False
+
+    def event(self, t, typ, code, val):
+        """True when this event completes a double tap."""
+        if typ == EV_ABS:
+            if code == ABS_X:
+                self.x = val
+            elif code == ABS_Y:
+                self.y = val
+        elif typ == EV_KEY:
+            if code == BTN_TOUCH:
+                self.pressed = bool(val)
+            elif code in BTN_TOOL_FINGERS and val:
+                self.spoiled = True
+        elif typ == EV_SYN and code == 0:          # end of one frame: the position is up to date
+            if self.pressed:
+                if self.down is None:
+                    self.down = (t, self.x, self.y)
+                elif max(abs(self.x - self.down[1]), abs(self.y - self.down[2])) > TAP_SLIP:
+                    self.spoiled = True
+            elif self.down is not None:
+                start, x, y = self.down
+                good = not self.spoiled and t - start <= TAP_HOLD
+                self.down, self.spoiled = None, False
+                first, self.first = self.first, None
+                if not good:
+                    return False
+                if first and start - first[0] <= TAP_GAP and max(abs(x - first[1]), abs(y - first[2])) <= TAP_APART:
+                    return True
+                self.first = (t, x, y)
+        return False
+
+
+def axis(fd, code):
+    """The current value of an absolute axis (EVIOCGABS)."""
+    buf = bytearray(24)
+    fcntl.ioctl(fd, 0x80184540 + code, buf)
+    return struct.unpack("6i", buf)[0]
+
+
 class UInput:
     """A minimal uinput keyboard that re-emits the keys we take away from the desktop (volume down)."""
 
@@ -100,6 +157,8 @@ class Screen:
         self.on = True
         self.saved = None
         self.grabbed = []
+        self.touch = None            # fd of the held touchscreen, watched for a double tap
+        self.tap = None
 
     def brightness(self, v=None):
         if v is None:
@@ -119,6 +178,7 @@ class Screen:
                 except OSError:
                     pass
             self.grabbed = []
+            self.touch = self.tap = None
             self.brightness(self.saved if (self.saved or 0) >= 100 else DEFAULT_BRIGHTNESS)
         else:
             cur = self.brightness()
@@ -137,6 +197,13 @@ class Screen:
                             time.sleep(0.05)
                         fcntl.ioctl(fd, EVIOCGRAB, 1)
                         self.grabbed.append(fd)
+                        if name == "fts_ts":
+                            try:
+                                while os.read(fd, EV_SIZE * 64):     # drop what arrived before the screen went off
+                                    pass
+                            except BlockingIOError:
+                                pass
+                            self.touch, self.tap = fd, DoubleTap(axis(fd, ABS_X), axis(fd, ABS_Y))
                     except OSError as e:
                         log("could not hold %s: %s" % (name, e))
             self.brightness(0)
@@ -203,7 +270,8 @@ def main():
         timeout = None
         if pressed_at is not None:
             timeout = max(0.0, pressed_at + (FORCE_PRESS if menu_shown else MENU_PRESS) - time.monotonic())
-        r, _, _ = select.select(list(fds), [], [], timeout)
+        touch = scr.touch
+        r, _, _ = select.select(list(fds) + ([touch] if touch is not None else []), [], [], timeout)
         if pressed_at is not None:
             held = time.monotonic() - pressed_at
             if held >= FORCE_PRESS:
@@ -217,6 +285,14 @@ def main():
                 scr.set(True, "power menu")
                 buzz()
                 show_power_menu()
+        if touch in r:
+            r.remove(touch)
+            data = os.read(touch, EV_SIZE * 64)
+            for i in range(0, len(data) - EV_SIZE + 1, EV_SIZE):
+                sec, usec, typ, code, val = struct.unpack(EV_FMT, data[i:i + EV_SIZE])
+                if scr.tap.event(sec + usec / 1e6, typ, code, val):
+                    scr.set(True, "double tap")
+                    break
         for fd in r:
             kind = fds[fd]
             if kind == "ctl":

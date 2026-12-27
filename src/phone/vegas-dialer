@@ -64,6 +64,12 @@ window.msg { background: #1b1b1f; }
 .msg button.answer { background: #35a853; color: #fff; border-radius: 40px; min-height: 80px; min-width: 130px; }
 .msg button.decline { background: #dc362e; color: #fff; border-radius: 40px; min-height: 80px; min-width: 130px; }
 .msg button.tabtext { font-size: 15px; }
+.them { background: #2e303a; border-radius: 22px; padding: 11px 16px; font-size: 19px; }
+.mine { background: #435274; border-radius: 22px; padding: 11px 16px; font-size: 19px; }
+.partial { color: #a8a6b2; }
+.typebox { background: #47464f; border-radius: 26px; border: none; min-height: 52px; padding: 0 18px; font-size: 18px; }
+.typebox text { color: #e5e1e6; }
+.typebox text placeholder { color: #b4b2be; }
 """
 
 def ago(t):
@@ -121,6 +127,7 @@ class Window(M.Window):
         self.ending = 0                                      # when we hung up, until the service agrees
         self.dialog_layer = None
 
+        self.lines = []                                      # the text call's conversation
         self.stack = Gtk.Stack(vexpand=True)
         self.root = Gtk.Overlay(child=self.stack)
         self.set_child(self.root)
@@ -129,6 +136,7 @@ class Window(M.Window):
             self.pages[name] = box(v=True)
             self.stack.add_named(self.pages[name], name)
         self.build_search()
+        self.build_text()
         k = Gtk.EventControllerKey()
         k.connect("key-pressed", lambda _c, v, *_a: v == Gdk.KEY_Escape and (self.back() or True))
         self.add_controller(k)
@@ -152,6 +160,10 @@ class Window(M.Window):
                 self.contacts, changed = d["contacts"], True
             elif "messages" in d:
                 continue
+            elif "transcript" in d:
+                self.lines = d["transcript"]
+                self.fill_lines()
+                continue
             elif "prefs" in d:
                 self.prefs, self.threads, self.own, changed = d["prefs"], d["threads"], d["own"], True
             elif "radio" in d:
@@ -164,6 +176,8 @@ class Window(M.Window):
                     self.close_over(redraw=False)
                 if d["call"] not in ("dialing", "active"):
                     self.ending = 0
+                if d.get("textcall") and not before.get("textcall"):
+                    self.typing.set_text("")
                 if d["call"] == "ringing" and was != "ringing":
                     self.bring_up()
                 if d["call"] in ("idle", "dialing"):
@@ -212,6 +226,8 @@ class Window(M.Window):
             self.refresh()
         if self.state["call"] == "active" and hasattr(self, "timer"):
             self.timer.set_label(self.elapsed())
+        if self.state["call"] == "active":
+            self.text_timer.set_label(self.elapsed())
         return True
 
     # ---- names
@@ -306,7 +322,7 @@ class Window(M.Window):
         if call == "ringing":
             name = "ring"
         elif call in ("dialing", "active") and not self.adding:
-            name = "call"
+            name = "text" if self.state.get("textcall") else "call"
         else:
             name = {"home": "home", "search": "search"}.get(self.page, "info")
         self.stack.set_visible_child_name(name)
@@ -314,6 +330,8 @@ class Window(M.Window):
             self.fill_ring()
         elif name == "call":
             self.fill_call()
+        elif name == "text":
+            self.fill_text()
         elif name == "home":
             self.fill_home()
         elif name == "search":
@@ -836,6 +854,8 @@ class Window(M.Window):
             cells += [self.control("add_call", "Add call", self.add_call),
                       self.control("pause", "Hold", lambda: self.send(cmd="hold"))]
         cells.append(self.control("chat", "Message", lambda: self.message(number)))
+        if s["call"] == "active":
+            cells.append(self.control("chat", "Text call", lambda: self.send(cmd="textcall", on=True)))
         for i, w in enumerate(cells):
             grid.attach(w, i % 3, i // 3, 1, 1)
         page.append(grid)
@@ -875,15 +895,69 @@ class Window(M.Window):
                 col.append(button(label(text, wrap=True), lambda t=text: (self.close_dialog(),
                                   self.send(cmd="reject_text", text=t)), "item"))
             self.dialog("Reply with a message", col, [("CANCEL", None)])
+        extra = box(spacing=12, halign=Gtk.Align.CENTER, margin_bottom=30)
         if number and number != "Unknown":
-            page.append(button(box(icon("chat", 20), label("Message"), spacing=10), reply, "soft",
-                               halign=Gtk.Align.CENTER, margin_bottom=30))
+            extra.append(button(box(icon("chat", 20), label("Message"), spacing=10), reply, "soft"))
+        extra.append(button(box(icon("chat", 20), label("Text call"), spacing=10),
+                            lambda: self.send(cmd="textcall", on=True), "soft"))
+        page.append(extra)
         row = box(homogeneous=True, margin_bottom=56)
         for cls, ic, text, cmd in (("decline", "call_end_fill", "Decline", "hangup"),
                                    ("answer", "call", "Answer", "answer")):
             row.append(box(button(icon(ic, 34), lambda cmd=cmd: self.send(cmd=cmd), cls, halign=Gtk.Align.CENTER),
                            label(text, "sub", xalign=0.5), v=True, spacing=8))
         page.append(row)
+
+    # ---- text call: built once, so that typing is not disturbed while the conversation moves
+    def build_text(self):
+        page = box(v=True, spacing=10, margin_start=12, margin_end=12, margin_top=14, margin_bottom=14)
+        self.text_who = label("", "row1", xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
+        self.text_timer = label("", "callstatus")
+        page.append(box(self.text_who, self.text_timer, spacing=10))
+        self.said = box(v=True, spacing=8, valign=Gtk.Align.END)
+        self.text_scroll = scroller(self.said)
+        self.text_scroll.set_vexpand(True)
+        adj = self.text_scroll.get_vadjustment()
+        adj.connect("changed", lambda a: a.set_value(a.get_upper() - a.get_page_size()))
+        page.append(self.text_scroll)
+        chips = box(spacing=8)
+        for short, text in (("Yes", "Yes."), ("No", "No."), ("One moment", "One moment, please."),
+                            ("Say again", "Sorry, could you say that again?"),
+                            ("Call later", "I will call you back later."), ("Bye", "Thank you. Goodbye.")):
+            chips.append(button(label(short), lambda t=text: self.send(cmd="say", text=t), "soft"))
+        strip = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER,
+                                   hscrollbar_policy=Gtk.PolicyType.EXTERNAL, child=chips)
+        page.append(strip)
+        self.typing = Gtk.Entry(hexpand=True, placeholder_text="Type to speak")
+        self.typing.add_css_class("typebox")
+        self.typing.connect("activate", lambda *_: self.speak())
+        page.append(box(self.typing, button(label("Send"), self.speak, "pill"), spacing=8))
+        page.append(box(button(label("Switch to voice"), lambda: self.send(cmd="textcall", on=False), "soft",
+                               valign=Gtk.Align.CENTER, hexpand=True, halign=Gtk.Align.START),
+                        button(icon("call_end_fill", 28), self.hang_up, "decline"), spacing=10))
+        self.pages["text"] = page
+        self.stack.add_named(page, "text")
+
+    def speak(self):
+        text = self.typing.get_text().strip()
+        if text:
+            self.send(cmd="say", text=text)
+            self.typing.set_text("")
+
+    def fill_text(self):
+        self.text_who.set_label(self.who(self.state["number"]))
+        self.text_timer.set_label(self.elapsed() if self.state["call"] == "active" else "Calling…")
+
+    def fill_lines(self):
+        clear(self.said)
+        for x in self.lines:
+            mine = x["who"] == "me"
+            words = label(x["text"], "mine" if mine else "them", xalign=0, wrap=True, max_width_chars=28,
+                          halign=Gtk.Align.END if mine else Gtk.Align.START)
+            words.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+            if not x["final"]:
+                words.add_css_class("partial")
+            self.said.append(words)
 
     # ---- settings
     def fill_settings(self, page):
@@ -1014,6 +1088,8 @@ class App(Gtk.Application):
         if d.get("query") is not None:
             w.find.set_text(d["query"])
         w.over = d.get("over")
+        w.lines = d.get("lines", [])
+        w.fill_lines()
         w.refresh()
 
     def do_activate(self):
