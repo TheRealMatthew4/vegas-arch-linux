@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: MIT
+# The port became a host: load the driver
+ACTION=="change", SUBSYSTEM=="usb_role", ATTR{role}=="host", RUN+="/usr/bin/systemd-run --no-block --collect /usr/local/sbin/vegas-usb-host"
+# A drive on the USB port: mount it
+ACTION=="add", SUBSYSTEM=="block", ENV{ID_BUS}=="usb", ENV{ID_FS_USAGE}=="filesystem", RUN+="/usr/local/sbin/vegas-usb-mount"

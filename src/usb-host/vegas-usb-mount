@@ -1,0 +1,13 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 TheRealMatthew4
+# Mounts a USB drive where the Files app looks for it. Run by udev with the drive's properties in the
+# environment. The mount goes away by itself when the drive is pulled out.
+name=$(printf %s "${ID_FS_LABEL:-USB-${DEVNAME##*/}}" | tr -c 'A-Za-z0-9._-' _)
+case $name in .*) name=USB-${DEVNAME##*/} ;; esac
+opts=nosuid,nodev,noatime
+case $ID_FS_TYPE in
+    vfat)  opts=$opts,uid=1000,gid=1000,utf8,flush ;;
+    exfat) opts=$opts,uid=1000,gid=1000 ;;
+esac
+exec systemd-mount --no-block --collect --fsck=no --options="$opts" "$DEVNAME" "/run/media/alarm/$name"

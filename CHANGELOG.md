@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-27 (USB drives)
+- **USB host** (`src/usb-host`): loads the host driver when something is plugged into the USB-C port and mounts drives for Files. Needs the Linux 7.4 kernel with USB host support from `mt6835-linux-7.4`, published the same day; run `install.sh` with the `xhci-mtk-hcd.ko` from that build. Tried with one FAT drive on one phone.
+
 ## 2026-12-27 (text call controls, USB drives in Files)
 - **Text call from the start:** a Text call button under the keypad and on a contact's page; it begins when the other side answers. On an incoming call it sits between Decline and Answer. Tried on live calls.
 - **Text call screen:** ending the call is a small button in the top corner, and a keypad sends numbers for phone menus (also on the lock screen). The reply box no longer hides behind the keyboard.
