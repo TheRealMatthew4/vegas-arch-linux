@@ -666,11 +666,22 @@ class History:
 
 NOSLEEP = "/run/vegas-nosleep"
 BUSY = "/run/vegas-phone.busy"
+IN_CALL = "/run/vegas-in-call"             # there from the first ring to the end of a call, for other programs
 
 CONTACTS = "/var/lib/vegas-phone/contacts.json"
 
 def tail(number):
     return re.sub(r"\D", "", number)[-10:]
+
+def mark_call(on):
+    try:
+        if on:
+            open(IN_CALL, "w").close()
+        elif os.path.exists(IN_CALL):
+            os.unlink(IN_CALL)
+    except OSError as e:
+        log("call marker:", e)
+
 
 class Contacts:
     def __init__(self):
@@ -1097,6 +1108,7 @@ class Phone:
         self.contacts = Contacts()
         self.own = ""
         self.clients = []
+        mark_call(False)                                    # left over if we were stopped during a call
         self.state = {"radio": "off", "call": "idle", "number": "", "since": 0, "muted": False, "note": "",
                       "speaker": False, "level": 4,
                       "unread": 0, "missed": 0, "data": "off", "bars": 0, "carrier": "", "net": "",
@@ -1120,6 +1132,7 @@ class Phone:
             if changed:
                 self.top_bar()
             self.hold_awake(new["call"] != "idle")
+            mark_call(new["call"] != "idle")
             self.send_all(new)
 
     def counts(self):

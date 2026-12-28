@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-28 (Radio and calls)
+- Fixed: Radio kept playing during a phone call. The phone service now marks calls in `/run/vegas-in-call`, and Radio pauses from the first ring until the call ends.
+
 ## 2026-12-28 (Radio in stereo)
 - Radio shows whether a station plays in stereo and has a stereo/mono switch. Needs the newer FM driver patch from `mt6835-linux-7.4`.
 
