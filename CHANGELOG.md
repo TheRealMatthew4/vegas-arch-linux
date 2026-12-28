@@ -1,5 +1,9 @@
 # Change log
 
+## 2026-12-28 (videos play inside Camera and Photos)
+- **Camera and Photos** play videos in their own viewer instead of opening a separate player: tap to pause, drag the bar to skip, swipe for the next one. Sound and touch checked on the phone.
+- Both use `phone/usr/local/lib/vegas-media/videoarea.py`, a small GTK 4 widget that needs libmpv (part of the `mpv` package). Copy it to `/usr/local/lib/vegas-media/`; without it, videos still open in the default video player.
+
 ## 2026-12-28 (camera after a restart)
 - The on-demand camera starts by itself after a restart (checked several times). If browsers hang for about 30 seconds before opening the camera, update the video codec modules from `mt6835-linux-7.4`; that fault is fixed there. No files here changed except the README.
 

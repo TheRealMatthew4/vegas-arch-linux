@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Camera app for the phone: live preview and photos through Android's camera service (vegas-camera-ctl)."""
-import glob, os, queue, shutil, signal, struct, subprocess, threading, time
+import glob, os, queue, shutil, signal, struct, subprocess, sys, threading, time
 
 import gi
 gi.require_version("Gtk", "4.0")
@@ -8,6 +8,12 @@ gi.require_version("Adw", "1")
 gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Graphene", "1.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Graphene, Gtk
+
+sys.path.insert(0, "/usr/local/lib/vegas-media")
+try:
+    from videoarea import VideoArea
+except ImportError:
+    VideoArea = None                # videos then open in the video player
 
 CTL = ["sudo", "-n", "/usr/local/sbin/vegas-camera-ctl"]
 INCOMING = "/var/lib/android-data/local/camera-out"
@@ -38,6 +44,7 @@ window.cam { background: #0d1119; }
 .note { color: #fff; background: rgba(0,0,0,0.6); border-radius: 12px; padding: 10px 16px; }
 .blink { background: #000; }
 .viewer { background: #0d1119; }
+.cliptime { color: #fff; font-size: 13px; }
 .loading { background: #0d1119; color: #fff; }
 .loading label { color: #fff; font-size: 20px; letter-spacing: 3px; }
 .loading progressbar trough { min-height: 14px; min-width: 260px; background: #0d1119; border: 2px solid #fff;
@@ -440,6 +447,7 @@ class Camera(Gtk.ApplicationWindow):
         # don't keep the camera running while the app is in the background or the screen is off
         away = screen_off() or not self.is_active()
         if away:
+            self.pause_video()
             self.inactive_since = self.inactive_since or time.monotonic()
             if time.monotonic() - self.inactive_since > 6:
                 if self.proc:
@@ -742,8 +750,8 @@ class Camera(Gtk.ApplicationWindow):
         self.shown = ZoomPicture(self.step)
         self.caption = Gtk.Label(css_classes=["note"], halign=Gtk.Align.CENTER)
         bar = Gtk.Box(spacing=18, halign=Gtk.Align.CENTER, margin_top=14, margin_bottom=20)
-        for icon, fn in (("camera-photo-symbolic", self.close_viewer), ("pan-start-symbolic", lambda: self.shown.slide_step(-1)),
-                         ("pan-end-symbolic", lambda: self.shown.slide_step(1)), ("object-rotate-right-symbolic", self.rotate),
+        for icon, fn in (("camera-photo-symbolic", self.close_viewer), ("pan-start-symbolic", lambda: self.slide(-1)),
+                         ("pan-end-symbolic", lambda: self.slide(1)), ("object-rotate-right-symbolic", self.rotate),
                          ("user-trash-symbolic", self.delete)):
             b = Gtk.Button(icon_name=icon, css_classes=["round"])
             b.connect("clicked", lambda _b, f=fn: f())
@@ -753,9 +761,18 @@ class Camera(Gtk.ApplicationWindow):
         self.play = Gtk.Button(icon_name="media-playback-start-symbolic", css_classes=["round"], visible=False,
                                halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
         self.play.connect("clicked", lambda _b: self.play_video())
-        over = Gtk.Overlay(child=self.shown)
-        over.add_overlay(self.play)
-        box.append(over)
+        self.video = None
+        self.over = Gtk.Overlay(child=self.shown)
+        self.over.add_overlay(self.play)
+        self.seek = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, hexpand=True, draw_value=False)
+        self.seek.set_range(0, 1)
+        self.seek.connect("change-value", self.on_seek)
+        self.clock = Gtk.Label(css_classes=["cliptime"])
+        self.seekbar = Gtk.Box(spacing=8, margin_start=16, margin_end=16, visible=False)
+        self.seekbar.append(self.seek)
+        self.seekbar.append(self.clock)
+        box.append(self.over)
+        box.append(self.seekbar)
         box.append(self.caption)
         box.append(bar)
         return box
@@ -782,6 +799,7 @@ class Camera(Gtk.ApplicationWindow):
             self.step(0)
 
     def step(self, d):
+        self.stop_video()
         have = shots()
         if not have:
             return self.close_viewer()
@@ -798,9 +816,66 @@ class Camera(Gtk.ApplicationWindow):
         have = shots()
         if have:
             path = have[min(self.index, len(have) - 1)]
-            Gtk.FileLauncher.new(Gio.File.new_for_path(path)).launch(self, None, None)
+            if self.video:                       # paused, or at the end
+                self.video.replay_or_resume()
+                self.play.set_visible(False)
+                return
+            try:
+                self.video = VideoArea(path, "Camera")
+            except (OSError, AttributeError, TypeError):    # no libmpv: let the video player do it
+                Gtk.FileLauncher.new(Gio.File.new_for_path(path)).launch(self, None, None)
+                return
+            touch = Gtk.GestureDrag()
+            touch.connect("drag-end", self.video_touch)
+            self.video.add_controller(touch)
+            self.over.remove_overlay(self.play)  # the button goes back on top of the picture
+            self.over.add_overlay(self.video)
+            self.over.add_overlay(self.play)
+            self.play.set_visible(False)
+            self.seek.set_value(0)
+            self.clock.set_label("")
+            self.seekbar.set_visible(True)
+            self.video_timer = GLib.timeout_add(200, self.video_tick)
+
+    def pause_video(self):
+        if self.video:
+            self.video.pause(True)
+            self.play.set_visible(True)
+
+    def video_touch(self, _g, dx, dy):
+        if abs(dx) > 70 and abs(dx) > abs(dy):   # a swipe goes to the next picture, as with photos
+            self.slide(-1 if dx > 0 else 1)
+        elif abs(dx) + abs(dy) < 20:
+            self.play_video() if self.play.get_visible() else self.pause_video()
+
+    def on_seek(self, _s, _how, value):
+        if self.video:
+            self.video.seek_to(value)
+        return False
+
+    def video_tick(self):
+        clock = self.video.clock()
+        if clock:
+            self.seek.set_range(0, clock[1])
+            self.seek.set_value(clock[0])
+            self.clock.set_label(clock[2])
+        if self.video.flag("eof-reached"):
+            self.play.set_visible(True)
+        return True
+
+    def stop_video(self):
+        if self.video:
+            GLib.source_remove(self.video_timer)
+            self.over.remove_overlay(self.video)
+            self.video = None
+            self.seekbar.set_visible(False)
+
+    def slide(self, d):
+        self.stop_video()
+        self.shown.slide_step(d)
 
     def close_viewer(self):
+        self.stop_video()
         self.shown.cancel_anim()
         self.tex_cache.clear()
         self.viewer.set_visible(False)
@@ -838,6 +913,7 @@ class Camera(Gtk.ApplicationWindow):
         dlg.present(self)
 
     def on_close(self, *_):
+        self.stop_video()
         self.stop()
         # closed means closed: shut the camera services down now (the helper outlives this window)
         subprocess.Popen(CTL + ["stop"], start_new_session=True)
