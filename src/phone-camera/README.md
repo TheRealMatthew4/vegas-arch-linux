@@ -30,4 +30,7 @@ Apply the patch to v4l2loopback 0.15.4, build it for the phone's kernel and put 
 
 - Only one program can read the device at a time. The Camera app counts as one.
 - Changing lens pauses the picture for about 0.7 seconds.
-- Checked with Chromium and Firefox on one phone. Flatpak programs and starting after a reboot have not been tried.
+- Checked with Chromium and Firefox on one phone, and after several restarts. Flatpak programs have not been tried.
+- It can take up to a minute after startup before programs see the camera.
+- If browsers hang for about 30 seconds before opening the camera, update the video codec modules from
+  `mt6835-linux-7.4` (fixed there on 2026-12-28).

@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-28 (camera after a restart)
+- The on-demand camera starts by itself after a restart (checked several times). If browsers hang for about 30 seconds before opening the camera, update the video codec modules from `mt6835-linux-7.4`; that fault is fixed there. No files here changed except the README.
+
 ## 2026-12-28 (camera in every app)
 - **The cameras work like a normal webcam** (`src/phone-camera`): "Phone camera" is always listed, and the sensor runs only while a program is watching. Checked with Chromium and Firefox. It needs the v4l2loopback patch in that folder. Flatpak programs and starting after a reboot have not been tried.
 - **Floating lens button** while a program uses the camera: tap for Front, Main or Wide, drag to move it.
