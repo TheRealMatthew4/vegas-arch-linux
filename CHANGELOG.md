@@ -1,5 +1,11 @@
 # Change log
 
+## 2026-12-28 (camera in every app)
+- **The cameras work like a normal webcam** (`src/phone-camera`): "Phone camera" is always listed, and the sensor runs only while a program is watching. Checked with Chromium and Firefox. It needs the v4l2loopback patch in that folder. Flatpak programs and starting after a reboot have not been tried.
+- **Floating lens button** while a program uses the camera: tap for Front, Main or Wide, drag to move it.
+- **Quick Settings:** the camera button is gone, as it is no longer needed.
+- **Camera app:** the viewer behind the thumbnail now shows videos too, with a play button. Before, a recorded video looked as if it had not been saved.
+
 ## 2026-12-28 (GPU by default, power menu fixed)
 - **Power menu fixed:** holding power failed with an error since the Android button was removed on 2026-12-26.
 - **GPU by default:** Camera, PC Touchpad, Software, the charging screen and the power-off and restart prompts no longer force drawing on the processor. That setting was left over from the 5.15 graphics driver. The app drawer, app switcher and lock screen still fall back to processor drawing after a crash.

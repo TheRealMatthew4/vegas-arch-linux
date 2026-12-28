@@ -102,14 +102,6 @@
           "update-command": "/usr/local/bin/vegas-hdos-camera-qs is-on"
         },
         {
-          "label": "󰄀  Camera Off",
-          "type": "toggle",
-          "active": false,
-          "command": "/usr/local/bin/vegas-camera-qs",
-          "update-command": "/usr/local/bin/vegas-camera-qs is-on",
-          "label-command": "/usr/local/bin/vegas-camera-qs label"
-        },
-        {
           "label": "󰌾  Sleep",
           "command": "swaync-client -cp; /usr/local/bin/vegas-screen off"
         }

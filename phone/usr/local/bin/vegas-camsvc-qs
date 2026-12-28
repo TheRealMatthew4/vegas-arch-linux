@@ -2,7 +2,7 @@
 # Quick Settings "Camera Services" toggle.  is-on prints true/false.
 if [ "${1:-}" = is-on ]; then
     # "activating" counts as on so the button stays lit while the services start
-    if systemctl is-active -q vegas-webcam || [ -e "${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-camsvc-starting" ]; then
+    if systemctl is-active -q phone-camera || [ -e "${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-camsvc-starting" ]; then
         echo true
     else
         echo false

@@ -215,8 +215,8 @@ def main():
         return cmd_webcam(arg)
     if cmd in ("stop", "stop-later"):
         # "stop-later" comes when the app is in the background or the screen is off. A sensor left
-        # powered keeps the phone out of deep sleep, so stop at once unless the webcam is on.
-        if subprocess.run(["systemctl", "is-active", "-q", "vegas-webcam"]).returncode != 0:
+        # powered keeps the phone out of deep sleep, so stop at once unless another program is watching it.
+        if not os.path.exists("/run/phone-camera.in-use"):
             subprocess.run(["pkill", "-f", "/usr/local/bin/[v]egas-cam-stream"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return 0
     return 2

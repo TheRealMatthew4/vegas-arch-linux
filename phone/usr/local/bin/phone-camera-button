@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""A floating button while a program uses the phone's camera: tap to change the lens, drag to move it out of the way.
+
+phone-camera.path starts it when the camera comes on; it closes by itself when the camera goes off."""
+import os
+
+import gi
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+gi.require_foreign("cairo")
+import cairo
+from gi.repository import Gdk, Gio, GLib, Gtk
+from gi.repository import Gtk4LayerShell as LayerShell
+
+RUN = os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000")
+FACING = os.path.join(RUN, "vegas-webcam-facing")
+IN_USE = os.environ.get("PHONE_CAMERA_IN_USE", "/run/phone-camera.in-use")
+PLACE = os.path.expanduser("~/.config/phone-camera-button")     # where it was left, as fractions of the screen
+LENSES = [("front", "Front"), ("back", "Main"), ("wide", "Wide")]
+SIZE, EDGE = 64, 8
+CSS = b"""
+window.floatcam { background: transparent; }
+.floatcam .lens { background: rgba(13, 17, 25, 0.82); border: 2px solid rgba(255, 255, 255, 0.75); border-radius: 999px;
+                  color: #fff; min-width: 60px; min-height: 60px; }
+.floatcam .lens.held { background: rgba(58, 63, 74, 0.95); }
+.floatcam .lens label { font-size: 11px; font-weight: bold; }
+"""
+
+
+def lens():
+    try:
+        now = open(FACING).read().strip()
+    except OSError:
+        now = ""
+    return {"back": 1, "main": 1, "rear": 1, "wide": 2}.get(now, 0)
+
+
+class Button(Gtk.Window):
+    def __init__(self, app):
+        super().__init__(application=app, css_classes=["floatcam"], decorated=False)
+        # the surface covers the screen so dragging is steady; only the button itself takes touches
+        LayerShell.init_for_window(self)
+        LayerShell.set_namespace(self, "phone-camera-button")
+        LayerShell.set_layer(self, LayerShell.Layer.OVERLAY)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM, LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(self, edge, True)
+        self.label = Gtk.Label()
+        self.face = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, css_classes=["lens"], halign=Gtk.Align.START,
+                            valign=Gtk.Align.START, width_request=SIZE, height_request=SIZE)
+        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1, valign=Gtk.Align.CENTER, vexpand=True)
+        inner.append(Gtk.Image(icon_name="camera-switch-symbolic", pixel_size=24))
+        inner.append(self.label)
+        self.face.append(inner)
+        self.set_child(self.face)
+        self.fx, self.fy = 1.0, 0.3
+        try:
+            self.fx, self.fy = (min(1.0, max(0.0, float(v))) for v in open(PLACE).read().split())
+        except (OSError, ValueError):
+            pass
+        self.x = self.y = self.w = self.h = 0
+        self.start = None
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.down)
+        drag.connect("drag-update", self.move)
+        drag.connect("drag-end", self.up)
+        drag.connect("cancel", lambda *_: self.release())
+        self.add_controller(drag)
+        self.show_lens()
+
+    def do_size_allocate(self, w, h, baseline):
+        Gtk.Window.do_size_allocate(self, w, h, baseline)
+        if (w, h) != (self.w, self.h):          # first time, or the phone was turned
+            self.w, self.h = w, h
+            GLib.idle_add(self.place)
+
+    def place(self):
+        self.put(EDGE + self.fx * (self.w - SIZE - 2 * EDGE), EDGE + self.fy * (self.h - SIZE - 2 * EDGE))
+
+    def put(self, x, y):
+        self.x = int(min(max(x, EDGE), max(self.w - SIZE - EDGE, EDGE)))
+        self.y = int(min(max(y, EDGE), max(self.h - SIZE - EDGE, EDGE)))
+        self.face.set_margin_start(self.x)
+        self.face.set_margin_top(self.y)
+        if self.get_surface():
+            self.get_surface().set_input_region(cairo.Region(cairo.RectangleInt(self.x, self.y, SIZE, SIZE)))
+
+    def show_lens(self):
+        self.label.set_label(LENSES[lens()][1])
+
+    def down(self, _g, _x, _y):
+        self.start, self.moved = (self.x, self.y), False
+        self.face.add_css_class("held")
+
+    def move(self, _g, dx, dy):
+        if self.start and (self.moved or abs(dx) + abs(dy) > 14):
+            self.moved = True
+            self.put(self.start[0] + dx, self.start[1] + dy)
+
+    def release(self):
+        self.start = None
+        self.face.remove_css_class("held")
+
+    def up(self, *_):
+        if not self.start:
+            return
+        self.release()
+        if self.moved:
+            self.fx = (self.x - EDGE) / max(self.w - SIZE - 2 * EDGE, 1)
+            self.fy = (self.y - EDGE) / max(self.h - SIZE - 2 * EDGE, 1)
+            try:
+                with open(PLACE, "w") as f:
+                    f.write(f"{self.fx:.3f} {self.fy:.3f}\n")
+            except OSError:
+                pass
+        else:
+            self.next_lens()
+
+    def next_lens(self):
+        new = LENSES[(lens() + 1) % len(LENSES)][0]      # read before open() empties the file
+        with open(FACING, "w") as f:             # phone-camera sees the change and swaps the lens
+            f.write(new + "\n")
+        self.show_lens()
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id="org.vegas.CameraButton")
+        self.win = None
+
+    def do_activate(self):
+        if self.win:
+            return
+        css = Gtk.CssProvider()
+        css.load_from_data(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.win = Button(self)
+        self.watch = [Gio.File.new_for_path(p).monitor_file(Gio.FileMonitorFlags.NONE, None) for p in (IN_USE, FACING)]
+        self.watch[0].connect("changed", lambda *_: self.check())
+        self.watch[1].connect("changed", lambda *_: self.win.show_lens())   # changed in Quick Settings
+        self.win.present()
+        self.check()
+
+    def check(self):
+        if not os.path.exists(IN_USE):
+            self.quit()
+
+
+App().run(None)

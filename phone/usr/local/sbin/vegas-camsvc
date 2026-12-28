@@ -5,37 +5,20 @@ exec 8>/run/vegas-camsvc.lock; flock 8     # one at a time: a quick on-then-off 
 
 case "$K" in
 6.*|7.*)
-    pick_cam() {
-        f="${1:-$(cat /run/user/1000/vegas-webcam-facing 2>/dev/null)}"
-        case "$f" in
-            front|1) echo front ;;
-            wide|2)  echo wide ;;
-            *)       echo rear ;;
-        esac
-    }
+    # phone-camera.service lists the camera for every program and runs the sensor only while one is watching;
+    # it reads the lens from vegas-webcam-facing when it starts the sensor, so a restart changes the lens
     case "${1:-}" in
     on|switch)
-        CAM=$(pick_cam "${2:-}")
+        [ -z "${2:-}" ] || { echo "$2" > /run/user/1000/vegas-webcam-facing; chown 1000:1000 /run/user/1000/vegas-webcam-facing; }
         echo 1.0 > /run/vegas-cam-zoom && chmod 666 /run/vegas-cam-zoom
-        systemctl stop vegas-webcam 2>/dev/null || true
-        systemctl reset-failed vegas-webcam 2>/dev/null || true
-        /usr/local/bin/vegas-cam-ctl stop >/dev/null 2>&1 || true
-        systemd-run -q --unit=vegas-webcam --collect -p Restart=on-failure -p RestartSec=2 \
-            /usr/local/bin/vegas-cam-up "$CAM" || exit 1
-        # Wait briefly for /dev/video10 to start streaming
-        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-            if [ -e /dev/video10 ] && pgrep -f "/usr/local/bin/[v]egas-cam-stream" >/dev/null 2>&1; then
-                exit 0
-            fi
-            sleep 0.25
-        done
-        systemctl is-active -q vegas-webcam
+        systemctl enable -q phone-camera
+        systemctl reset-failed phone-camera 2>/dev/null
+        systemctl restart phone-camera
         exit $? ;;
     off)
-        systemctl stop vegas-webcam 2>/dev/null || true
-        systemctl reset-failed vegas-webcam 2>/dev/null || true
-        /usr/local/bin/vegas-cam-ctl stop >/dev/null 2>&1 || true
-        rmmod v4l2loopback 2>/dev/null || true
+        systemctl disable -q --now phone-camera
+        /usr/local/sbin/phone-camera hide
+        rmmod v4l2loopback 2>/dev/null     # stays while a program still has it open; the Camera app loads it itself
         exit 0 ;;
     *)  echo "usage: vegas-camsvc on|switch|off [front|main|wide]" >&2; exit 2 ;;
     esac

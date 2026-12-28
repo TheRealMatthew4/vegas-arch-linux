@@ -13,6 +13,7 @@ CTL = ["sudo", "-n", "/usr/local/sbin/vegas-camera-ctl"]
 INCOMING = "/var/lib/android-data/local/camera-out"
 PHOTOS = os.path.expanduser("~/Pictures/Camera")
 VIDEOS = os.path.expanduser("~/Videos/Camera")
+STILLS = os.path.expanduser("~/.cache/vegas-camera")
 CSS = b"""
 window.cam { background: #0d1119; }
 .cam button { border: none; box-shadow: none; }
@@ -57,9 +58,28 @@ def logo():
     return Gdk.Texture.new_for_pixbuf(loader.get_pixbuf())
 
 
+def is_video(path):
+    return path.endswith(".mp4")
+
+
+def still(path):
+    """The file to show for a photo or video: a video's first picture is taken out once and kept."""
+    if not is_video(path):
+        return path
+    jpg = os.path.join(STILLS, os.path.basename(path) + ".jpg")
+    if not os.path.exists(jpg):
+        os.makedirs(STILLS, exist_ok=True)
+        try:
+            subprocess.run(["ffmpeg", "-loglevel", "quiet", "-y", "-i", path, "-frames:v", "1", jpg],
+                           stdin=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return jpg
+
+
 def square_thumbnail(path, size=112):
     try:
-        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 640, 640, True).apply_embedded_orientation()
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(still(path), 640, 640, True).apply_embedded_orientation()
         side = min(pb.get_width(), pb.get_height())
         cut = pb.new_subpixbuf((pb.get_width() - side) // 2, (pb.get_height() - side) // 2, side, side)
         return Gdk.Texture.new_for_pixbuf(cut.scale_simple(size, size, GdkPixbuf.InterpType.BILINEAR))
@@ -70,7 +90,7 @@ def square_thumbnail(path, size=112):
 def upright(path, limit=3072):
     """The photo as it should be seen: Gtk.Picture alone ignores the orientation tag the camera writes."""
     try:
-        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, limit, limit, True).apply_embedded_orientation()
+        pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(still(path), limit, limit, True).apply_embedded_orientation()
         return Gdk.Texture.new_for_pixbuf(pb)
     except GLib.Error:
         return None
@@ -145,8 +165,10 @@ def record_command(path, w, h, turn):
             "-c:v", "h264_v4l2m2m", "-b:v", "6M", "-g", "30", "-c:a", "aac", "-b:a", "128k", path]
 
 
-def photos():
-    return sorted(glob.glob(PHOTOS + "/IMG_*.jpg"))
+def shots():
+    """Photos and videos, oldest first: both are named by the time they were taken."""
+    return sorted(glob.glob(PHOTOS + "/IMG_*.jpg") + glob.glob(VIDEOS + "/VID_*.mp4"),
+                  key=lambda p: os.path.basename(p)[4:])
 
 
 class ZoomPicture(Gtk.Widget):
@@ -670,6 +692,7 @@ class Camera(Gtk.ApplicationWindow):
             if self.rec:
                 self.stop_recording()
                 self.say("Saved to Videos")
+                self.update_thumb()
                 GLib.timeout_add(1800, lambda: self.note.set_visible(False))
             else:
                 self.start_recording()
@@ -709,7 +732,7 @@ class Camera(Gtk.ApplicationWindow):
         GLib.timeout_add(150, again)
 
     def update_thumb(self):
-        have = photos()
+        have = shots()
         self.thumb.set_from_paintable(square_thumbnail(have[-1]) if have else None)
 
     # ---- looking at the photos
@@ -725,7 +748,14 @@ class Camera(Gtk.ApplicationWindow):
             b = Gtk.Button(icon_name=icon, css_classes=["round"])
             b.connect("clicked", lambda _b, f=fn: f())
             bar.append(b)
-        box.append(self.shown)
+            if fn == self.rotate:
+                self.rotate_btn = b
+        self.play = Gtk.Button(icon_name="media-playback-start-symbolic", css_classes=["round"], visible=False,
+                               halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+        self.play.connect("clicked", lambda _b: self.play_video())
+        over = Gtk.Overlay(child=self.shown)
+        over.add_overlay(self.play)
+        box.append(over)
         box.append(self.caption)
         box.append(bar)
         return box
@@ -744,14 +774,15 @@ class Camera(Gtk.ApplicationWindow):
         return self.tex_cache[key]
 
     def open_viewer(self):
-        if photos():
-            self.index = len(photos()) - 1
+        have = shots()
+        if have:
+            self.index = len(have) - 1
             self.viewer.set_visible(True)
             self.stop()
             self.step(0)
 
     def step(self, d):
-        have = photos()
+        have = shots()
         if not have:
             return self.close_viewer()
         self.index = max(0, min(len(have) - 1, self.index + d))
@@ -760,6 +791,14 @@ class Camera(Gtk.ApplicationWindow):
         next_t = self.load_tex(have[self.index + 1]) if self.index + 1 < len(have) else None
         self.shown.show_photo(cur, prev_t, next_t)
         self.caption.set_label(f"{self.index + 1} of {len(have)}")
+        self.play.set_visible(is_video(have[self.index]))
+        self.rotate_btn.set_sensitive(not is_video(have[self.index]))
+
+    def play_video(self):
+        have = shots()
+        if have:
+            path = have[min(self.index, len(have) - 1)]
+            Gtk.FileLauncher.new(Gio.File.new_for_path(path)).launch(self, None, None)
 
     def close_viewer(self):
         self.shown.cancel_anim()
@@ -770,7 +809,7 @@ class Camera(Gtk.ApplicationWindow):
             self.start()
 
     def rotate(self):
-        have = photos()
+        have = shots()
         if have:
             try:
                 rotate_right(have[min(self.index, len(have) - 1)])
@@ -780,17 +819,19 @@ class Camera(Gtk.ApplicationWindow):
             self.step(0)
 
     def delete(self):
-        have = photos()
+        have = shots()
         if not have:
             return
         path = have[min(self.index, len(have) - 1)]
-        dlg = Adw.AlertDialog(heading="Delete this photo?")
+        dlg = Adw.AlertDialog(heading="Delete this video?" if is_video(path) else "Delete this photo?")
         dlg.add_response("cancel", "Cancel")
         dlg.add_response("delete", "Delete")
         dlg.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
 
         def done(_d, r):
             if r == "delete":
+                if is_video(path) and os.path.exists(still(path)):
+                    os.remove(still(path))
                 os.remove(path)
                 self.step(0)
         dlg.connect("response", done)

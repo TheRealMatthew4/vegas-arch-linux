@@ -1,0 +1,6 @@
+[Unit]
+Description=Floating lens button while a program uses the camera
+
+[Service]
+Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=gl
+ExecStart=/usr/local/bin/phone-camera-button

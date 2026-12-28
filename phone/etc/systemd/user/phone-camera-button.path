@@ -1,0 +1,8 @@
+[Unit]
+Description=Show the lens button while a program uses the camera
+
+[Path]
+PathExists=/run/phone-camera.in-use
+
+[Install]
+WantedBy=default.target

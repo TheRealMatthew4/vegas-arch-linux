@@ -1,0 +1,15 @@
+--- a/v4l2loopback.c
++++ b/v4l2loopback.c
+@@ -1009,8 +1009,11 @@
+ 	 * else OUTPUT. */
+ 	switch (type) {
+ 	case V4L2_BUF_TYPE_VIDEO_CAPTURE:
++		/* with keep_format the device stays a camera while no writer
++		 * is attached, so its format can be asked for then too */
+ 		if (!(has_capture_token(opener->format_token) ||
+-		      !has_output_token(dev->stream_tokens)))
++		      !has_output_token(dev->stream_tokens) ||
++		      dev->keep_format))
+ 			return -EINVAL;
+ 		break;
+ 	case V4L2_BUF_TYPE_VIDEO_OUTPUT:

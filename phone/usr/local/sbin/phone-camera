@@ -1,0 +1,157 @@
+#!/usr/bin/env python3
+"""Keep "Phone camera" (/dev/video10) listed for every program, and run the sensor only while one is watching.
+
+The v4l2loopback device keeps its picture format when nothing feeds it (keep_format), so programs always see a
+camera, and it tells us when a program starts or stops streaming. The lens is read from the file that the Quick
+Settings camera button and the floating lens button write: front, back or wide; a change takes effect at once."""
+import fcntl
+import os
+import select
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+DEV = "/dev/video10"
+W, H = 768, 1024
+MODULES = "/usr/local/lib/vegas-cam"
+FACING = "/run/user/1000/vegas-webcam-facing"
+IN_USE = "/run/phone-camera.in-use"      # there while this service runs the sensor
+LOCK = "/run/vegas-cam.lock"             # held by vegas-cam-up while a camera is powered
+
+VIDIOC_S_FMT = 0xC0D05605
+VIDIOC_S_CTRL = 0xC008561C
+VIDIOC_DQEVENT = 0x80885659
+VIDIOC_SUBSCRIBE_EVENT = 0x4020565A
+KEEP_FORMAT = 0x0098F900
+CLIENT_USAGE = 0x08000000 + 0x08E00000 + 1
+OUTPUT, YU12, FIELD_NONE = 2, 0x32315559, 1
+
+
+def load():
+    if os.path.exists(DEV):
+        return
+    own = f"{MODULES}/{os.uname().release}"
+    ko = (own if os.path.isdir(own) else MODULES) + "/v4l2loopback.ko"
+    subprocess.run(["insmod", ko, "video_nr=10", "card_label=Phone camera", "exclusive_caps=1"], check=True)
+    subprocess.run(["udevadm", "settle", "-t", "5"])
+
+
+def keep_format(on):
+    fd = os.open(DEV, os.O_RDWR)
+    try:
+        if on:
+            fmt = bytearray(208)
+            struct.pack_into("I", fmt, 0, OUTPUT)
+            struct.pack_into("6I", fmt, 8, W, H, YU12, FIELD_NONE, W, W * H * 3 // 2)
+            try:
+                fcntl.ioctl(fd, VIDIOC_S_FMT, fmt)
+            except OSError as e:             # a camera is being fed to it right now: the format is set already
+                print("format:", e.strerror, flush=True)
+        fcntl.ioctl(fd, VIDIOC_S_CTRL, struct.pack("Ii", KEEP_FORMAT, int(on)))
+    finally:
+        os.close(fd)
+    # let udev and PipeWire look again: it is a camera now (or no longer)
+    subprocess.run(["udevadm", "trigger", "--action=change", DEV])
+
+
+def lens(current="front"):
+    try:
+        now = open(FACING).read().strip()
+    except OSError:
+        now = ""
+    return {"back": "rear", "main": "rear", "rear": "rear", "wide": "wide", "front": "front"}.get(now, current)
+
+
+def camera_busy():
+    """The Camera app is running a camera already; its pictures reach the device too."""
+    with open(LOCK, "w") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return True
+    return False
+
+
+class Feeder:
+    def __init__(self):
+        self.proc, self.retry, self.cam = None, 0, None
+
+    def running(self):
+        if self.proc and self.proc.poll() is not None:
+            print("camera stopped, code", self.proc.returncode, flush=True)
+            self.proc, self.retry = None, time.monotonic() + 2
+            self.unmark()
+        return self.proc is not None
+
+    def start(self):
+        if self.running():
+            if lens(self.cam) == self.cam:
+                return
+            self.stop(switching=True)            # the lens was changed: the program just keeps watching
+        if time.monotonic() < self.retry or camera_busy():
+            return
+        self.cam = cam = lens()
+        print("a program is watching: starting", cam, flush=True)
+        open(IN_USE, "w").close()
+        self.proc = subprocess.Popen(["/usr/local/bin/vegas-cam-up", cam], start_new_session=True)
+
+    def stop(self, switching=False):
+        if self.running():
+            print("changing lens" if switching else "nobody is watching: camera off", flush=True)
+            os.killpg(self.proc.pid, signal.SIGTERM)
+            try:
+                self.proc.wait(8)            # it powers the sensor down on the way out
+            except subprocess.TimeoutExpired:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+                self.proc.wait()
+            self.proc = None
+        if not switching:
+            self.unmark()
+
+    @staticmethod
+    def unmark():
+        try:
+            os.unlink(IN_USE)
+        except OSError:
+            pass
+
+
+def main():
+    if sys.argv[1:] == ["hide"]:
+        if os.path.exists(DEV):
+            keep_format(False)
+        return
+    Feeder.unmark()
+    load()
+    keep_format(True)
+    fd = os.open(DEV, os.O_RDWR | os.O_NONBLOCK)
+    fcntl.ioctl(fd, VIDIOC_SUBSCRIBE_EVENT, struct.pack("8I", CLIENT_USAGE, 0, 0, 0, 0, 0, 0, 0))
+    poll = select.poll()
+    poll.register(fd, select.POLLPRI)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    feeder, watching, since = Feeder(), False, 0
+    try:
+        while True:
+            # sleep until something happens; only tick while a camera is wanted or still on
+            if poll.poll(300 if watching or feeder.proc else None):
+                while True:
+                    ev = bytearray(136)
+                    try:
+                        fcntl.ioctl(fd, VIDIOC_DQEVENT, ev)
+                    except OSError:
+                        break
+                    if struct.unpack_from("I", ev, 0)[0] == CLIENT_USAGE:
+                        now = struct.unpack_from("I", ev, 8)[0] > 0
+                        if now != watching:
+                            watching, since = now, time.monotonic()
+            if watching:
+                feeder.start()
+            elif feeder.running() and time.monotonic() - since > 1.5:   # programs often stop and start again
+                feeder.stop()
+    finally:
+        feeder.stop()
+
+
+main()

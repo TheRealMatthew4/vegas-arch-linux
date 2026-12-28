@@ -2,10 +2,10 @@
 # Quick Settings camera button. Press: Off -> Front -> Main -> Wide -> Off.
 #   vegas-camera-qs          step to the next state (the button's command)
 #   vegas-camera-qs label    button text          vegas-camera-qs is-on   true unless Off
-# "On" = Camera Services running ("Phone camera" webcam); the facing file picks the lens.
+# "On" = programs can use the camera (the sensor itself runs only while one does); the facing file picks the lens.
 f=${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-webcam-facing
 mark=${XDG_RUNTIME_DIR:-/run/user/1000}/vegas-camsvc-starting
-on() { systemctl is-active -q vegas-webcam || [ -e "$mark" ]; }
+on() { systemctl is-active -q phone-camera || [ -e "$mark" ]; }
 facing=$(cat "$f" 2>/dev/null)
 if on; then
     case "$facing" in
@@ -40,19 +40,11 @@ case "$state" in
     fi
     rm -f "$mark" ;;
   front)
-    echo back > "$f"
-    case "$K" in 6.*|7.*)
-      : > "$mark"
-      sudo -n /usr/local/sbin/vegas-camsvc on >/dev/null 2>&1
-      rm -f "$mark" ;;
-    esac ;;
+    echo back > "$f" ;;     # phone-camera sees the change
   main)
     case "$K" in
       6.*|7.*)
-        echo wide > "$f"
-        : > "$mark"
-        sudo -n /usr/local/sbin/vegas-camsvc on >/dev/null 2>&1
-        rm -f "$mark" ;;
+        echo wide > "$f" ;;
       *)
         rm -f "$mark"
         sudo -n /usr/local/sbin/vegas-camsvc off >/dev/null 2>&1
