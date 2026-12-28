@@ -1,0 +1,362 @@
+#!/usr/bin/env python3
+"""30 W charging for vegas: USB PD PPS into the SC8541 2:1 charge pump.
+
+  vegas-pump auto           the service (phone-fast-charge): fast charge whenever a charger can do it
+  vegas-pump check          read the charger and the pump, change nothing
+  vegas-pump run [amps]     charge through the pump, at most [amps] into the battery (default 3.0)
+  vegas-pump watchdog       start the pump gently, stop talking to it, see that it stops by itself
+  vegas-pump off            pump off, fixed PD voltage again (also run when the service stops)
+
+Run a manual test as a service so it is always cleaned up, with someone watching:
+  systemd-run --unit=vegas-pump -p ExecStopPost='/usr/local/sbin/vegas-pump off' /usr/local/sbin/vegas-pump run
+MIT licence. Copyright (c) 2026 TheRealMatthew4. Pump registers as in Southchip's GPL sc8541 driver.
+"""
+import fcntl, glob, os, signal, subprocess, sys, time
+
+BAT = "/sys/class/power_supply/battery/"
+MAIN = "/sys/class/power_supply/bq25890-charger-0/"
+
+# limits for first tests: well inside what the battery and the chip allow
+START_CAP = 80                      # percent
+VBAT_START = (3_500_000, 4_350_000)  # uV
+VBAT_STOP = 4_490_000               # 4.5 V cell; the normal charger finishes the job
+STEP_V, STEP_AMPS = 4_440_000, 4.0  # stock at 15..45 C: 5.8 A to 4.32 V, 5.2 A to 4.45 V, 4.0 A to 4.5 V
+TEMP_START, TEMP_STOP = (150, 370), 430   # tenths of a degree C
+DIE_STOP = 800
+IBUS_STOP = 2_900_000               # uA from the adapter
+AMPS_MAX = 5.0                      # into the battery, hard ceiling (stock: 5.2 to 5.8 A at 15..45 C up to 4.32 V)
+RUN_SECONDS = 600                   # a manual test ends by itself
+USEFUL_AMPS = 2.6                   # the normal charger alone does about 2.7
+FLAG = "/run/vegas-fast-charge"     # kept fresh while the pump runs: vegas-charge-guard then leaves it the adapter
+HOLD = "/run/vegas-charge-hold"      # vegas-charge-guard: the charge limit is reached
+NOSLEEP = "/run/vegas-nosleep"      # vegas-autosleep: stay awake
+
+
+class Stop(Exception):
+    """kind: "error" (try again a few times), "hot" (wait until cooler), "done" (normal charging is as good now),
+    "unfit" (not with this charger)"""
+    def __init__(self, why, kind="error"):
+        super().__init__(why)
+        self.kind = kind
+
+
+def read(path):
+    with open(path) as f:
+        return f.read().strip()
+
+
+def write(path, value):
+    with open(path, "w") as f:
+        f.write(str(value))
+
+
+def ask(path, value):
+    """A PD request. The charger may refuse or be busy for a moment, so try a few times."""
+    for attempt in range(5):
+        try:
+            fd = os.open(path, os.O_WRONLY)
+            try:
+                os.write(fd, str(value).encode())      # unbuffered: exactly one request
+                time.sleep(0.25)   # the port driver asks the charger's identity after each request; its reply
+                                   # must not be taken for the answer to the next request
+                return
+            finally:
+                os.close(fd)
+        except OSError as e:
+            print(f"charger refused {os.path.basename(path)}={value}: {e.strerror}", flush=True)
+            time.sleep(0.4)
+    raise Stop("charger keeps refusing")
+
+
+class Pump:
+    def __init__(self):
+        bus = [b for b in glob.glob("/sys/bus/i2c/devices/i2c-*") if "11ed0000" in os.path.realpath(b)]
+        if not bus:
+            raise Stop("the pump's I2C bus is missing (wrong kernel?)")
+        os.system("modprobe i2c-dev")
+        self.fd = os.open("/dev/i2c-" + bus[0].rsplit("-", 1)[1], os.O_RDWR)
+        fcntl.ioctl(self.fd, 0x0706, 0x6A)       # forced: the USB host power gate driver owns the address
+        if self.get(0x22) != 0x41:
+            raise Stop("no SC8541 at 0x6a")
+        # that driver only writes when the phone starts or stops powering a USB device
+        if self.get(0x0F) & 0x20 or self.get(0x40) & 0x60:
+            raise Stop("the phone is powering a USB device")
+
+    def __del__(self):
+        if hasattr(self, "fd"):
+            os.close(self.fd)
+
+    def get(self, reg, n=1):
+        os.write(self.fd, bytes([reg]))
+        return int.from_bytes(os.read(self.fd, n), "big")
+
+    def put(self, reg, value):
+        os.write(self.fd, bytes([reg, value]))
+
+    def setup(self):
+        self.enable(False)
+        self.put(0x00, 76)                              # battery over-voltage 4.60 V (stock 4.74 V)
+        self.put(0x06, 80)                              # input over-voltage 11.0 V
+        self.put(0x08, 8)                               # input over-current 3.0 A (stock 4.25 A)
+        self.put(0x10, (self.get(0x10) & ~0x1C) | 0x10)  # watchdog on (5 s): a dead script stops the pump
+        self.put(0x23, self.get(0x23) | 0x80)           # ADC on
+
+    def enable(self, on):
+        v = self.get(0x0F)
+        self.put(0x0F, v | 0x10 if on else v & ~0x10)
+
+    def pet(self):
+        """Only a write restarts the chip's watchdog; if this script dies the pump stops by itself."""
+        self.put(0x10, self.get(0x10))
+
+    def switching(self):
+        return bool(self.get(0x17) & 0x40)
+
+    def flags(self):
+        """Status 13-17 and latched fault flags 18-1c, to see why it stopped."""
+        return " ".join(f"{r:02x}:{self.get(r):02x}" for r in range(0x13, 0x1D))
+
+    def ibus(self):
+        return self.get(0x25, 2) * 2500
+
+    def vbus(self):
+        return self.get(0x27, 2) * 3750
+
+    def die(self):
+        return self.get(0x37, 2) * 5
+
+
+def pd():
+    ports = glob.glob("/sys/class/power_supply/tcpm-source-psy-*/")
+    if not ports:
+        raise Stop("no USB PD port (fusb302 not loaded)")
+    return ports[0]
+
+
+def battery():
+    return (int(read(BAT + "voltage_now")), int(read(BAT + "current_now")),
+            int(read(BAT + "temp")), int(read(BAT + "capacity")))
+
+
+def check_start(cap, vbat, temp):
+    if cap > START_CAP:
+        raise Stop(f"battery at {cap}%: run this below {START_CAP}%")
+    if not VBAT_START[0] <= vbat <= VBAT_START[1]:
+        raise Stop(f"battery voltage {vbat/1e6:.2f} V is outside the start window")
+    if not TEMP_START[0] <= temp <= TEMP_START[1]:
+        raise Stop(f"battery temperature {temp/10:.1f} C is outside the start window")
+
+
+def check_running(vbat, ibat, temp, ibus, die, amps):
+    if vbat >= VBAT_STOP:
+        raise Stop("battery voltage reached the hand-over point", "done")
+    if temp >= TEMP_STOP:
+        raise Stop(f"battery warm ({temp/10:.1f} C)", "hot")
+    if die >= DIE_STOP:
+        raise Stop(f"pump hot ({die/10:.0f} C)", "hot")
+    if ibus >= IBUS_STOP:
+        raise Stop(f"adapter current too high ({ibus/1e6:.2f} A)")
+    if ibat >= (amps + 0.7) * 1e6:
+        raise Stop(f"battery current too high ({ibat/1e6:.2f} A)")
+
+
+def heat_level(level, temp, die):
+    """0 full speed, 1 at most 4 A, 2 at most 3 A. Goes back up only once 2 C cooler."""
+    up = (temp >= 380) + (temp >= 410 or die >= 700)
+    down = (temp >= 360) + (temp >= 390 or die >= 650)
+    return max(up, min(level, down))
+
+
+def next_volts(volts, ibus, ibat, want_ibus, amps, vbat, top=10_500_000):
+    """One 20 mV step towards the target current, at least twice the battery voltage.
+    The headroom covers the cable: about 0.3 ohm measured from charger to pump."""
+    if ibus > want_ibus or ibat > amps * 1e6 or vbat > VBAT_STOP - 20_000:
+        volts -= 20_000
+    elif ibus < want_ibus - 100_000 and ibat < amps * 1e6 - 200_000:
+        volts += 20_000
+    return max(2 * vbat, min(volts, 2 * vbat + 1_600_000, top))
+
+
+def pps_charger():
+    """Is a charger with adjustable voltage plugged in?"""
+    return bool(glob.glob("/sys/class/typec/port*-partner/usb_power_delivery/source-capabilities/*:programmable_supply"))
+
+
+def keep_flags():
+    write(FLAG, os.getpid())                            # the guard goes by its age
+    if not os.path.exists(NOSLEEP):
+        write(NOSLEEP, "fast-charge")
+
+
+def drop_flags():
+    if os.path.exists(NOSLEEP) and read(NOSLEEP) == "fast-charge":      # never one somebody else made
+        os.unlink(NOSLEEP)
+    if os.path.exists(FLAG):
+        os.unlink(FLAG)
+
+
+def off():
+    try:
+        Pump().enable(False)
+    except (Stop, OSError) as e:
+        print("pump off:", e, flush=True)
+    try:
+        if read(pd() + "online") == "2":
+            write(pd() + "online", 1)                   # back to a fixed PD voltage
+    except (Stop, OSError) as e:
+        print("pd fixed:", e, flush=True)
+    drop_flags()                                        # the guard gives the normal charger its share back
+    subprocess.run(["systemctl", "--no-block", "start", "vegas-charge-guard"])
+
+
+def run(amps, silent=False, auto=False):
+    amps = max(0.5, min(amps, AMPS_MAX))
+    pump, port = Pump(), pd()
+    if "PPS" not in read(port + "usb_type"):
+        raise Stop("this port driver has no PPS")
+    keep_flags()
+    write(MAIN + "input_current_limit", 500_000)      # the pump does the charging
+    time.sleep(8)                                     # let the battery voltage settle
+    vbat, _, temp, cap = battery()
+    if auto and vbat > VBAT_START[1]:
+        raise Stop(f"battery nearly full ({vbat/1e6:.2f} V)", "done")
+    check_start(0 if auto else cap, vbat, temp)       # the percentage can be off, the voltage is not
+    pump.setup()
+    ask(port + "online", 2)                           # PPS; fails if the charger has none
+    time.sleep(0.5)
+    top = min(10_500_000, int(read(port + "voltage_max")))
+    if top < 2 * vbat + 1_000_000:
+        raise Stop(f"charger only goes to {top/1e6:.1f} V", "unfit")
+    # 3 A is what every USB-C cable carries; 0.5 A of it goes to the main charger
+    limit = min(3_000_000, int(read(port + "current_max")))
+    amps = min(amps, 2 * (limit - 500_000) / 1e6)
+    if auto and amps < 3.3:                           # hardly more than normal charging
+        raise Stop(f"charger only gives {limit/1e6:.1f} A", "unfit")
+    # lower starts leave nearly no current and the pump's under-current protection stops it
+    volts, want = 2 * vbat + 400_000, int(amps * 1e6 / 2)
+    # only a ceiling (the voltage sets the real current); the port driver refuses low ones
+    ask(port + "current_now", min(limit, max(1_700_000, want + 700_000)))
+    asked = volts // 20_000 * 20_000
+    ask(port + "voltage_now", asked)
+    time.sleep(0.5)
+    renewed = time.time()
+    pump.enable(True)
+    time.sleep(0.3)
+    stepped, level, slow = False, 0, 0
+    last, began = 0, time.time()
+    while auto or time.time() < began + RUN_SECONDS:
+        keep_flags()
+        if read(port + "online") != "2":
+            raise Stop("unplugged, or the charger reset the port")
+        if auto and os.path.exists(HOLD):
+            raise Stop("charge limit reached", "done")
+        vbat, ibat, temp, cap = battery()
+        pump.pet()
+        if silent and pump.ibus() > 500_000 and time.time() - began > 6:
+            watchdog_test(pump, port, asked, amps)
+        ibus, die = pump.ibus(), pump.die()
+        check_running(vbat, ibat, temp, ibus, die, amps)
+        if not pump.switching():
+            raise Stop(f"pump stopped switching (input {pump.vbus()/1e6:.2f} V, flags {pump.flags()})")
+        stepped = stepped or vbat > STEP_V           # stays down, or it would swing back and forth
+        level = heat_level(level, temp, die)
+        now = min(amps, STEP_AMPS if stepped else amps, (AMPS_MAX, 4.0, 3.0)[level])
+        volts = next_volts(volts, ibus, ibat, int(now * 1e6 / 2), now, vbat, top)
+        # PPS needs a new request every few seconds or the charger resets the port.
+        if volts // 20_000 * 20_000 != asked or time.time() - renewed > 4:
+            renewed = time.time()
+            asked = volts // 20_000 * 20_000
+            ask(port + "voltage_now", asked)
+        if ibat > USEFUL_AMPS * 1e6 or time.time() - began < 60:
+            slow = time.time()
+        elif auto and time.time() - slow > 20:
+            raise Stop(f"down to {ibat/1e6:.1f} A, normal charging is as fast", "done")
+        if time.time() - last > (30 if auto else 5):
+            print(f"{cap}% {vbat/1e6:.3f} V {ibat/1e6:.2f} A of {now:.1f}  adapter {pump.vbus()/1e6:.2f} V "
+                  f"{ibus/1e6:.2f} A  battery {temp/10:.1f} C pump {die/10:.0f} C", flush=True)
+            last = time.time()
+        time.sleep(0.3)
+    raise Stop("test time is up")
+
+
+def watchdog_test(pump, port, asked, amps):
+    print(f"{pump.ibus()/1e6:.2f} A flowing; not touching the chip for 7 s", flush=True)
+    for tick in range(7):       # reads restart the watchdog too, so none; the battery gauge still watches
+        if tick in (0, 3):
+            ask(port + "voltage_now", asked)          # keep the charger's side alive
+        time.sleep(1 if tick not in (0, 3) else 0.75)
+        v, i, t, _ = battery()
+        print(f"  {tick + 1} s: battery {i/1e6:.2f} A", flush=True)
+        check_running(v, i, t, 0, 0, amps)
+    on = pump.switching()
+    print("flags", pump.flags(), flush=True)
+    raise Stop("WATCHDOG DOES NOT WORK: still switching" if on else "WATCHDOG WORKS: it stopped by itself")
+
+
+def auto():
+    """Fast charge whenever it helps; otherwise leave everything to the normal charger."""
+    fails, wait_until, hot, seen = 0, 0, False, 0
+    while True:
+        time.sleep(3)
+        if not pps_charger():
+            fails, wait_until, hot, seen = 0, 0, False, 0       # replugging starts afresh
+            continue
+        seen = seen or time.time()
+        if time.time() - seen < 6 or time.time() < wait_until or fails >= 3 or os.path.exists(HOLD):
+            continue
+        try:
+            vbat, _, temp, _ = battery()
+        except (OSError, ValueError):
+            continue
+        if vbat > VBAT_START[1] or not TEMP_START[0] <= temp <= (350 if hot else TEMP_START[1]):
+            continue
+        began = time.time()
+        try:
+            run(AMPS_MAX, auto=True)
+        except (Stop, OSError, ValueError) as e:
+            kind = getattr(e, "kind", "error")
+            print(f"back to normal charging: {e}", flush=True)
+            hot = kind == "hot"
+            fails = 3 if kind == "unfit" else fails
+            if kind == "error":
+                fails = 1 if time.time() - began > 300 else fails + 1       # it had worked for a while
+                if fails == 3:
+                    print("three failures: normal charging until the charger is plugged in again", flush=True)
+            wait_until = time.time() + {"done": 600, "hot": 60}.get(kind, 30)
+        finally:
+            off()
+
+
+def check():
+    port, pump = pd(), Pump()
+    vbat, ibat, temp, cap = battery()
+    print(f"battery {cap}% {vbat/1e6:.3f} V {ibat/1e6:.2f} A {temp/10:.1f} C")
+    print("pump id ok, control %#04x, watchdog reg %#04x" % (pump.get(0x0F), pump.get(0x10)))
+    print("port online", read(port + "online"), "at", int(read(port + "voltage_now")) / 1e6, "V")
+    os.system("mount -t debugfs none /sys/kernel/debug 2>/dev/null; "
+              "grep -hE 'PDO [0-9]|PPS' /sys/kernel/debug/usb/tcpm*/log | tail -12")
+
+
+def main():
+    mode = sys.argv[1] if len(sys.argv) > 1 else "check"
+    if mode == "off":
+        return off()
+    if mode == "check":
+        return check()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    if mode == "auto":
+        return auto()
+    if mode not in ("run", "watchdog"):
+        sys.exit(__doc__)
+    if subprocess.run(["systemctl", "is-active", "-q", "phone-fast-charge"]).returncode == 0:
+        sys.exit("stop phone-fast-charge first")
+    try:
+        run(2.0, silent=True) if mode == "watchdog" else run(float(sys.argv[2]) if len(sys.argv) > 2 else 3.0)
+    except Stop as e:
+        print("stopping:", e, flush=True)
+    finally:
+        off()
+
+
+if __name__ == "__main__":
+    main()

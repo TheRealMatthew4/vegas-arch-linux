@@ -1,5 +1,13 @@
 # Change log
 
+## 2026-12-28 (camera quality and sync, faster and fuller charging)
+- **Recordings had sound and picture out of step** (the picture came late). Fixed, and confirmed on a 10 minute recording. Recordings also keep all 30 frames per second instead of about 15, at 8 Mbit/s.
+- **Camera app:** recording no longer stops when something like Quick Settings covers the app (tested with a stand-in panel); the timer moved to the bottom, away from the camera hole; the front camera's preview is mirrored, saved photos and videos are not.
+- **Swiping between pictures:** quick swipes in the Camera viewer were lost; fixed. In Photos the next picture now slides in beside the current one.
+- **Charging to 4.5 V** (`src/charge-guard`), the stock voltage of this battery. Before, it stopped at 4.34 V, short of full. Needs the `mt6835-linux-7.4` kernel of the same day.
+- **80% limit:** a switch in Settings, off by default, with "Charge to 100% This Time". Tested by command; a real charge stopping at 80% has not been watched yet.
+- **30 W fast charging** (`src/fast-charge`), experimental: automatic with USB PD PPS chargers. Runs started by hand reached about 28 W with one charger; the automatic start has only been simulated so far. Read its README before installing.
+
 ## 2026-12-28 (videos play inside Camera and Photos)
 - **Camera and Photos** play videos in their own viewer instead of opening a separate player: tap to pause, drag the bar to skip, swipe for the next one. Sound and touch checked on the phone.
 - Both use `phone/usr/local/lib/vegas-media/videoarea.py`, a small GTK 4 widget that needs libmpv (part of the `mpv` package). Copy it to `/usr/local/lib/vegas-media/`; without it, videos still open in the default video player.

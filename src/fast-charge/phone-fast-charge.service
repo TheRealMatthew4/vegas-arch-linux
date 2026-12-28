@@ -1,0 +1,12 @@
+[Unit]
+Description=Fast charging (30 W) through the charge pump, with chargers that support USB PD PPS
+After=vegas-charge-guard.service vegas-battery-gauge.service
+
+[Service]
+ExecStart=/usr/local/sbin/vegas-pump auto
+ExecStopPost=/usr/local/sbin/vegas-pump off
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

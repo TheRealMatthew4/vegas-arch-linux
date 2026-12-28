@@ -118,12 +118,15 @@ def thumbnail(mtime, path, video, side):
 
 
 class Zoom(Gtk.Widget):
-    """One picture that fits the widget, zooms about a point and pans."""
+    """One picture that fits the widget, zooms about a point and pans. Swiping slides its neighbour in."""
+    GAP = 24
 
     def __init__(self, on_swipe, on_tap):
         super().__init__(hexpand=True, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
         self.on_swipe, self.on_tap = on_swipe, on_tap
         self.tex = None
+        self.neighbour = lambda by: None        # by -> texture, None (not loaded yet) or False (no more)
+        self.anim, self.turning, self.slide_from = 0, 0, 0.0
         self.reset()
         pinch = Gtk.GestureZoom()
         pinch.connect("begin", self.pinch_begin)
@@ -143,15 +146,46 @@ class Zoom(Gtk.Widget):
     def reset(self):
         self.scale, self.x, self.y, self.slide = 1.0, 0.0, 0.0, 0.0
 
+    def stop_slide(self):
+        if self.anim:
+            GLib.source_remove(self.anim)
+        self.anim = self.turning = 0
+
+    def finish_turn(self):
+        """A new touch while the last swipe is still sliding: change the picture now, without a jump."""
+        by, x = self.turning, self.slide
+        self.stop_slide()
+        if by:
+            self.on_swipe(by)
+            self.slide = x + by * (self.get_width() + self.GAP)
+
+    def slide_to(self, target, by=0):
+        self.stop_slide()
+        self.turning, start, t0 = by, self.slide, GLib.get_monotonic_time()
+
+        def tick():
+            t = min(1.0, (GLib.get_monotonic_time() - t0) / 180000)
+            self.slide = start + (target - start) * (1 - (1 - t) ** 3)
+            self.queue_draw()
+            if t < 1.0:
+                return True
+            self.anim = self.turning = 0
+            if by:
+                self.on_swipe(by)
+            return False
+        self.anim = GLib.timeout_add(8, tick)
+
     def show_texture(self, tex):
+        self.stop_slide()
         self.tex = tex
         self.reset()
         self.queue_draw()
 
-    def fitted(self):
+    def fitted(self, tex=None, scale=None):
+        tex, scale = tex or self.tex, scale or self.scale
         w, h = self.get_width(), self.get_height()
-        f = min(w / self.tex.get_width(), h / self.tex.get_height())
-        return self.tex.get_width() * f * self.scale, self.tex.get_height() * f * self.scale
+        f = min(w / tex.get_width(), h / tex.get_height()) * scale
+        return tex.get_width() * f, tex.get_height() * f
 
     def clamp(self):
         if not self.tex:
@@ -161,6 +195,13 @@ class Zoom(Gtk.Widget):
         self.x, self.y = min(mx, max(-mx, self.x)), min(my, max(-my, self.y))
 
     def do_snapshot(self, snap):
+        by = 1 if self.slide < 0 else -1
+        side = self.neighbour(by) if abs(self.slide) > 0.5 else None
+        if side:
+            pw, ph = self.fitted(side, 1.0)
+            r = Graphene.Rect().init((self.get_width() - pw) / 2 + self.slide + by * (self.get_width() + self.GAP),
+                                     (self.get_height() - ph) / 2, pw, ph)
+            snap.append_texture(side, r)
         if not self.tex:
             return
         pw, ph = self.fitted()
@@ -178,6 +219,8 @@ class Zoom(Gtk.Widget):
         self.queue_draw()
 
     def pinch_begin(self, g, _seq):
+        self.finish_turn()
+        self.slide = 0.0
         self.pinching = True
         ok, cx, cy = g.get_bounding_box_center()
         self.pinch_start = (self.scale, self.x, self.y)
@@ -187,8 +230,10 @@ class Zoom(Gtk.Widget):
         self.zoom_to(self.pinch_start[0] * factor, *self.center, start=self.pinch_start)
 
     def drag_begin(self, *_):
+        self.finish_turn()
         self.pinching = False
-        self.pan_start = (self.x, self.y)
+        self.pan_start, self.slide_from = (self.x, self.y), self.slide
+        self.drag_time = GLib.get_monotonic_time()
 
     def drag_update(self, _g, dx, dy):
         if self.pinching:
@@ -197,14 +242,19 @@ class Zoom(Gtk.Widget):
             self.x, self.y = self.pan_start[0] + dx, self.pan_start[1] + dy
             self.clamp()
         else:
-            self.slide = dx
+            end = self.neighbour(1 if dx < 0 else -1) is False
+            self.slide = self.slide_from + (dx * 0.25 if end else dx)       # nothing further: pull back
         self.queue_draw()
 
     def drag_end(self, _g, dx, dy):
-        slide, self.slide = self.slide, 0.0
-        self.queue_draw()
-        if not self.pinching and self.scale <= 1.01 and abs(slide) > self.get_width() * 0.18:
-            self.on_swipe(1 if slide < 0 else -1)
+        if self.pinching or self.scale > 1.01:
+            return
+        w, by = max(1, self.get_width()), 1 if dx < 0 else -1
+        speed = abs(dx) * 1e6 / max(10000, GLib.get_monotonic_time() - self.drag_time)
+        if (abs(dx) > w * 0.18 or (abs(dx) > 35 and speed > 500)) and self.neighbour(by) is not False:
+            self.slide_to(-by * (w + self.GAP), by)
+        elif self.slide:
+            self.slide_to(0.0)
 
     def released(self, g, n, x, y):
         if self.tap_timer:
@@ -242,6 +292,9 @@ class Window(Gtk.ApplicationWindow):
         self.stack.add_named(scroll, "grid")
 
         self.zoom = Zoom(self.step, self.toggle_bars)
+        self.zoom.neighbour = self.neighbour
+        self.ready, self.loading, self.wanted = {}, set(), []
+        self.ahead = ThreadPoolExecutor(max_workers=2)     # not behind a long queue of thumbnails
         self.video = None
         overlay = self.overlay = Gtk.Overlay(child=self.zoom)
         overlay.add_css_class("viewer")
@@ -345,15 +398,41 @@ class Window(Gtk.ApplicationWindow):
             GLib.idle_add(lambda: pic.set_paintable(Gdk.Texture.new_for_pixbuf(pix)))
 
     # viewer
-    def view(self, index):
-        self.stop_video()
-        self.index = index
-        mtime, path, video = self.items[index]
+    def picture(self, item):
+        mtime, path, video = item
         try:
             pix = thumbnail(mtime, path, True, 1080) if video else load(path, 3200)
         except GLib.Error:
             pix = None
-        self.zoom.show_texture(Gdk.Texture.new_for_pixbuf(pix) if pix else None)
+        return Gdk.Texture.new_for_pixbuf(pix) if pix else None
+
+    def neighbour(self, by):
+        i = self.index + by
+        return self.ready.get(self.items[i]) if 0 <= i < len(self.items) else False
+
+    def load_ahead(self, item):
+        tex = self.picture(item)
+
+        def done():
+            self.loading.discard(item)
+            if item in self.wanted:
+                self.ready[item] = tex
+                self.zoom.queue_draw()
+        GLib.idle_add(done)
+
+    def view(self, index):
+        self.stop_video()
+        self.index = index
+        mtime, path, video = item = self.items[index]
+        if item not in self.ready:
+            self.ready[item] = self.picture(item)
+        self.zoom.show_texture(self.ready[item])
+        self.wanted = self.items[max(0, index - 2):index + 3]
+        self.ready = {i: t for i, t in self.ready.items() if i in self.wanted}
+        for i in self.wanted:
+            if i not in self.ready and i not in self.loading:
+                self.loading.add(i)
+                self.ahead.submit(self.load_ahead, i)
         self.caption.set_label(f"{day_name(mtime)}, {time.strftime('%-I:%M %p', time.localtime(mtime))}"
                                f"   {index + 1} of {len(self.items)}")
         self.play.set_visible(video)
@@ -368,6 +447,7 @@ class Window(Gtk.ApplicationWindow):
         self.stop_video()
         self.stack.set_visible_child_name("grid")
         self.zoom.show_texture(None)
+        self.ready, self.wanted = {}, []
 
     def toggle_bars(self):
         self.show_bars(not self.top.get_visible())

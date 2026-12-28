@@ -1305,6 +1305,9 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.bat_row = Adw.ActionRow(title="Battery", subtitle="Reading...")
         info_grp.add(self.bat_row)
 
+        if os.path.exists("/usr/local/sbin/vegas-charge-limit"):
+            self.add_charge_limit(info_grp)
+
         self.stor_row = Adw.ActionRow(title="microSD Storage", subtitle="Reading...")
         info_grp.add(self.stor_row)
 
@@ -1408,6 +1411,41 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         )
 
         return page
+
+    def add_charge_limit(self, grp):
+        def ctl(word):
+            return sh(["sudo", "-n", "/usr/local/sbin/vegas-charge-limit", word])
+
+        lim_sw = Adw.SwitchRow(title="Stop Charging at 80%", subtitle="The battery lasts more years")
+        once_row = Adw.ActionRow(title="Charge to 100% This Time", subtitle="Back to 80% after you unplug")
+        once_btn = Gtk.Button(valign=Gtk.Align.CENTER)
+        once_row.add_suffix(once_btn)
+
+        def show():
+            state = ctl("status")[1]
+            once_row.set_visible(state in ("on", "once"))
+            once_btn.set_label("On" if state == "once" else "Charge")
+            once_btn.set_sensitive(state == "on")
+            return state
+
+        lim_sw.set_active(show() in ("on", "once"))
+
+        def on_limit(sw, _p):
+            on = sw.get_active()
+            ok = ctl("on" if on else "off")[0] == 0
+            self.toast(("Charging stops at 80%" if on else "Charging goes to 100%") if ok
+                       else "Could not change the charge limit")
+            show()
+
+        def on_once(_b):
+            ok = ctl("once")[0] == 0
+            self.toast("Charging to 100% this time" if ok else "Could not change the charge limit")
+            show()
+
+        lim_sw.connect("notify::active", on_limit)
+        once_btn.connect("clicked", on_once)
+        grp.add(lim_sw)
+        grp.add(once_row)
 
     def refresh_system_info(self):
         _, bout, _ = sh(["/usr/local/bin/vegas-battery"])

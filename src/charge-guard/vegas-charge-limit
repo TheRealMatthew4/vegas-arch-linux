@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stop charging at 80 %, which makes the battery last more years. vegas-charge-guard does the work.
+#   vegas-charge-limit on | off      keep the setting
+#   vegas-charge-limit once          charge to 100 % this time; back to 80 % after unplugging
+#   vegas-charge-limit status        prints off, on, or once
+SET=/etc/vegas-charge-limit ONCE=/run/vegas-charge-once
+case "$1" in
+on) echo 80 > $SET; rm -f $ONCE ;;
+off) rm -f $SET $ONCE ;;
+once) [ -e $SET ] && touch $ONCE ;;
+status) if [ ! -e $SET ]; then echo off; elif [ -e $ONCE ]; then echo once; else echo on; fi ;;
+*) sed -n 2,6p "$0"; exit 2 ;;
+esac
