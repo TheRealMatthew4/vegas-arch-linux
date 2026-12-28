@@ -20,11 +20,14 @@ MAIN = "/sys/class/power_supply/bq25890-charger-0/"
 START_CAP = 80                      # percent
 VBAT_START = (3_500_000, 4_350_000)  # uV
 VBAT_STOP = 4_490_000               # 4.5 V cell; the normal charger finishes the job
-STEP_V, STEP_AMPS = 4_440_000, 4.0  # stock at 15..45 C: 5.8 A to 4.32 V, 5.2 A to 4.45 V, 4.0 A to 4.5 V
-TEMP_START, TEMP_STOP = (150, 370), 430   # tenths of a degree C
+STEPS = ((4_440_000, 4.0), (4_310_000, 5.2))  # above this voltage at most this; stock at 15..45 C:
+                                    # 5.8 A to 4.32 V, 5.2 A to 4.45 V, 4.0 A to 4.5 V
+TEMP_START, TEMP_STOP = (150, 440), 450   # tenths of a degree C; stock: full speed at 15..45 C
+TEMP_AGAIN = 390                    # after a heat stop, as stock and vegas-charge-guard
 DIE_STOP = 800
-IBUS_STOP = 2_900_000               # uA from the adapter
-AMPS_MAX = 5.0                      # into the battery, hard ceiling (stock: 5.2 to 5.8 A at 15..45 C up to 4.32 V)
+IBUS_STOP = 3_100_000               # uA from the adapter
+IBUS_WANT = 2_750_000               # and where it stops asking for more
+AMPS_MAX = 5.8                      # into the battery, hard ceiling, as stock
 RUN_SECONDS = 600                   # a manual test ends by itself
 USEFUL_AMPS = 2.6                   # the normal charger alone does about 2.7
 FLAG = "/run/vegas-fast-charge"     # kept fresh while the pump runs: vegas-charge-guard then leaves it the adapter
@@ -97,7 +100,7 @@ class Pump:
         self.enable(False)
         self.put(0x00, 76)                              # battery over-voltage 4.60 V (stock 4.74 V)
         self.put(0x06, 80)                              # input over-voltage 11.0 V
-        self.put(0x08, 8)                               # input over-current 3.0 A (stock 4.25 A)
+        self.put(0x08, 9)                               # input over-current 3.25 A (stock 4.25 A)
         self.put(0x10, (self.get(0x10) & ~0x1C) | 0x10)  # watchdog on (5 s): a dead script stops the pump
         self.put(0x23, self.get(0x23) | 0x80)           # ADC on
 
@@ -160,11 +163,9 @@ def check_running(vbat, ibat, temp, ibus, die, amps):
         raise Stop(f"battery current too high ({ibat/1e6:.2f} A)")
 
 
-def heat_level(level, temp, die):
-    """0 full speed, 1 at most 4 A, 2 at most 3 A. Goes back up only once 2 C cooler."""
-    up = (temp >= 380) + (temp >= 410 or die >= 700)
-    down = (temp >= 360) + (temp >= 390 or die >= 650)
-    return max(up, min(level, down))
+def volt_limit(limit, vbat):
+    """Less current as the battery fills. Never back up, or it would swing back and forth."""
+    return min([limit] + [amps for above, amps in STEPS if vbat > above])
 
 
 def next_volts(volts, ibus, ibat, want_ibus, amps, vbat, top=10_500_000):
@@ -174,7 +175,7 @@ def next_volts(volts, ibus, ibat, want_ibus, amps, vbat, top=10_500_000):
         volts -= 20_000
     elif ibus < want_ibus - 100_000 and ibat < amps * 1e6 - 200_000:
         volts += 20_000
-    return max(2 * vbat, min(volts, 2 * vbat + 1_600_000, top))
+    return max(2 * vbat, min(volts, 2 * vbat + 1_900_000, top))
 
 
 def pps_charger():
@@ -227,13 +228,14 @@ def run(amps, silent=False, auto=False):
     top = min(10_500_000, int(read(port + "voltage_max")))
     if top < 2 * vbat + 1_000_000:
         raise Stop(f"charger only goes to {top/1e6:.1f} V", "unfit")
-    # 3 A is what every USB-C cable carries; 0.5 A of it goes to the main charger
-    limit = min(3_000_000, int(read(port + "current_max")))
+    # 0.5 A of it goes to the main charger. Every USB-C cable carries 3 A; a charger only offers more
+    # after it has read from the cable that it is made for 5 A
+    limit = min(3_400_000, int(read(port + "current_max")))
     amps = min(amps, 2 * (limit - 500_000) / 1e6)
     if auto and amps < 3.3:                           # hardly more than normal charging
         raise Stop(f"charger only gives {limit/1e6:.1f} A", "unfit")
     # lower starts leave nearly no current and the pump's under-current protection stops it
-    volts, want = 2 * vbat + 400_000, int(amps * 1e6 / 2)
+    volts, want = 2 * vbat + 400_000, min(IBUS_WANT, int(amps * 1e6 / 2))
     # only a ceiling (the voltage sets the real current); the port driver refuses low ones
     ask(port + "current_now", min(limit, max(1_700_000, want + 700_000)))
     asked = volts // 20_000 * 20_000
@@ -242,7 +244,7 @@ def run(amps, silent=False, auto=False):
     renewed = time.time()
     pump.enable(True)
     time.sleep(0.3)
-    stepped, level, slow = False, 0, 0
+    now, slow = amps, 0
     last, began = 0, time.time()
     while auto or time.time() < began + RUN_SECONDS:
         keep_flags()
@@ -258,10 +260,8 @@ def run(amps, silent=False, auto=False):
         check_running(vbat, ibat, temp, ibus, die, amps)
         if not pump.switching():
             raise Stop(f"pump stopped switching (input {pump.vbus()/1e6:.2f} V, flags {pump.flags()})")
-        stepped = stepped or vbat > STEP_V           # stays down, or it would swing back and forth
-        level = heat_level(level, temp, die)
-        now = min(amps, STEP_AMPS if stepped else amps, (AMPS_MAX, 4.0, 3.0)[level])
-        volts = next_volts(volts, ibus, ibat, int(now * 1e6 / 2), now, vbat, top)
+        now = volt_limit(now, vbat)
+        volts = next_volts(volts, ibus, ibat, min(IBUS_WANT, int(now * 1e6 / 2)), now, vbat, top)
         # PPS needs a new request every few seconds or the charger resets the port.
         if volts // 20_000 * 20_000 != asked or time.time() - renewed > 4:
             renewed = time.time()
@@ -308,7 +308,7 @@ def auto():
             vbat, _, temp, _ = battery()
         except (OSError, ValueError):
             continue
-        if vbat > VBAT_START[1] or not TEMP_START[0] <= temp <= (350 if hot else TEMP_START[1]):
+        if vbat > VBAT_START[1] or not TEMP_START[0] <= temp <= (TEMP_AGAIN if hot else TEMP_START[1]):
             continue
         began = time.time()
         try:

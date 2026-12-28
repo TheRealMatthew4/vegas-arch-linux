@@ -1,5 +1,10 @@
 # Change log
 
+## 2026-12-28 (fast charging at the stock limits)
+- **Fast charging now uses the stock software's limits** (`src/fast-charge`): up to 5.8 A into the battery instead of 5 A, 5.2 A above 4.31 V, 4 A above 4.44 V, and full speed until the battery reaches 45 °C. Before, it slowed down from 38 °C. The input cut-offs were raised to match and stay below stock.
+- **The automatic start works.** One real charge was watched from 44% to 87% in 32 minutes: battery at most 38 °C, pump chip at most 55 °C, then back to normal charging by itself. Still experimental; the heat stop and the 80% stop have only been simulated.
+- The phone could say "Full" while still fast charging. The fix is in `mt6835-linux-7.4` (`mt6377-battery.ko`).
+
 ## 2026-12-28 (Phone Screen and Software confirmed)
 - Phone Screen on the PC and the keyboard fix for Software are confirmed working on the real phone. The Phone Screen page no longer says it is untested.
 

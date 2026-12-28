@@ -71,18 +71,19 @@ def go(**k):
     return W_
 ends = lambda w: [x for x in w.log if "back to" in x]
 def show(n, w): print(f"{n}: sessions {w.sessions}, peak {w.peak/1e6:.2f} A, max {w.maxv/1e6:.3f} V, {w.soc:.0%}, {w.temp/10:.0f} C; {ends(w)[:3]}")
-w = go(); show("full charge", w); assert w.sessions == 1 and 4.7e6 < w.peak < 5.4e6 and w.maxv < 4.5e6 and "as fast" in ends(w)[0] and not w.on and w.online == 1 and not {p.FLAG, p.NOSLEEP} & set(F)
+w = go(); show("full charge", w); assert w.sessions == 1 and 5.4e6 < w.peak < 6.1e6 and w.maxv < 4.5e6 and "as fast" in ends(w)[0] and not w.on and w.online == 1 and not {p.FLAG, p.NOSLEEP} & set(F)
 w = go(events=[(120, unplug), (300, plug)], end=500); show("unplug, replug", w); assert w.sessions == 2 and "unplugged" in ends(w)[0]
 w = go(events=[(120, unplug)], end=200); assert not w.on and not {p.FLAG, p.NOSLEEP} & set(F); show("unplugged", w)
 w = go(soc=.95); show("nearly full", w); assert w.sessions == 0
-w = go(temp=420, end=600); show("hot battery", w); assert w.sessions == 0
+w = go(temp=460, end=600); show("hot battery", w); assert w.sessions == 0
 w = go(temp=100, end=600); show("cold battery", w); assert w.sessions == 0
 w = go(vmax=5.9e6, end=900); show("low-voltage charger", w); assert w.sessions == 0 and w.online == 1
 w = go(imax=2e6, end=900); show("weak charger", w); assert w.sessions == 0
-w = go(imax=3e6, end=300); show("3 A charger", w); assert w.sessions == 1 and w.peak > 4.5e6
-w = go(heat=.25, end=2400); show("heating up", w); assert w.temp < 440
+w = go(imax=3e6, end=300); show("3 A charger", w); assert w.sessions == 1 and 4.5e6 < w.peak < 5.4e6
+w = go(heat=.25, end=2400); show("heating up", w); assert w.temp < 460 and w.sessions > 1
 def brk(w): w.break_pump = True; w.on = False
 w = go(events=[(60, brk)], end=1500); show("pump fails", w); assert w.sessions == 3 and "three failures" in " ".join(w.log)
 w = go(events=[(600, lambda w: F.__setitem__(p.HOLD, ""))], end=1800); show("80 % limit", w); assert w.sessions == 1 and not w.on and "limit" in ends(w)[0]
+assert [p.volt_limit(5.8, v) for v in (4_300_000, 4_320_000, 4_445_000)] == [5.8, 5.2, 4.0] and p.volt_limit(5.2, 4_200_000) == 5.2
 W_, F = W(), {p.NOSLEEP: "mine"}; p.drop_flags(); assert p.NOSLEEP in F
 print("automatic service: all cases ok")
