@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Phone Screen
+Comment=Show and control the phone's screen
+Exec=phone-screen
+Icon=phone
+Terminal=true
+Categories=Utility;

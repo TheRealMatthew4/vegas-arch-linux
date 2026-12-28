@@ -1,0 +1,40 @@
+#!/bin/bash
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 TheRealMatthew4
+# Show and control the Linux phone's screen, over the USB cable or, without it, over Wi-Fi/Tailscale.
+# The phone turns, shrinks (GPU) and compresses (H.264 encoder) the picture in hardware.
+# wayvnc on the phone listens only on a private socket, reached through your SSH key: nothing open on the network.
+#   phone-screen [WIDTHxHEIGHT] [viewer options]     largest picture size, default 1840x960; -ViewOnly to only look
+# Settings in ~/.config/phone-screen.conf:  PHONES="10.55.0.1 other-address"  KEY=~/.ssh/phone_key
+HERE=$HOME/.local/share/phone-screen; mkdir -p "$HERE"
+PHONES=10.55.0.1 KEY=
+[ -f ~/.config/phone-screen.conf ] && . ~/.config/phone-screen.conf
+VIEWER=$HERE/vncviewer; [ -x "$VIEWER" ] || VIEWER=$(command -v vncviewer)
+FIT=1840x960; [[ $1 =~ ^[0-9]+x[0-9]+$ ]] && { FIT=$1; shift; }
+SSH=(ssh ${KEY:+-i "$KEY"} -o ConnectTimeout=4 -o StrictHostKeyChecking=no
+     -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR)
+fail() { echo "$1"; notify-send -a "Phone Screen" "Phone Screen" "$1" 2>/dev/null; exit 1; }
+[ -n "$VIEWER" ] || fail "TigerVNC (vncviewer) is not installed."
+for PHONE in $PHONES ""; do
+    [ -n "$PHONE" ] && "${SSH[@]}" root@$PHONE true 2>/dev/null && break
+done
+[ -n "$PHONE" ] || fail "Could not reach the phone, by cable or by Wi-Fi."
+PORT=5901; while (exec 3<>/dev/tcp/127.0.0.1/$PORT) 2>/dev/null; do PORT=$((PORT + 1)); done
+REMOTE='pkill -x wayvnc; sleep 0.3; rm -f /run/user/1000/vnc.sock
+exec su alarm -c "XDG_RUNTIME_DIR=/run/user/1000 WAYLAND_DISPLAY=wayland-0 LD_LIBRARY_PATH=/usr/local/lib/vegas-vnc NVNC_FIT='$FIT' exec wayvnc -g -f 60 -u /run/user/1000/vnc.sock"'
+"${SSH[@]}" -tt -o ExitOnForwardFailure=yes -o ServerAliveInterval=5 -L 127.0.0.1:$PORT:/run/user/1000/vnc.sock \
+    root@$PHONE "$REMOTE" </dev/null >"$HERE/last.log" 2>&1 &
+tunnel=$!
+stop() { kill $tunnel 2>/dev/null; "${SSH[@]}" root@$PHONE 'pkill -x wayvnc; rm -f /run/user/1000/vnc.sock' 2>/dev/null; }
+trap stop EXIT
+trap 'exit 0' INT TERM HUP
+up=
+for _ in $(seq 20); do
+    sleep 0.3
+    kill -0 $tunnel 2>/dev/null || break
+    timeout 1 bash -c "exec 3<>/dev/tcp/127.0.0.1/$PORT && head -c 3 <&3" 2>/dev/null | grep -q RFB && { up=1; break; }
+done
+[ $up ] || fail "The phone did not start sharing its screen. Details: $HERE/last.log"
+echo "Sharing the phone's screen ($PHONE). Close the window to stop."
+LD_LIBRARY_PATH=$HERE/lib "$VIEWER" -AutoSelect=0 -PreferredEncoding=H.264 -FullColor=1 -QualityLevel=8 \
+    -RemoteResize=0 -SecurityTypes=None -ReconnectOnError=0 "$@" 127.0.0.1::$PORT >>"$HERE/last.log" 2>&1

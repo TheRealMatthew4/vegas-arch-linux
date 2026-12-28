@@ -1,0 +1,694 @@
+diff --git a/meson.build b/meson.build
+index 0014868..22da33f 100644
+--- a/meson.build
++++ b/meson.build
+@@ -228,6 +228,16 @@ if have_v4l2
+ 	config.set('HAVE_V4L2', true)
+ endif
+ 
++egl = dependency('egl', required: false)
++glesv2 = dependency('glesv2', required: false)
++if have_v4l2 and egl.found() and glesv2.found()
++	dependencies += declare_dependency(
++		sources: [ 'src/enc/h264/vegas-impl.c' ],
++		dependencies: [ egl, glesv2 ]
++	)
++	config.set('HAVE_VEGAS_H264', true)
++endif
++
+ if have_ffmpeg or have_v4l2
+ 	open_h264 = declare_dependency(
+ 		sources: [
+diff --git a/src/display.c b/src/display.c
+index cc92dd0..5c345b3 100644
+--- a/src/display.c
++++ b/src/display.c
+@@ -20,6 +20,10 @@
+ #include "frame.h"
+ #include "region.h"
+ #include "transform-util.h"
++
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
+ #include "enc/encoder.h"
+ #include "usdt.h"
+ 
+@@ -100,6 +104,26 @@ struct nvnc* nvnc_display_get_server(const struct nvnc_display* self)
+ 	return self->server;
+ }
+ 
++/* NVNC_FIT=WIDTHxHEIGHT: send frames no larger than this, for viewers that cannot shrink the picture */
++static void fit_display(struct nvnc_display* self, const struct nvnc_frame* fb)
++{
++	static int max_width = -1, max_height;
++	if (max_width < 0) {
++		const char* fit = getenv("NVNC_FIT");
++		if (!fit || sscanf(fit, "%dx%d", &max_width, &max_height) != 2
++				|| max_width < 64 || max_height < 64)
++			max_width = 0;
++	}
++	if (!max_width)
++		return;
++
++	uint32_t width = fb->width, height = fb->height;
++	nvnc_transform_dimensions(fb->transform, &width, &height);
++	double scale = fmin(1.0, fmin((double)max_width / width, (double)max_height / height));
++	self->logical_width = (uint32_t)(width * scale) & ~1u;
++	self->logical_height = (uint32_t)(height * scale) & ~1u;
++}
++
+ EXPORT
+ void nvnc_display_feed_frame(struct nvnc_display* self, struct nvnc_frame* fb)
+ {
+@@ -125,6 +149,7 @@ void nvnc_display_feed_frame(struct nvnc_display* self, struct nvnc_frame* fb)
+ 		damage_refinery_resize(&self->damage_refinery, 0, 0);
+ 	}
+ 
++	fit_display(self, fb);
+ 	fb->x_off = self->x_pos;
+ 	fb->y_off = self->y_pos;
+ 	fb->logical_width = self->logical_width;
+diff --git a/src/enc/h264/encoder.c b/src/enc/h264/encoder.c
+index 6635786..3558972 100644
+--- a/src/enc/h264/encoder.c
++++ b/src/enc/h264/encoder.c
+@@ -25,11 +25,21 @@ extern struct h264_encoder_impl h264_encoder_ffmpeg_impl;
+ extern struct h264_encoder_impl h264_encoder_v4l2m2m_impl;
+ #endif
+ 
++#ifdef HAVE_VEGAS_H264
++extern struct h264_encoder_impl h264_encoder_vegas_impl;
++#endif
++
+ struct h264_encoder* h264_encoder_create(uint32_t width, uint32_t height,
+ 		uint32_t format, int quality)
+ {
+ 	struct h264_encoder* encoder = NULL;
+ 
++#ifdef HAVE_VEGAS_H264
++	encoder = h264_encoder_vegas_impl.create(width, height, format, quality);
++	if (encoder)
++		return encoder;
++#endif
++
+ #ifdef HAVE_V4L2
+ 	encoder = h264_encoder_v4l2m2m_impl.create(width, height, format, quality);
+ 	if (encoder) {
+diff --git a/src/enc/h264/open-h264.c b/src/enc/h264/open-h264.c
+index ad42a82..8c10faa 100644
+--- a/src/enc/h264/open-h264.c
++++ b/src/enc/h264/open-h264.c
+@@ -240,8 +240,11 @@ static int open_h264_resize(struct open_h264_context* self, struct nvnc_frame* f
+ {
+ 	int quality = 51 - round((50.0 / 9.0) * (float)self->parent->quality);
+ 
+-	struct h264_encoder* encoder = h264_encoder_create(fb->width,
+-			fb->height, fb->fourcc_format, quality);
++	uint16_t width, height;
++	nvnc_frame_get_effective_logical_size(fb, &width, &height);
++
++	struct h264_encoder* encoder = h264_encoder_create(width,
++			height, fb->fourcc_format, quality);
+ 	if (!encoder)
+ 		return -1;
+ 
+@@ -253,8 +256,8 @@ static int open_h264_resize(struct open_h264_context* self, struct nvnc_frame* f
+ 
+ 	self->encoder = encoder;
+ 
+-	self->width = fb->width;
+-	self->height = fb->height;
++	self->width = width;
++	self->height = height;
+ 	self->format = fb->fourcc_format;
+ 	self->needs_reset = true;
+ 	self->quality_changed = false;
+@@ -266,7 +269,10 @@ static int open_h264_ctx_encode(struct open_h264_context* self, struct nvnc_fram
+ {
+ 	DTRACE_PROBE1(neatvnc, open_h264_encode, fb->pts);
+ 
+-	if (fb->width != self->width || fb->height != self->height ||
++	uint16_t width, height;
++	nvnc_frame_get_effective_logical_size(fb, &width, &height);
++
++	if (width != self->width || height != self->height ||
+ 			fb->fourcc_format != self->format ||
+ 			self->quality_changed) {
+ 		if (open_h264_resize(self, fb) < 0)
+@@ -350,11 +356,14 @@ static int open_h264_encode(struct encoder* enc,
+ 		struct nvnc_frame* fb = composite->fbs[i];
+ 		assert(fb);
+ 
++		uint16_t box_width, box_height;
++		nvnc_frame_get_effective_logical_size(fb, &box_width, &box_height);
++
+ 		struct pixman_box16 box = {
+ 			.x1 = fb->x_off,
+ 			.y1 = fb->y_off,
+-			.x2 = fb->x_off + fb->width,
+-			.y2 = fb->y_off + fb->height,
++			.x2 = fb->x_off + box_width,
++			.y2 = fb->y_off + box_height,
+ 		};
+ 
+ 		if (!region_intersects_box(damage, &box))
+diff --git a/src/enc/h264/vegas-impl.c b/src/enc/h264/vegas-impl.c
+new file mode 100644
+index 0000000..c8d2c13
+--- /dev/null
++++ b/src/enc/h264/vegas-impl.c
+@@ -0,0 +1,515 @@
++/*
++ * Copyright (c) 2026 TheRealMatthew4
++ * SPDX-License-Identifier: ISC
++ *
++ * H.264 through a V4L2 encoder that brings its own (contiguous) buffers: the GPU turns, scales and copies the
++ * captured frame straight into them, so the CPU never touches a pixel. Written for the Moto G Power 2026
++ * (Mali-G57 with Panfrost, MediaTek MT6835 encoder), whose panel is portrait, so landscape is always rotated.
++ */
++#include "enc/h264-encoder.h"
++#include "neatvnc.h"
++#include "frame.h"
++#include "logging.h"
++#include "transform-util.h"
++
++#include <aml.h>
++#include <drm_fourcc.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <gbm.h>
++#include <math.h>
++#include <linux/videodev2.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/ioctl.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#define EGL_EGLEXT_PROTOTYPES
++#define GL_GLEXT_PROTOTYPES
++#include <EGL/egl.h>
++#include <EGL/eglext.h>
++#include <GLES2/gl2.h>
++#include <GLES2/gl2ext.h>
++
++#define N_SRC 4
++#define N_DST 8		/* with few, a late reader stalls this encoder */
++#define FPS 60		/* the encoder divides its bits by this; without it the picture is starved */
++
++/* one GPU context for the whole process; everything runs on the main thread */
++static struct {
++	int state;	/* 0 untried, 1 ready, -1 broken */
++	EGLDisplay dpy;
++	EGLContext ctx;
++	GLuint prog;
++	GLint spread;
++} gl;
++
++struct vegas_src {
++	struct v4l2_buffer buf;
++	struct v4l2_plane plane;
++	EGLImageKHR image;
++	GLuint tex, fbo;
++	bool busy;
++};
++
++struct vegas_dst {
++	struct v4l2_plane plane;
++	void* addr;
++	size_t len;
++};
++
++struct vegas_enc {
++	struct h264_encoder base;
++	uint32_t width, height;
++	int fd;
++	struct aml_handler* handler;
++	struct vegas_src src[N_SRC];
++	struct vegas_dst dst[N_DST];
++	unsigned n_src, n_dst;
++	uint8_t headers[256];	/* SPS and PPS, if they come on their own */
++	size_t headers_len;
++};
++
++struct h264_encoder_impl h264_encoder_vegas_impl;
++
++static GLuint shader(GLenum type, const char* text)
++{
++	GLuint s = glCreateShader(type);
++	glShaderSource(s, 1, &text, NULL);
++	glCompileShader(s);
++	GLint ok = 0;
++	glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
++	return ok ? s : 0;
++}
++
++static bool gl_init(void)
++{
++	if (gl.state)
++		return gl.state > 0;
++	gl.state = -1;
++
++	int fd = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
++	struct gbm_device* gbm = fd >= 0 ? gbm_create_device(fd) : NULL;
++	if (!gbm)
++		return false;
++	gl.dpy = eglGetPlatformDisplay(EGL_PLATFORM_GBM_KHR, gbm, NULL);
++	if (!eglInitialize(gl.dpy, NULL, NULL) || !eglBindAPI(EGL_OPENGL_ES_API))
++		return false;
++	static const EGLint attr[] = { EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE };
++	gl.ctx = eglCreateContext(gl.dpy, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT, attr);
++	if (!gl.ctx || !eglMakeCurrent(gl.dpy, EGL_NO_SURFACE, EGL_NO_SURFACE, gl.ctx))
++		return false;
++
++	GLuint vs = shader(GL_VERTEX_SHADER,
++		"attribute vec2 pos; attribute vec2 uv; varying vec2 v;"
++		"void main() { gl_Position = vec4(pos, 0.0, 1.0); v = uv; }");
++	GLuint fs = shader(GL_FRAGMENT_SHADER,
++		"#extension GL_OES_EGL_image_external : require\n"
++		"precision highp float; varying vec2 v; uniform samplerExternalOES t; uniform vec2 s;"
++		/* four samples per pixel keep small text readable when the picture is shrunk */
++		"void main() { gl_FragColor = vec4((texture2D(t, v + s).rgb + texture2D(t, v - s).rgb"
++		" + texture2D(t, v + vec2(s.x, -s.y)).rgb + texture2D(t, v - vec2(s.x, -s.y)).rgb) * 0.25, 1.0); }");
++	if (!vs || !fs)
++		return false;
++	gl.prog = glCreateProgram();
++	glAttachShader(gl.prog, vs);
++	glAttachShader(gl.prog, fs);
++	glBindAttribLocation(gl.prog, 0, "pos");
++	glBindAttribLocation(gl.prog, 1, "uv");
++	glLinkProgram(gl.prog);
++	GLint ok = 0;
++	glGetProgramiv(gl.prog, GL_LINK_STATUS, &ok);
++	if (!ok)
++		return false;
++	gl.spread = glGetUniformLocation(gl.prog, "s");
++	nvnc_log(NVNC_LOG_INFO, "GPU frame path ready: %s", glGetString(GL_RENDERER));
++	gl.state = 1;
++	return true;
++}
++
++static EGLImageKHR import_dmabuf(uint32_t width, uint32_t height, uint32_t format, uint64_t modifier, int n,
++		const int* fds, const uint32_t* strides, const uint32_t* offsets)
++{
++	static const EGLint names[4][5] = {
++#define P(i) { EGL_DMA_BUF_PLANE##i##_FD_EXT, EGL_DMA_BUF_PLANE##i##_OFFSET_EXT, EGL_DMA_BUF_PLANE##i##_PITCH_EXT, \
++	EGL_DMA_BUF_PLANE##i##_MODIFIER_LO_EXT, EGL_DMA_BUF_PLANE##i##_MODIFIER_HI_EXT }
++		P(0), P(1), P(2), P(3)
++	};
++	EGLint a[64];
++	int k = 0;
++	a[k++] = EGL_WIDTH; a[k++] = width;
++	a[k++] = EGL_HEIGHT; a[k++] = height;
++	a[k++] = EGL_LINUX_DRM_FOURCC_EXT; a[k++] = format;
++	for (int i = 0; i < n && i < 4; ++i) {
++		a[k++] = names[i][0]; a[k++] = fds[i];
++		a[k++] = names[i][1]; a[k++] = offsets[i];
++		a[k++] = names[i][2]; a[k++] = strides[i];
++		if (modifier != DRM_FORMAT_MOD_INVALID) {
++			a[k++] = names[i][3]; a[k++] = modifier & 0xffffffff;
++			a[k++] = names[i][4]; a[k++] = modifier >> 32;
++		}
++	}
++	a[k] = EGL_NONE;
++	static PFNEGLCREATEIMAGEKHRPROC create;
++	if (!create)
++		create = (void*)eglGetProcAddress("eglCreateImageKHR");
++	return create(gl.dpy, EGL_NO_CONTEXT, EGL_LINUX_DMA_BUF_EXT, NULL, a);
++}
++
++static void destroy_image(EGLImageKHR image)
++{
++	static PFNEGLDESTROYIMAGEKHRPROC destroy;
++	if (!destroy)
++		destroy = (void*)eglGetProcAddress("eglDestroyImageKHR");
++	if (image)
++		destroy(gl.dpy, image);
++}
++
++static void bind_image(GLenum target, EGLImageKHR image)
++{
++	static PFNGLEGLIMAGETARGETTEXTURE2DOESPROC bind;
++	if (!bind)
++		bind = (void*)eglGetProcAddress("glEGLImageTargetTexture2DOES");
++	bind(target, image);
++}
++
++/* draw the frame, turned upright, into an encoder buffer and wait for the GPU */
++static bool draw(struct vegas_enc* self, struct vegas_src* dst, struct nvnc_frame* fb)
++{
++	struct gbm_bo* bo = nvnc_frame_get_gbm_bo(fb);
++	int fds[4] = { -1, -1, -1, -1 }, n = gbm_bo_get_plane_count(bo);
++	uint32_t strides[4], offsets[4];
++	for (int i = 0; i < n && i < 4; ++i) {
++		fds[i] = gbm_bo_get_fd_for_plane(bo, i);
++		strides[i] = gbm_bo_get_stride_for_plane(bo, i);
++		offsets[i] = gbm_bo_get_offset(bo, i);
++	}
++	EGLImageKHR image = import_dmabuf(fb->width, fb->height, fb->fourcc_format, gbm_bo_get_modifier(bo), n,
++			fds, strides, offsets);
++	for (int i = 0; i < 4; ++i)
++		if (fds[i] >= 0)
++			close(fds[i]);
++	if (!image) {
++		nvnc_log(NVNC_LOG_ERROR, "Cannot use the captured frame on the GPU: %#x", eglGetError());
++		return false;
++	}
++
++	/* destination pixel -> source pixel, for the four corners */
++	uint32_t tw = fb->width, th = fb->height;
++	nvnc_transform_dimensions(fb->transform, &tw, &th);
++	pixman_transform_t m;
++	nvnc_transform_to_pixman_transform(&m, fb->transform, fb->width, fb->height);
++	static const GLfloat pos[8] = { -1, -1, 1, -1, -1, 1, 1, 1 };
++	GLfloat uv[8];
++	for (int i = 0; i < 4; ++i) {
++		double x = (i & 1) ? tw : 0, y = (i & 2) ? th : 0;
++		uv[2 * i] = (pixman_fixed_to_double(m.matrix[0][0]) * x + pixman_fixed_to_double(m.matrix[0][1]) * y
++				+ pixman_fixed_to_double(m.matrix[0][2])) / fb->width;
++		uv[2 * i + 1] = (pixman_fixed_to_double(m.matrix[1][0]) * x + pixman_fixed_to_double(m.matrix[1][1]) * y
++				+ pixman_fixed_to_double(m.matrix[1][2])) / fb->height;
++	}
++
++	GLenum filter = tw == self->width && th == self->height ? GL_NEAREST : GL_LINEAR;
++	GLuint tex;
++	glGenTextures(1, &tex);
++	glBindTexture(GL_TEXTURE_EXTERNAL_OES, tex);
++	glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MIN_FILTER, filter);
++	glTexParameteri(GL_TEXTURE_EXTERNAL_OES, GL_TEXTURE_MAG_FILTER, filter);
++	bind_image(GL_TEXTURE_EXTERNAL_OES, image);
++	glBindFramebuffer(GL_FRAMEBUFFER, dst->fbo);
++	glViewport(0, 0, self->width, self->height);
++	glUseProgram(gl.prog);
++	/* a quarter of a target pixel each way, in the source's own directions */
++	bool same = filter == GL_NEAREST;
++	glUniform2f(gl.spread, same ? 0 : (fabsf(uv[2] - uv[0]) / self->width + fabsf(uv[4] - uv[0]) / self->height) / 4,
++			same ? 0 : (fabsf(uv[3] - uv[1]) / self->width + fabsf(uv[5] - uv[1]) / self->height) / 4);
++	glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos);
++	glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uv);
++	glEnableVertexAttribArray(0);
++	glEnableVertexAttribArray(1);
++	glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
++	glFinish();
++	glDeleteTextures(1, &tex);
++	destroy_image(image);
++	GLenum err = glGetError();
++	if (err)
++		nvnc_log(NVNC_LOG_ERROR, "GPU copy failed: %#x", err);
++	return !err;
++}
++
++static void control(int fd, uint32_t id, int value)
++{
++	struct v4l2_control c = { .id = id, .value = value };
++	ioctl(fd, VIDIOC_S_CTRL, &c);
++}
++
++static int open_encoder(void)
++{
++	for (int i = 0; i < 10; ++i) {
++		char path[32];
++		snprintf(path, sizeof(path), "/dev/video%d", i);
++		int fd = open(path, O_RDWR | O_CLOEXEC | O_NONBLOCK);
++		if (fd < 0)
++			continue;
++		struct v4l2_capability cap = { 0 };
++		struct v4l2_fmtdesc d = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
++		if (ioctl(fd, VIDIOC_QUERYCAP, &cap) == 0 && !strncmp((char*)cap.driver, "mtk-vcodec-enc", 14))
++			for (; ioctl(fd, VIDIOC_ENUM_FMT, &d) == 0; ++d.index)
++				if (d.pixelformat == V4L2_PIX_FMT_H264)
++					return fd;
++		close(fd);
++	}
++	return -1;
++}
++
++static bool setup_encoder(struct vegas_enc* self)
++{
++	struct v4l2_format f = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
++	f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_H264;
++	f.fmt.pix_mp.width = self->width;
++	f.fmt.pix_mp.height = self->height;
++	f.fmt.pix_mp.num_planes = 1;
++	f.fmt.pix_mp.plane_fmt[0].sizeimage = 4 << 20;
++	if (ioctl(self->fd, VIDIOC_S_FMT, &f) < 0)
++		return false;
++
++	memset(&f, 0, sizeof(f));
++	f.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++	f.fmt.pix_mp.pixelformat = V4L2_PIX_FMT_ABGR32;	/* B, G, R, A in memory: DRM ARGB8888 */
++	f.fmt.pix_mp.width = (self->width + 15) & ~15u;	/* the GPU wants lines in steps of 64 bytes */
++	f.fmt.pix_mp.height = (self->height + 15) & ~15u;
++	f.fmt.pix_mp.num_planes = 1;
++	if (ioctl(self->fd, VIDIOC_S_FMT, &f) < 0 || f.fmt.pix_mp.pixelformat != V4L2_PIX_FMT_ABGR32)
++		return false;
++	uint32_t stride = f.fmt.pix_mp.plane_fmt[0].bytesperline;
++	nvnc_log(NVNC_LOG_DEBUG, "Encoder: %ux%u in buffers of %ux%u, %u bytes a line", self->width, self->height,
++			f.fmt.pix_mp.width, f.fmt.pix_mp.height, stride);
++
++	/* only this part is the picture */
++	struct v4l2_selection crop = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT, .target = V4L2_SEL_TGT_CROP,
++		.r = { .width = self->width, .height = self->height } };
++	if (ioctl(self->fd, VIDIOC_S_SELECTION, &crop) < 0)
++		return false;
++
++	struct v4l2_streamparm p = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE };
++	p.parm.output.timeperframe.numerator = 1;
++	p.parm.output.timeperframe.denominator = FPS;
++	ioctl(self->fd, VIDIOC_S_PARM, &p);
++	uint64_t bits = (uint64_t)self->width * self->height * 15;	/* 39 Mbit/s for the whole screen */
++	control(self->fd, V4L2_CID_MPEG_VIDEO_BITRATE, bits);
++	control(self->fd, V4L2_CID_MPEG_VIDEO_B_FRAMES, 0);
++	control(self->fd, V4L2_CID_MPEG_VIDEO_GOP_SIZE, FPS * 10);
++	control(self->fd, V4L2_CID_MPEG_VIDEO_H264_PROFILE, V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
++	control(self->fd, V4L2_CID_MPEG_VIDEO_H264_LEVEL, V4L2_MPEG_VIDEO_H264_LEVEL_5_1);
++	control(self->fd, V4L2_CID_MPEG_VIDEO_HEADER_MODE, V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
++
++	struct v4l2_requestbuffers r = { .count = N_SRC, .memory = V4L2_MEMORY_MMAP,
++		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE };
++	if (ioctl(self->fd, VIDIOC_REQBUFS, &r) < 0)
++		return false;
++	self->n_src = r.count < N_SRC ? r.count : N_SRC;
++	for (unsigned i = 0; i < self->n_src; ++i) {
++		struct vegas_src* s = &self->src[i];
++		s->buf = (struct v4l2_buffer){ .index = i, .type = r.type, .memory = r.memory, .length = 1,
++			.m.planes = &s->plane };
++		struct v4l2_exportbuffer e = { .type = r.type, .index = i, .flags = O_RDWR | O_CLOEXEC };
++		if (ioctl(self->fd, VIDIOC_QUERYBUF, &s->buf) < 0 || ioctl(self->fd, VIDIOC_EXPBUF, &e) < 0)
++			return false;
++		uint32_t zero = 0;
++		s->image = import_dmabuf(self->width, self->height, DRM_FORMAT_ARGB8888, DRM_FORMAT_MOD_LINEAR, 1,
++				&e.fd, &stride, &zero);
++		close(e.fd);
++		if (!s->image) {
++			nvnc_log(NVNC_LOG_ERROR, "The GPU cannot use the encoder's buffer: %#x", eglGetError());
++			return false;
++		}
++		glGenTextures(1, &s->tex);
++		glBindTexture(GL_TEXTURE_2D, s->tex);
++		bind_image(GL_TEXTURE_2D, s->image);
++		glGenFramebuffers(1, &s->fbo);
++		glBindFramebuffer(GL_FRAMEBUFFER, s->fbo);
++		glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, s->tex, 0);
++		if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
++			nvnc_log(NVNC_LOG_ERROR, "The GPU cannot draw into the encoder's buffer");
++			return false;
++		}
++	}
++
++	r = (struct v4l2_requestbuffers){ .count = N_DST, .memory = V4L2_MEMORY_MMAP,
++		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE };
++	if (ioctl(self->fd, VIDIOC_REQBUFS, &r) < 0)
++		return false;
++	self->n_dst = r.count < N_DST ? r.count : N_DST;
++	for (unsigned i = 0; i < self->n_dst; ++i) {
++		struct vegas_dst* d = &self->dst[i];
++		struct v4l2_buffer b = { .index = i, .type = r.type, .memory = r.memory, .length = 1,
++			.m.planes = &d->plane };
++		if (ioctl(self->fd, VIDIOC_QUERYBUF, &b) < 0)
++			return false;
++		d->len = d->plane.length;
++		void* addr = mmap(NULL, d->len, PROT_READ | PROT_WRITE, MAP_SHARED, self->fd, d->plane.m.mem_offset);
++		if (addr == MAP_FAILED)
++			return false;
++		d->addr = addr;
++		if (ioctl(self->fd, VIDIOC_QBUF, &b) < 0)
++			return false;
++	}
++	int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++	if (ioctl(self->fd, VIDIOC_STREAMON, &type) < 0)
++		return false;
++	type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++	return ioctl(self->fd, VIDIOC_STREAMON, &type) == 0;
++}
++
++/* does the packet hold a picture, or only SPS and PPS? */
++static bool has_picture(const uint8_t* p, size_t n)
++{
++	for (size_t i = 0; i + 3 < n; ++i)
++		if (!p[i] && !p[i + 1] && p[i + 2] == 1) {
++			int type = p[i + 3] & 31;
++			if (type >= 1 && type <= 5)
++				return true;
++		}
++	return false;
++}
++
++static void reclaim(struct vegas_enc* self)
++{
++	for (;;) {
++		struct v4l2_plane pl = { 0 };
++		struct v4l2_buffer b = { .type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE, .memory = V4L2_MEMORY_MMAP,
++			.length = 1, .m.planes = &pl };
++		if (ioctl(self->fd, VIDIOC_DQBUF, &b) < 0)
++			break;
++		self->src[b.index].busy = false;
++	}
++}
++
++static void on_ready(struct aml_handler* handler)
++{
++	struct vegas_enc* self = aml_get_userdata(handler);
++	reclaim(self);
++	struct v4l2_plane pl = { 0 };
++	struct v4l2_buffer b = { .type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE, .memory = V4L2_MEMORY_MMAP,
++		.length = 1, .m.planes = &pl };
++	while (ioctl(self->fd, VIDIOC_DQBUF, &b) == 0) {
++		uint8_t* data = (uint8_t*)self->dst[b.index].addr + pl.data_offset;
++		size_t len = pl.bytesused - pl.data_offset;
++		uint64_t pts = b.timestamp.tv_sec * UINT64_C(1000000) + b.timestamp.tv_usec;
++		uint8_t* joined = NULL;
++		if (!has_picture(data, len)) {
++			if (len && self->headers_len + len <= sizeof(self->headers)) {
++				memcpy(self->headers + self->headers_len, data, len);
++				self->headers_len += len;
++			}
++			len = 0;
++		} else if (self->headers_len && (joined = malloc(self->headers_len + len))) {
++			memcpy(joined, self->headers, self->headers_len);
++			memcpy(joined + self->headers_len, data, len);
++			len += self->headers_len;
++			self->headers_len = 0;
++		}
++		if (len)
++			self->base.on_packet_ready(joined ? joined : data, len, pts, self->base.userdata);
++		free(joined);
++		pl.bytesused = 0;
++		ioctl(self->fd, VIDIOC_QBUF, &b);
++	}
++}
++
++static void vegas_destroy(struct h264_encoder* base)
++{
++	struct vegas_enc* self = (struct vegas_enc*)base;
++	if (self->handler) {
++		aml_stop(aml_get_default(), self->handler);
++		aml_unref(self->handler);
++	}
++	int type = V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE;
++	ioctl(self->fd, VIDIOC_STREAMOFF, &type);
++	type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
++	ioctl(self->fd, VIDIOC_STREAMOFF, &type);
++	for (unsigned i = 0; i < N_SRC; ++i) {
++		glDeleteFramebuffers(1, &self->src[i].fbo);
++		glDeleteTextures(1, &self->src[i].tex);
++		destroy_image(self->src[i].image);
++	}
++	for (unsigned i = 0; i < N_DST; ++i)
++		if (self->dst[i].addr)
++			munmap(self->dst[i].addr, self->dst[i].len);
++	close(self->fd);
++	free(self);
++}
++
++static struct h264_encoder* vegas_create(uint32_t width, uint32_t height, uint32_t format, int quality)
++{
++	(void)format;
++	(void)quality;
++	if (!gl_init())
++		return NULL;
++	struct vegas_enc* self = calloc(1, sizeof(*self));
++	if (!self)
++		return NULL;
++	self->base.impl = &h264_encoder_vegas_impl;
++	self->width = width;
++	self->height = height;
++	self->fd = open_encoder();
++	if (self->fd < 0) {
++		free(self);
++		return NULL;
++	}
++	if (!setup_encoder(self))
++		goto failure;
++	self->handler = aml_handler_new(self->fd, on_ready, self, NULL);
++	if (!self->handler)
++		goto failure;
++	aml_set_event_mask(self->handler, AML_EVENT_READ);
++	if (aml_start(aml_get_default(), self->handler) < 0)
++		goto failure;
++	nvnc_log(NVNC_LOG_INFO, "Hardware H.264 at %ux%u", width, height);
++	return &self->base;
++failure:
++	nvnc_log(NVNC_LOG_ERROR, "Hardware H.264 setup failed: %m");
++	vegas_destroy(&self->base);
++	return NULL;
++}
++
++static void vegas_feed(struct h264_encoder* base, struct nvnc_frame* fb)
++{
++	struct vegas_enc* self = (struct vegas_enc*)base;
++	reclaim(self);
++	struct vegas_src* s = NULL;
++	for (int tries = 0; !s && tries < 100; ++tries) {
++		for (unsigned i = 0; i < self->n_src && !s; ++i)
++			if (!self->src[i].busy)
++				s = &self->src[i];
++		if (!s) {
++			usleep(2000);
++			reclaim(self);
++		}
++	}
++	if (!s) {
++		nvnc_log(NVNC_LOG_PANIC, "The video encoder is stuck");
++		return;
++	}
++	draw(self, s, fb);	/* on failure the old content goes out: a dropped frame would stall the viewer */
++
++	if (self->base.next_frame_should_be_keyframe)
++		control(self->fd, V4L2_CID_MPEG_VIDEO_FORCE_KEY_FRAME, 1);
++	self->base.next_frame_should_be_keyframe = false;
++	s->plane.bytesused = s->plane.length;
++	s->plane.data_offset = 0;
++	s->buf.m.planes = &s->plane;
++	s->buf.timestamp.tv_sec = fb->pts / UINT64_C(1000000);
++	s->buf.timestamp.tv_usec = fb->pts % UINT64_C(1000000);
++	if (ioctl(self->fd, VIDIOC_QBUF, &s->buf) < 0)
++		nvnc_log(NVNC_LOG_PANIC, "The video encoder refused a frame: %m");
++	else
++		s->busy = true;
++}
++
++struct h264_encoder_impl h264_encoder_vegas_impl = {
++	.create = vegas_create,
++	.destroy = vegas_destroy,
++	.feed = vegas_feed,
++};
+diff --git a/src/server.c b/src/server.c
+index 6a3f067..542afbc 100644
+--- a/src/server.c
++++ b/src/server.c
+@@ -1232,6 +1232,13 @@ static void process_fb_update_requests(struct nvnc_client* client)
+ 			nvnc_composite_fb_width(&cfb),
+ 			nvnc_composite_fb_height(&cfb));
+ 
++#ifdef HAVE_VEGAS_H264
++	// this encoder turns and scales the frame itself, on the GPU
++	if (cfb.n_fbs == 1 && choose_frame_encoding(client, &cfb) ==
++			RFB_ENCODING_OPEN_H264)
++		on_compositing_done(&cfb, &damage, client);
++	else
++#endif
+ 	compositor_feed(client->compositor, &cfb, &damage, on_compositing_done,
+ 			client);
+ 

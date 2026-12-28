@@ -1,5 +1,9 @@
 # Change log
 
+## 2026-12-28 (Phone Screen: smooth screen sharing to a PC)
+- New `src/phone-screen`: shows the phone's screen on a PC through the phone's GPU and video encoder. About 34 full screens per second with a 3D game running, where stock `wayvnc` managed less than one. A patch for neatvnc 1.0.3 and a PC launcher that works over USB or wirelessly through SSH.
+- Not tested yet: mouse and keyboard control in this version, turning the phone while sharing, and portrait.
+
 ## 2026-12-28 (camera quality and sync, faster and fuller charging)
 - **Recordings had sound and picture out of step** (the picture came late). Fixed, and confirmed on a 10 minute recording. Recordings also keep all 30 frames per second instead of about 15, at 8 Mbit/s.
 - **Camera app:** recording no longer stops when something like Quick Settings covers the app (tested with a stand-in panel); the timer moved to the bottom, away from the camera hole; the front camera's preview is mirrored, saved photos and videos are not.
