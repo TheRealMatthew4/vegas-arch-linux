@@ -4,13 +4,15 @@ and smoothly adjusts /sys/class/backlight/aw99703-bl/brightness.
 
 - Never wakes a sleeping screen (skips whenever brightness == 0).
 - Respects manual brightness slider changes for 60s.
-- Toggleable via /etc/vegas-autobrightness.disabled or /tmp/vegas-autobrightness-off.
+- Off while /etc/vegas-autobrightness.disabled, ~/.config/vegas-autobrightness-off (the switch in
+  Settings, kept over a restart) or /tmp/vegas-autobrightness-off (until the next restart) exists.
 """
 import glob, math, os, select, signal, struct, sys, time
 
 BL_PATH = "/sys/class/backlight/aw99703-bl/brightness"
 MAX_BL_PATH = "/sys/class/backlight/aw99703-bl/max_brightness"
 DISABLE_FILES = ("/etc/vegas-autobrightness.disabled", "/tmp/vegas-autobrightness-off")
+USER_SWITCH = "/home/*/.config/vegas-autobrightness-off"
 
 running = True
 def stop(_s, _f):
@@ -33,7 +35,7 @@ def write_bl(val):
         return False
 
 def is_disabled():
-    return any(os.path.exists(p) for p in DISABLE_FILES)
+    return any(os.path.exists(p) for p in DISABLE_FILES) or bool(glob.glob(USER_SWITCH))
 
 def lux_to_brightness(lux, max_bl):
     # Logarithmic curve tuned for aw99703-bl (0..2047):

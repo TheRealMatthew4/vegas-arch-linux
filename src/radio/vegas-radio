@@ -1,0 +1,799 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: MIT
+# Copyright (c) 2026 TheRealMatthew4
+"""vegas-radio: FM radio for touch screens, in the colours of the top and bottom bars.
+
+The cable of wired headphones is the antenna. The sound can go to them, to the speaker or to
+Bluetooth headphones. The radio chip is driven through /dev/fm (MediaTek's fmradio driver); its
+sound arrives on the capture device "Capture_2" and is handed to PipeWire.
+Region: Americas (87.9 to 107.9 MHz in steps of 0.2, 75 us de-emphasis).
+"""
+import ctypes
+import fcntl
+import gzip
+import json
+import math
+import os
+import queue
+import re
+import signal
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+APP_ID = "org.vegas.Radio"
+CONFIG = os.path.expanduser("~/.config/vegas-radio.json")
+CALL = "/run/vegas-phone.busy"             # there while a call rings or runs
+STATIONS = "/usr/local/share/vegas-radio/stations.tsv.gz"     # from fetch-stations.py
+PLACES = os.path.expanduser("~/.config/vegas-weather/places.json")
+LOW, HIGH, STEP = 879, 1079, 2             # 0.1 MHz
+
+
+def ioc(nr, size=8):
+    return (3 << 30) | (size << 16) | (0xF5 << 8) | nr
+
+
+def run(*args):
+    try:
+        return subprocess.run(args, capture_output=True, text=True, timeout=6).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def die_with_parent():
+    ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+
+
+def callsign(pi):
+    """US stations put their call letters into the RDS programme code."""
+    if 0x2000 <= pi <= 0x54A7:             # 0x1xxx: often a reassigned code that spells the wrong letters
+        first, n = "K", pi - 0x1000
+    elif 0x54A8 <= pi <= 0x994F:
+        first, n = "W", pi - 0x54A8
+    else:
+        return ""
+    return first + "".join(chr(65 + x) for x in (n // 676, n // 26 % 26, n % 26))
+
+
+# what US stations call their programme (RBDS)
+TYPES = ("", "News", "Information", "Sports", "Talk", "Rock", "Classic rock", "Adult hits", "Soft rock", "Top 40", "Country",
+         "Oldies", "Soft", "Nostalgia", "Jazz", "Classical", "Rhythm and blues", "Soft R&B", "Foreign language", "Religious music",
+         "Religious talk", "Personality", "Public", "College", "Spanish talk", "Spanish music", "Hip hop", "", "", "Weather",
+         "Emergency test", "Emergency")
+
+
+def tidy(text):
+    """FCC names are all capitals."""
+    keep = {"LLC", "LP", "USA", "FM", "II", "III", "IHM", "CBS", "NPR"}
+    small = {"OF", "AND", "THE", "FOR", "IN", "AT"}
+    words = text.split()
+    return " ".join(w if w.strip(",.") in keep else w.lower() if i and w in small else
+                    "".join(part.capitalize() for part in re.split(r"([-/(&])", w)) for i, w in enumerate(words))
+
+
+class Directory:
+    """Which station is this? The FCC's list, kept on the phone; nothing is looked up online."""
+
+    def __init__(self):
+        self.by_freq, self.places, self.place, self.names, self.gps = {}, [], None, {}, None
+        try:
+            with gzip.open(STATIONS, "rt") as f:
+                for line in f:
+                    v = line.rstrip("\n").split("\t")
+                    self.by_freq.setdefault(int(v[0]), []).append(v[1:])
+        except (OSError, ValueError) as e:
+            print("station list:", e, file=sys.stderr)
+        try:
+            with open(PLACES) as f:
+                conf = json.load(f)
+            self.places = [(p["lat"], p["lon"]) for p in conf["places"]]
+            self.names = {(p["lat"], p["lon"]): p.get("name", "") for p in conf["places"]}
+            self.place = self.places[min(conf.get("selected", 0), len(self.places) - 1)] if self.places else None
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+
+    def measured_from(self):
+        return "you" if self.gps else self.names.get(self.place) or "your Weather city"
+
+    def near(self, freq, place):
+        """[(strength, km, station)], strongest first."""
+        out = []
+        for st in self.by_freq.get(freq, []):
+            lat, lon = float(st[3]), float(st[4])
+            km = math.hypot(lat - place[0], (lon - place[1]) * math.cos(math.radians(place[0]))) * 111.2
+            if km < {"FM": 160, "FX": 40}.get(st[1], 15):
+                out.append((float(st[2]) / max(km, 1) ** 2, km, st))
+        return sorted(out, key=lambda x: -x[0])
+
+    def settle(self, found):
+        """Of the places saved in Weather, the one whose stations fit what a scan heard."""
+        if len(self.places) > 1 and found:
+            fit = {p: sum(bool(self.near(f, p)) for f in found) for p in self.places}
+            if fit[self.place] < max(fit.values()):
+                self.place = max(fit, key=fit.get)
+
+    def find(self, freq, call=""):
+        """The station as a dict, or None. call: the letters it sent, if any."""
+        here = self.gps or self.place
+        if not here:
+            return None
+        near = self.near(freq, here)
+        sent = [n for n in near if call and n[2][0].split("-")[0] == call]
+        if not near or (call and not sent and near[0][2][1] == "FM"):
+            return None                         # it says it is somebody else
+        _, km, st = (sent or near)[0]
+        return {"call": st[0].split("-")[0], "city": f"{tidy(st[5])}, {st[6]}", "km": km, "kw": float(st[2]), "owner": tidy(st[7]),
+                "kind": {"FL": "Low power station", "FX": "Repeater"}.get(st[1], "")}
+
+
+def gps_position(give_up, wait=180):
+    """(lat, lon) from the phone's GPS through GeoClue, or None. GPS runs only until the answer or the time limit."""
+    from gi.repository import Gio, GLib
+    name, base = "org.freedesktop.GeoClue2", "/org/freedesktop/GeoClue2"
+    props = "org.freedesktop.DBus.Properties"
+    bus, client = None, None
+
+    def call(path, iface, method, sig=None, *args):
+        return bus.call_sync(name, path, iface, method, GLib.Variant(sig, args) if sig else None, None,
+                             Gio.DBusCallFlags.NONE, 8000, None).unpack()
+    try:
+        bus = Gio.bus_get_sync(Gio.BusType.SYSTEM, None)
+        client = call(base + "/Manager", name + ".Manager", "CreateClient")[0]
+        call(client, props, "Set", "(ssv)", name + ".Client", "DesktopId", GLib.Variant("s", APP_ID))
+        call(client, props, "Set", "(ssv)", name + ".Client", "RequestedAccuracyLevel", GLib.Variant("u", 8))
+        call(client, name + ".Client", "Start")
+        end = time.monotonic() + wait
+        while time.monotonic() < end and not give_up.wait(1.5):
+            where = call(client, props, "Get", "(ss)", name + ".Client", "Location")[0]
+            if where != "/":
+                fix = call(where, props, "GetAll", "(s)", name + ".Location")[0]
+                if fix["Accuracy"] < 5000 and (fix["Latitude"] or fix["Longitude"]):
+                    return fix["Latitude"], fix["Longitude"]
+    except GLib.Error as e:
+        print("position:", e.message, file=sys.stderr)
+    finally:
+        if client:
+            for path, iface, method, *more in ((client, name + ".Client", "Stop"),
+                                               (base + "/Manager", name + ".Manager", "DeleteClient", "(o)", client)):
+                try:
+                    call(path, iface, method, *more)
+                except GLib.Error:
+                    pass
+    return None
+
+
+def clean(raw):
+    text = raw.split(b"\r")[0].split(b"\0")[0].decode("latin-1")
+    return " ".join("".join(c if c.isprintable() else " " for c in text).split())
+
+
+class Chip:
+    """/dev/fm; every call is made from the worker thread."""
+
+    def __init__(self):
+        self.fd = None
+
+    def tune_parm(self, freq):
+        return bytearray(struct.pack("BBBBBxH", 0, 1, 1, 0, 1, freq))       # US band, 75 us
+
+    def on(self, freq):
+        if self.fd is None:
+            fd = os.open("/dev/fm", os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                fcntl.ioctl(fd, ioc(0), self.tune_parm(freq))
+            except OSError:
+                os.close(fd)
+                raise
+            self.fd = fd
+        self.tune(freq)
+
+    def tune(self, freq):
+        fcntl.ioctl(self.fd, ioc(2), self.tune_parm(freq))
+        fcntl.ioctl(self.fd, ioc(6), bytearray(4))                          # unmute
+        try:
+            fcntl.ioctl(self.fd, ioc(37, 4), bytearray(4))                  # stereo when possible
+            fcntl.ioctl(self.fd, ioc(18), bytearray(struct.pack("H", 1)))   # station text
+        except OSError as e:
+            print("radio extras:", e, file=sys.stderr)
+
+    def rssi(self):
+        b = bytearray(4)
+        fcntl.ioctl(self.fd, ioc(7), b)
+        return struct.unpack("i", b)[0]
+
+    def rds(self):
+        """(programme code, station name, text, type), or None when there is nothing new."""
+        d = os.read(self.fd, 688)
+        if len(d) < 688:
+            return None
+        return struct.unpack_from("H", d, 24)[0], clean(d[248 + 24:248 + 32]), clean(d[290 + 192:290 + 256]), d[27]
+
+    def scan(self):
+        """Every channel that carries a station. Takes about five seconds."""
+        found = []
+        for f in range(LOW, HIGH + 1, STEP):
+            b = bytearray(struct.pack("iHxxi", 0, f * 10, 0))
+            fcntl.ioctl(self.fd, ioc(63), b)
+            level, _, valid = struct.unpack("iHxxi", b)
+            if valid:
+                found.append((f, level))
+        # a strong station also shows on the channel next to it
+        return [f for f, level in found
+                if not any(abs(g - f) == STEP and other > level for g, other in found)]
+
+    def off(self):
+        if self.fd is not None:
+            try:
+                fcntl.ioctl(self.fd, ioc(1), bytearray(4))
+            except OSError as e:
+                print("radio off:", e, file=sys.stderr)
+            os.close(self.fd)
+            self.fd = None
+
+
+def jack_in():
+    return "values=on" in run("amixer", "-c0", "cget", "iface=CARD,name=Headphones Jack")
+
+
+def sinks():
+    try:
+        return [(s["name"], s.get("description", s["name"])) for s in json.loads(run("pactl", "-f", "json", "list", "sinks"))]
+    except ValueError:
+        return []
+
+
+def outputs(jack):
+    """[(id, label)]: the wired headphones, the speaker, then Bluetooth."""
+    out = [("headphones", "Headphones")] if jack else []
+    out.append(("speaker", "Speaker"))
+    return out + [(n, d) for n, d in sinks() if n.startswith("bluez")]
+
+
+def set_profile(speaker):
+    """Point the built-in sound card at the speaker or the headphones, without storing it as a preference."""
+    try:
+        nodes = json.loads(run("pw-dump"))
+    except ValueError:
+        return
+    for o in nodes:
+        info = o.get("info") or {}
+        if (info.get("props") or {}).get("device.name") != "alsa_card.platform-sound" or not str(o.get("type")).endswith("Device"):
+            continue
+        params = info.get("params") or {}
+        now = [p.get("name") for p in params.get("Profile", [])]
+        for want in (("HiFi (Headset, Speaker)", "HiFi (Mic, Speaker)") if speaker
+                     else ("HiFi (Headphones, Headset)", "HiFi (Headphones, Mic)")):
+            for p in params.get("EnumProfile", []):
+                if p.get("name") == want and p.get("available") != "no":
+                    if want not in now:
+                        run("pw-cli", "s", str(o["id"]), "Profile", "{ index: %d, save: false }" % p["index"])
+                        time.sleep(0.6)
+                    return
+
+
+class Sound:
+    """Radio chip -> arecord -> pw-cat."""
+
+    def __init__(self):
+        self.procs, self.target, self.speaker = [], None, False
+
+    def start(self, target):
+        self.stop()
+        builtin = target in ("headphones", "speaker")
+        if builtin:
+            set_profile(target == "speaker")
+            self.speaker = target == "speaker"
+            word = "Speaker" if self.speaker else "Headphones"
+            name = next((n for n, _ in sinks() if n.startswith("alsa_output") and word in n), None)
+            if not name:
+                raise OSError(f"{word.lower()} not available")
+        else:
+            name = target
+        for c in (1, 2):
+            run("amixer", "-qc0", "cset", f"name=UL2_CH{c} CONNSYS_I2S_CH{c}", "on")
+        with open("/proc/asound/pcm") as f:
+            dev = next(int(line[3:5]) for line in f if "Capture_2" in line)
+        rec = subprocess.Popen(["arecord", "-q", "-D", f"hw:0,{dev}", "-f", "S16_LE", "-r", "48000", "-c", "2", "-t", "raw",
+                                "--period-time=20000", "--buffer-time=200000"],
+                               stdout=subprocess.PIPE, preexec_fn=die_with_parent)
+        # never carry on through another output when this one goes away
+        props = json.dumps({"node.dont-reconnect": True, "media.name": "FM radio", "application.name": "Radio"})
+        play = subprocess.Popen(["pw-cat", "--playback", "--raw", "--rate", "48000", "--channels", "2", "--format", "s16",
+                                 "--media-role", "Music", "--latency", "100ms", "--target", name, "-P", props, "-"],
+                                stdin=rec.stdout, preexec_fn=die_with_parent)
+        rec.stdout.close()
+        self.procs, self.target = [rec, play], target
+
+    def alive(self):
+        return bool(self.procs) and all(p.poll() is None for p in self.procs)
+
+    def stop(self):
+        for p in reversed(self.procs):
+            p.terminate()
+        for p in self.procs:
+            try:
+                p.wait(2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+        if self.procs:
+            for c in (1, 2):
+                run("amixer", "-qc0", "cset", f"name=UL2_CH{c} CONNSYS_I2S_CH{c}", "off")
+        self.procs, self.target = [], None
+
+    def release(self):
+        """After the radio: the headphones get the phone's sound back if they are still plugged in."""
+        self.stop()
+        if self.speaker and jack_in():
+            set_profile(False)
+        self.speaker = False
+
+
+class Radio(threading.Thread):
+    """Owns the chip and the sound. Commands go in through do(); report(state) is called with news."""
+
+    def __init__(self, report, chip=None, sound=None):
+        super().__init__(daemon=True)
+        self.report, self.chip, self.sound = report, chip or Chip(), sound or Sound()
+        self.jobs = queue.Queue()
+        self.state = {"on": False, "busy": "", "freq": 933, "text": "", "name": "", "call": "", "type": "", "rssi": None, "jack": True,
+                      "out": "headphones", "outputs": [], "stations": None, "problem": ""}
+        self.resume = False
+        self.pi, self.ps, self.last_ps = None, "", 0
+
+    def do(self, *job):
+        self.jobs.put(job)
+
+    def tell(self, **news):
+        self.state.update(news)
+        self.report(dict(self.state))
+
+    def forget_text(self):
+        self.pi, self.ps = None, ""
+        self.state.update(text="", name="", call="", type="")
+
+    def pick_output(self):
+        """The chosen output if it is there. Never falls back to playing out loud."""
+        have = [i for i, _ in self.state["outputs"]]
+        return self.state["out"] if self.state["out"] in have else None
+
+    def handle(self, cmd, *arg):
+        s = self.state
+        if cmd == "on":
+            if os.path.exists(CALL):
+                return self.tell(problem="A call is in progress")
+            self.look()
+            if not self.pick_output():
+                if s["jack"]:
+                    s["out"] = "headphones"
+                else:
+                    return self.tell(problem="Plug in headphones or pick where to play the sound")
+            self.forget_text()
+            self.tell(busy="Starting", problem="")
+            self.chip.on(s["freq"])
+            self.sound.start(s["out"])
+            self.tell(on=True, busy="")
+        elif cmd == "off":
+            self.resume = False
+            self.shut()
+            self.tell(problem="")
+        elif cmd == "tune":
+            self.forget_text()
+            s.update(freq=max(LOW, min(HIGH, arg[0])), rssi=None)
+            if s["on"]:
+                self.chip.tune(s["freq"])
+            self.tell()
+        elif cmd == "out":
+            s["out"] = arg[0]
+            if s["on"]:
+                self.sound.start(arg[0])
+            self.tell(problem="")
+        elif cmd == "scan":
+            was = s["on"]
+            self.tell(busy="Looking for stations", problem="")
+            self.sound.stop()
+            try:
+                self.chip.on(s["freq"])
+                found = self.chip.scan()
+                if was:
+                    self.chip.tune(s["freq"])
+                    self.sound.start(s["out"])
+            finally:
+                if not was:
+                    self.chip.off()
+            self.tell(busy="", stations=found, problem="" if found else "No stations found. Is the headphone cable plugged in?")
+
+    def shut(self):
+        self.sound.release()
+        self.chip.off()
+        self.forget_text()
+        self.tell(on=False, busy="", rssi=None)
+
+    def look(self):
+        jack = jack_in()
+        self.state.update(jack=jack, outputs=outputs(jack))
+
+    def watch(self):
+        s = self.state
+        before = dict(s)
+        self.look()
+        if s["on"] and os.path.exists(CALL):
+            self.shut()
+            self.resume = True
+            s["problem"] = "Paused for a call"
+        elif self.resume and not os.path.exists(CALL):
+            self.resume = False
+            self.handle("on")
+        elif s["on"] and not self.pick_output():
+            self.shut()
+            s["problem"] = "Stopped: the headphones were disconnected"
+        elif s["on"] and not self.sound.alive():
+            self.sound.start(s["out"])
+        if s["on"]:
+            s["rssi"] = self.chip.rssi()
+        if s != before:
+            self.tell()
+
+    def read_text(self):
+        s, got = self.state, self.chip.rds()
+        if not got:
+            return
+        pi, ps, text, pty = got
+        kind = (TYPES[pty] if pty < len(TYPES) else "") or s["type"]
+        call = callsign(pi) if pi and pi == self.pi else s["call"]         # seen twice, so not a reading error
+        self.pi = pi
+        # many stations scroll their song through the name field: only a name that stays is a name
+        if ps != self.ps:
+            self.ps, self.last_ps = ps, time.monotonic()
+        name = ps if ps and time.monotonic() - self.last_ps > 6 else s["name"]
+        if (call, name, kind, text or s["text"]) != (s["call"], s["name"], s["type"], s["text"]):
+            self.tell(call=call, name=name, type=kind, text=text or s["text"])
+
+    def run(self):
+        next_watch = 0
+        while True:
+            try:
+                job = self.jobs.get(timeout=0.4)
+            except queue.Empty:
+                job = None
+            try:
+                if job and job[0] == "quit":
+                    self.shut()
+                    job[1].set()
+                    return
+                if job:
+                    self.handle(*job)
+                if self.state["on"]:
+                    self.read_text()
+                if time.monotonic() > next_watch:
+                    next_watch = time.monotonic() + 2
+                    self.watch()
+            except (OSError, StopIteration) as e:
+                print("radio:", repr(e), file=sys.stderr)
+                why = "The FM radio driver is not loaded" if isinstance(e, FileNotFoundError) else f"The radio stopped: {e}"
+                try:
+                    self.shut()
+                finally:
+                    self.tell(problem=why)
+
+
+CSS = """
+window.vegas-radio { background-color: #0d1119; color: #eef2f8; }
+window.vegas-radio headerbar { background: #0d1119; color: #eef2f8; min-height: 36px; border: none; box-shadow: none; }
+.card { background: rgba(255, 255, 255, 0.06); border-radius: 22px; padding: 14px; }
+.freq { font-size: 72px; font-weight: 200; color: #ffffff; font-feature-settings: "tnum"; }
+.unit { font-size: 18px; color: rgba(238, 242, 248, 0.55); }
+.station { font-size: 20px; font-weight: 600; color: #b8dbff; }
+.text { font-size: 16px; color: rgba(238, 242, 248, 0.8); }
+.sub { font-size: 13px; color: rgba(238, 242, 248, 0.55); }
+.banner { background: rgba(242, 204, 96, 0.18); color: #f2cc60; border-radius: 16px; padding: 10px 14px; font-weight: 600; }
+.round { background: rgba(255, 255, 255, 0.10); border: none; border-radius: 999px; min-width: 60px; min-height: 60px; color: #eef2f8; }
+.play { background: rgba(88, 166, 255, 0.28); color: #b8dbff; min-width: 84px; min-height: 84px; }
+.play.on { background: #58a6ff; color: #0d1119; }
+.tool { background: rgba(255, 255, 255, 0.09); border: none; border-radius: 16px; min-height: 48px; padding: 0 16px; color: #eef2f8; font-weight: 600; }
+.tool.on { background: rgba(88, 166, 255, 0.28); color: #b8dbff; }
+.chip { background: rgba(255, 255, 255, 0.09); border: none; border-radius: 16px; min-height: 52px; color: #eef2f8; font-size: 17px; font-weight: 600; }
+.chip.on { background: rgba(88, 166, 255, 0.28); color: #b8dbff; }
+.key { font-size: 14px; color: rgba(238, 242, 248, 0.55); }
+.value { font-size: 15px; }
+scale trough { min-height: 8px; border-radius: 4px; }
+scale slider { min-width: 28px; min-height: 28px; }
+"""
+
+
+def main():
+    import gi
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Gdk", "4.0")
+    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+
+    def label(text="", *classes, **kw):
+        lab = Gtk.Label(label=text, **kw)
+        for c in classes:
+            lab.add_css_class(c)
+        return lab
+
+    def button(what, *classes, action=None, tip=None, **kw):
+        b = Gtk.Button(**kw)
+        if what.endswith("-symbolic"):
+            b.set_child(Gtk.Image(icon_name=what, pixel_size=28))
+        else:
+            b.set_child(label(what))
+        for c in classes:
+            b.add_css_class(c)
+        if tip:
+            b.set_tooltip_text(tip)
+            b.update_property([Gtk.AccessibleProperty.LABEL], [tip])
+        if action:
+            b.connect("clicked", lambda *_: action())
+        return b
+
+    def mark(widget, on, name="on"):
+        (widget.add_css_class if on else widget.remove_css_class)(name)
+
+    class Window(Gtk.ApplicationWindow):
+        def __init__(self, app):
+            super().__init__(application=app, title="Radio", default_width=480, default_height=900)
+            self.add_css_class("vegas-radio")
+            self.set_titlebar(Gtk.HeaderBar())
+            try:
+                with open(CONFIG) as f:
+                    self.conf = json.load(f)
+            except (OSError, ValueError):
+                self.conf = {}
+            self.dir = Directory()
+            self.dir.settle(self.conf.get("stations"))
+            # a position from the last hours is still good enough indoors
+            last = self.conf.get("position") or [0, 0, 0]
+            if 0 <= time.time() - last[2] < 6 * 3600:
+                self.dir.gps = tuple(last[:2])
+            self.locating, self.leaving = False, threading.Event()
+            self.radio = Radio(lambda s: GLib.idle_add(self.show_state, s))
+            self.radio.state.update(freq=self.conf.get("freq", 933), out=self.conf.get("out", "headphones"))
+            self.state, self.drawn, self.sliding = dict(self.radio.state), None, 0
+
+            page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_start=16, margin_end=16, margin_top=8, margin_bottom=16)
+            self.banner = label("", "banner", wrap=True, visible=False)
+            page.append(self.banner)
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            card.add_css_class("card")
+            line = Gtk.Box(spacing=8, halign=Gtk.Align.CENTER)
+            self.freq = label("", "freq")
+            line.append(self.freq)
+            line.append(label("MHz", "unit", valign=Gtk.Align.CENTER))
+            card.append(line)
+            self.station = label("", "station", ellipsize=Pango.EllipsizeMode.END)
+            self.text = label("", "text", wrap=True, justify=Gtk.Justification.CENTER, lines=2, ellipsize=Pango.EllipsizeMode.END, height_request=48)
+            self.sub = label("", "sub")
+            for w in (self.station, self.text, self.sub):
+                card.append(w)
+            self.scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, LOW, HIGH, STEP)
+            self.scale.set_draw_value(False)
+            self.scale.connect("change-value", self.slid)
+            card.append(self.scale)
+            page.append(card)
+
+            keys = Gtk.Box(spacing=14, halign=Gtk.Align.CENTER)
+            self.play = button("media-playback-start-symbolic", "round", "play", action=self.toggle, tip="Play or stop")
+            for w in (button("media-skip-backward-symbolic", "round", action=lambda: self.hop(-1), tip="Previous station", valign=Gtk.Align.CENTER),
+                      button("go-previous-symbolic", "round", action=lambda: self.step(-STEP), tip="0.2 MHz down", valign=Gtk.Align.CENTER),
+                      self.play,
+                      button("go-next-symbolic", "round", action=lambda: self.step(STEP), tip="0.2 MHz up", valign=Gtk.Align.CENTER),
+                      button("media-skip-forward-symbolic", "round", action=lambda: self.hop(1), tip="Next station", valign=Gtk.Align.CENTER)):
+                keys.append(w)
+            page.append(keys)
+
+            self.info = Gtk.Grid(column_spacing=16, row_spacing=6)
+            self.info.add_css_class("card")
+            page.append(self.info)
+            page.append(label("Play the sound on", "sub", xalign=0))
+            self.outs = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            page.append(self.outs)
+
+            tools = Gtk.Box(spacing=10, homogeneous=True)
+            self.fav = button("Add favorite", "tool", action=self.favorite)
+            self.find = button("Find stations", "tool", action=self.scan)
+            tools.append(self.fav)
+            tools.append(self.find)
+            page.append(tools)
+            self.lists = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            page.append(self.lists)
+            self.set_child(Gtk.ScrolledWindow(child=page, hscrollbar_policy=Gtk.PolicyType.NEVER))
+            self.radio.start()
+            self.show_state(self.state)
+            self.locate()
+            self.connect("close-request", self.closing)
+
+        def locate(self):
+            if self.locating:
+                return
+            self.locating = True
+
+            def work():
+                GLib.idle_add(found, gps_position(self.leaving))
+
+            def found(where):
+                self.locating = False
+                if where and not self.leaving.is_set():
+                    self.dir.gps = where
+                    self.conf["position"] = [round(where[0], 2), round(where[1], 2), int(time.time())]     # about half a mile
+                    self.told = self.drawn = None
+                    self.show_state(self.state)
+                return False
+            self.locator = threading.Thread(target=work, daemon=True)
+            self.locator.start()
+
+        def save(self):
+            self.conf.update(freq=self.state["freq"], out=self.state["out"])
+            os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+            with open(os.open(CONFIG + ".new", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+                json.dump(self.conf, f)
+            os.replace(CONFIG + ".new", CONFIG)
+
+        def toggle(self):
+            self.radio.do("off" if self.state["on"] else "on")
+
+        def tune(self, freq):
+            self.state["freq"] = freq
+            self.radio.do("tune", freq)
+
+        def step(self, by):
+            span = HIGH - LOW + STEP
+            self.tune(LOW + (self.state["freq"] - LOW + by) % span)
+
+        def hop(self, way):
+            known = sorted(set(self.conf.get("stations", [])) | set(map(int, self.conf.get("favorites", {}))))
+            if not known:
+                return self.scan()
+            now = self.state["freq"]
+            ahead = [f for f in known if (f - now) * way > 0]
+            self.tune((min if way > 0 else max)(ahead or known))
+
+        def scan(self):
+            self.radio.do("scan")
+            self.locate()
+
+        def slid(self, _scale, _type, value):
+            freq = LOW + round((max(LOW, min(HIGH, value)) - LOW) / STEP) * STEP
+            self.freq.set_label(f"{freq / 10:.1f}")
+            if self.sliding:
+                GLib.source_remove(self.sliding)
+
+            def settle():
+                self.sliding = 0
+                self.tune(freq)
+                return False
+            self.sliding = GLib.timeout_add(250, settle)
+            return False
+
+        def favorite(self):
+            favs = self.conf.setdefault("favorites", {})
+            key = str(self.state["freq"])
+            if key in favs:
+                del favs[key]
+            else:
+                favs[key] = self.state["call"]
+            self.show_state(self.state)
+
+        def choose(self, out):
+            self.state["out"] = out
+            self.radio.do("out", out)
+
+        def show_info(self, s, st):
+            rows = [("Station", " ".join(x for x in (st["call"] if st else s["call"], s["name"]) if x)), ("Type", s["type"])]
+            if st:
+                far = f"{st['km'] / 1.609:.0f} miles from {self.dir.measured_from()}"
+                rows += [("City", st["city"]), ("Transmitter", f"{far}, {st['kw'] * 1000:,.0f} watts"), ("Owner", st["owner"]), ("", st["kind"])]
+            if not s["on"] and not st:
+                rows = []
+            elif not st and not (self.dir.gps or self.dir.place):
+                rows.append(("City", "Go near a window for GPS, or add your city in Weather"))
+            while self.info.get_first_child():
+                self.info.remove(self.info.get_first_child())
+            for i, (key, value) in enumerate(r for r in rows if r[1]):
+                self.info.attach(label(key, "key", xalign=0, valign=Gtk.Align.START), 0, i, 1, 1)
+                self.info.attach(label(value, "value", xalign=0, wrap=True, hexpand=True), 1, i, 1, 1)
+            self.info.set_visible(self.info.get_first_child() is not None)
+
+        def chips(self, title, freqs, names):
+            self.lists.append(label(title, "sub", xalign=0))
+            grid = Gtk.FlowBox(selection_mode=Gtk.SelectionMode.NONE, homogeneous=True, min_children_per_line=3, max_children_per_line=8,
+                               column_spacing=8, row_spacing=8)
+            for f in freqs:
+                st = None if names.get(str(f)) else self.dir.find(f)
+                if st:
+                    names = {**names, str(f): st["call"]}
+                b = button(f"{f / 10:.1f}" + (f"\n{names[str(f)]}" if names.get(str(f)) else ""), "chip", action=lambda f=f: self.pick(f))
+                b.get_child().set_justify(Gtk.Justification.CENTER)
+                mark(b, f == self.state["freq"])
+                grid.append(b)
+            self.lists.append(grid)
+
+        def pick(self, freq):
+            self.tune(freq)
+            if not self.state["on"]:
+                self.radio.do("on")
+
+        def show_state(self, s):
+            self.state = s
+            if s["stations"] is not None:
+                self.conf["stations"] = s["stations"]
+                self.radio.state["stations"] = s["stations"] = None
+                self.dir.settle(self.conf["stations"])
+            favs = self.conf.setdefault("favorites", {})
+            here = str(s["freq"])
+            if here in favs and s["call"] and favs[here] != s["call"]:
+                favs[here] = s["call"]
+            st = self.dir.find(s["freq"], s["call"])
+            if (st, s["name"], s["call"], s["type"], s["on"]) != getattr(self, "told", None):
+                self.told = (st, s["name"], s["call"], s["type"], s["on"])
+                self.show_info(s, st)
+            if not self.sliding:
+                self.freq.set_label(f"{s['freq'] / 10:.1f}")
+                self.scale.set_value(s["freq"])
+            self.station.set_label("  ".join(dict.fromkeys(x for x in (s["call"] or (st["call"] if st and s["on"] else ""), s["name"]) if x)) or " ")
+            self.text.set_label(s["text"] or " ")
+            sound = "" if s["rssi"] is None else ("Strong" if s["rssi"] > -85 else "Fair" if s["rssi"] > -97 else "Weak") + " signal"
+            self.sub.set_label(s["busy"] + "…" if s["busy"] else sound if s["on"] else "Off")
+            warn = s["problem"] or ("" if s["jack"] else "Plug in wired headphones: their cable is the antenna. The sound can still go somewhere else.")
+            self.banner.set_label(warn)
+            self.banner.set_visible(bool(warn))
+            mark(self.play, s["on"])
+            self.play.get_child().set_from_icon_name("media-playback-stop-symbolic" if s["on"] else "media-playback-start-symbolic")
+            for w in (self.play, self.find, self.lists):
+                w.set_sensitive(not s["busy"])
+            self.fav.get_child().set_label("Remove favorite" if here in favs else "Add favorite")
+            mark(self.fav, here in favs)
+            want = json.dumps([s["outputs"], s["out"], here, favs, self.conf.get("stations")])
+            if want != self.drawn:
+                self.drawn = want
+                for box in (self.outs, self.lists):
+                    while box.get_first_child():
+                        box.remove(box.get_first_child())
+                for out, name in s["outputs"]:
+                    b = button(name, "tool", action=lambda out=out: self.choose(out))
+                    b.get_child().set_ellipsize(Pango.EllipsizeMode.END)
+                    mark(b, out == s["out"])
+                    self.outs.append(b)
+                if favs:
+                    self.chips("Favorites", sorted(map(int, favs)), favs)
+                if self.conf.get("stations"):
+                    self.chips("Stations found here", self.conf["stations"], favs)
+                self.save()
+            return False
+
+        def closing(self, *_):
+            self.save()
+            self.leaving.set()
+            done = threading.Event()
+            self.radio.do("quit", done)
+            done.wait(6)
+            self.locator.join(3)                # switches GPS off too
+            return False
+
+    class App(Gtk.Application):
+        def __init__(self):
+            super().__init__(application_id=APP_ID)
+
+        def do_startup(self):
+            Gtk.Application.do_startup(self)
+            css = Gtk.CssProvider()
+            css.load_from_string(CSS)
+            Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, self.leave)
+
+        def leave(self):
+            for w in self.get_windows():
+                w.close()
+            return False
+
+        def do_activate(self):
+            (self.get_active_window() or Window(self)).present()
+
+    App().run(sys.argv)
+
+
+if __name__ == "__main__":
+    main()

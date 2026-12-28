@@ -688,16 +688,18 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         bl_row.add_suffix(bl_scale)
         grp.add(bl_row)
 
-        ab_flag = "/tmp/vegas-autobrightness-off"
+        ab_flag = os.path.expanduser("~/.config/vegas-autobrightness-off")   # kept over a restart
+        ab_old = "/tmp/vegas-autobrightness-off"
         ab_sw = Adw.SwitchRow(
             title="Auto-Brightness", subtitle="Adjust backlight from ambient light sensor"
         )
-        ab_sw.set_active(not os.path.exists(ab_flag))
+        ab_sw.set_active(not (os.path.exists(ab_flag) or os.path.exists(ab_old)))
 
         def on_ab(sw, _p):
             if sw.get_active():
-                if os.path.exists(ab_flag):
-                    os.remove(ab_flag)
+                for flag in (ab_flag, ab_old):
+                    if os.path.exists(flag):
+                        os.remove(flag)
                 self.toast("Auto-Brightness enabled")
             else:
                 open(ab_flag, "w").close()
@@ -1416,7 +1418,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         def ctl(word):
             return sh(["sudo", "-n", "/usr/local/sbin/vegas-charge-limit", word])
 
-        lim_sw = Adw.SwitchRow(title="Stop Charging at 80%", subtitle="The battery lasts more years")
+        lim_sw = Adw.SwitchRow(title="Stop Charging at 80%", subtitle="Slows battery aging. Best if you charge often.")
         once_row = Adw.ActionRow(title="Charge to 100% This Time", subtitle="Back to 80% after you unplug")
         once_btn = Gtk.Button(valign=Gtk.Align.CENTER)
         once_row.add_suffix(once_btn)

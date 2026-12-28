@@ -1,0 +1,2 @@
+# The FM radio chip: usable by whoever may use sound
+KERNEL=="fm", GROUP="audio", MODE="0660"

@@ -14,6 +14,10 @@ kept [further down](#earlier-bring-up-on-linux-515-history) as history.
 
 Plug a USB drive into the USB-C port and it shows up in Files, with an eject button. Set up with [`src/usb-host`](src/usb-host); it needs the 7.4 kernel from 2026-12-28 or later, because the one from the day before could crash. Tried with one drive on one phone.
 
+## FM radio
+
+The Radio app plays FM through headphones, the speaker or Bluetooth, with wired headphones as the antenna: [`src/radio`](src/radio).
+
 ## Calls, texts and mobile data
 
 [`modem-setup/SETUP.md`](modem-setup/SETUP.md) sets these up with files taken from your own phone, step by step,

@@ -1,0 +1,14 @@
+# SPDX-License-Identifier: MIT
+[Unit]
+Description=FM radio driver
+# the radio is part of the Wi-Fi and Bluetooth chip, whose driver comes first
+After=multi-user.target
+ConditionPathExists=!/dev/fm
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'n=0; while [ $n -lt 60 ]; do grep -q "^wmt_drv " /proc/modules && exec modprobe fmradio_drv_mt6631_6635; n=$((n+1)); sleep 2; done; exit 1'
+
+[Install]
+WantedBy=graphical.target
