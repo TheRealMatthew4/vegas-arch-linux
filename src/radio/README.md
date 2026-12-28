@@ -5,6 +5,7 @@ FM radio for the phone. Needs the 7.4 kernel and FM driver from
 
 - Plug in **wired headphones: their cable is the antenna**. The sound can go to them, to the speaker or to Bluetooth headphones.
 - Previous and next station, 0.2 MHz steps, scan, favorites, song and station text.
+- Stereo when the signal allows, with a switch for mono, which hisses less on weak stations.
 - Stops when its output is disconnected and never moves to the speaker by itself. Pauses for calls.
 - **Station info** (call letters, city, transmitter, owner) comes from the FCC's public list, kept on the phone
   (`stations.tsv.gz`; `fetch-stations.py` makes a new one). Nothing is looked up online. If a station does not send its call
@@ -14,7 +15,6 @@ FM radio for the phone. Needs the 7.4 kernel and FM driver from
 - Set up for the Americas: 87.9-107.9 MHz, 75 µs de-emphasis.
 
 Tried on one phone: scan, tuning, text, wired headphones and one pair of Bluetooth earbuds. Not tested: pausing for a call.
-Mono only so far.
 
 ## Install
 

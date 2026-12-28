@@ -173,7 +173,7 @@ class Chip:
     """/dev/fm; every call is made from the worker thread."""
 
     def __init__(self):
-        self.fd = None
+        self.fd, self.mono = None, False
 
     def tune_parm(self, freq):
         return bytearray(struct.pack("BBBBBxH", 0, 1, 1, 0, 1, freq))       # US band, 75 us
@@ -193,10 +193,20 @@ class Chip:
         fcntl.ioctl(self.fd, ioc(2), self.tune_parm(freq))
         fcntl.ioctl(self.fd, ioc(6), bytearray(4))                          # unmute
         try:
-            fcntl.ioctl(self.fd, ioc(37, 4), bytearray(4))                  # stereo when possible
+            self.set_mono(self.mono)
             fcntl.ioctl(self.fd, ioc(18), bytearray(struct.pack("H", 1)))   # station text
         except OSError as e:
             print("radio extras:", e, file=sys.stderr)
+
+    def set_mono(self, mono):
+        self.mono = mono
+        if self.fd is not None:                                             # 0: stereo when the signal allows
+            fcntl.ioctl(self.fd, ioc(37, 4), bytearray(struct.pack("i", mono)))
+
+    def stereo(self):
+        b = bytearray(8)
+        fcntl.ioctl(self.fd, ioc(13), b)
+        return bool(b[0])
 
     def rssi(self):
         b = bytearray(4)
@@ -217,7 +227,7 @@ class Chip:
             b = bytearray(struct.pack("iHxxi", 0, f * 10, 0))
             fcntl.ioctl(self.fd, ioc(63), b)
             level, _, valid = struct.unpack("iHxxi", b)
-            if valid:
+            if valid and level > -245:                                      # below that it is mostly hiss
                 found.append((f, level))
         # a strong station also shows on the channel next to it
         return [f for f, level in found
@@ -337,9 +347,9 @@ class Radio(threading.Thread):
         super().__init__(daemon=True)
         self.report, self.chip, self.sound = report, chip or Chip(), sound or Sound()
         self.jobs = queue.Queue()
-        self.state = {"on": False, "busy": "", "freq": 933, "text": "", "name": "", "call": "", "type": "", "rssi": None, "jack": True,
+        self.state = {"on": False, "busy": "", "freq": 933, "text": "", "name": "", "call": "", "type": "", "rssi": None, "stereo": False, "jack": True,
                       "out": "headphones", "outputs": [], "stations": None, "problem": ""}
-        self.resume = False
+        self.resume, self.next_watch = False, 0
         self.pi, self.ps, self.last_ps = None, "", 0
 
     def do(self, *job):
@@ -389,6 +399,9 @@ class Radio(threading.Thread):
             if s["on"]:
                 self.sound.start(arg[0])
             self.tell(problem="")
+        elif cmd == "mono":
+            self.chip.set_mono(arg[0])
+            self.next_watch = 0
         elif cmd == "scan":
             was = s["on"]
             self.tell(busy="Looking for stations", problem="")
@@ -408,7 +421,7 @@ class Radio(threading.Thread):
         self.sound.release()
         self.chip.off()
         self.forget_text()
-        self.tell(on=False, busy="", rssi=None)
+        self.tell(on=False, busy="", rssi=None, stereo=False)
 
     def look(self):
         jack = jack_in()
@@ -431,7 +444,7 @@ class Radio(threading.Thread):
         elif s["on"] and not self.sound.alive():
             self.sound.start(s["out"])
         if s["on"]:
-            s["rssi"] = self.chip.rssi()
+            s["rssi"], s["stereo"] = self.chip.rssi(), self.chip.stereo()
         if s != before:
             self.tell()
 
@@ -451,7 +464,6 @@ class Radio(threading.Thread):
             self.tell(call=call, name=name, type=kind, text=text or s["text"])
 
     def run(self):
-        next_watch = 0
         while True:
             try:
                 job = self.jobs.get(timeout=0.4)
@@ -466,8 +478,8 @@ class Radio(threading.Thread):
                     self.handle(*job)
                 if self.state["on"]:
                     self.read_text()
-                if time.monotonic() > next_watch:
-                    next_watch = time.monotonic() + 2
+                if time.monotonic() > self.next_watch:
+                    self.next_watch = time.monotonic() + 2
                     self.watch()
             except (OSError, StopIteration) as e:
                 print("radio:", repr(e), file=sys.stderr)
@@ -551,6 +563,7 @@ def main():
             self.locating, self.leaving = False, threading.Event()
             self.radio = Radio(lambda s: GLib.idle_add(self.show_state, s))
             self.radio.state.update(freq=self.conf.get("freq", 933), out=self.conf.get("out", "headphones"))
+            self.radio.chip.mono = bool(self.conf.get("mono"))
             self.state, self.drawn, self.sliding = dict(self.radio.state), None, 0
 
             page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_start=16, margin_end=16, margin_top=8, margin_bottom=16)
@@ -592,8 +605,10 @@ def main():
             page.append(self.outs)
 
             tools = Gtk.Box(spacing=10, homogeneous=True)
-            self.fav = button("Add favorite", "tool", action=self.favorite)
-            self.find = button("Find stations", "tool", action=self.scan)
+            self.fav = button("Favorite", "tool", action=self.favorite)
+            self.find = button("Scan", "tool", action=self.scan)
+            self.mono = button("Stereo", "tool", action=self.toggle_mono, tip="Stereo or mono")
+            tools.append(self.mono)
             tools.append(self.fav)
             tools.append(self.find)
             page.append(tools)
@@ -667,6 +682,12 @@ def main():
             self.sliding = GLib.timeout_add(250, settle)
             return False
 
+        def toggle_mono(self):
+            self.conf["mono"] = not self.conf.get("mono")
+            self.radio.do("mono", self.conf["mono"])
+            self.save()
+            self.show_state(self.state)
+
         def favorite(self):
             favs = self.conf.setdefault("favorites", {})
             key = str(self.state["freq"])
@@ -735,6 +756,10 @@ def main():
             self.station.set_label("  ".join(dict.fromkeys(x for x in (s["call"] or (st["call"] if st and s["on"] else ""), s["name"]) if x)) or " ")
             self.text.set_label(s["text"] or " ")
             sound = "" if s["rssi"] is None else ("Strong" if s["rssi"] > -85 else "Fair" if s["rssi"] > -97 else "Weak") + " signal"
+            if sound:
+                sound += " \u00b7 " + ("Stereo" if s["stereo"] else "Mono")
+            self.mono.get_child().set_label("Mono" if self.conf.get("mono") else "Stereo")
+            mark(self.mono, not self.conf.get("mono"))
             self.sub.set_label(s["busy"] + "…" if s["busy"] else sound if s["on"] else "Off")
             warn = s["problem"] or ("" if s["jack"] else "Plug in wired headphones: their cable is the antenna. The sound can still go somewhere else.")
             self.banner.set_label(warn)
@@ -743,7 +768,7 @@ def main():
             self.play.get_child().set_from_icon_name("media-playback-stop-symbolic" if s["on"] else "media-playback-start-symbolic")
             for w in (self.play, self.find, self.lists):
                 w.set_sensitive(not s["busy"])
-            self.fav.get_child().set_label("Remove favorite" if here in favs else "Add favorite")
+            self.fav.get_child().set_label("\u2605 Favorite" if here in favs else "Favorite")
             mark(self.fav, here in favs)
             want = json.dumps([s["outputs"], s["out"], here, favs, self.conf.get("stations")])
             if want != self.drawn:

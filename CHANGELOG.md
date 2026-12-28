@@ -1,7 +1,10 @@
 # Change log
 
+## 2026-12-28 (Radio in stereo)
+- Radio shows whether a station plays in stereo and has a stereo/mono switch. Needs the newer FM driver patch from `mt6835-linux-7.4`.
+
 ## 2026-12-28 (FM radio, Auto-Brightness)
-- **New Radio app** (`src/radio`): FM with scan, favorites, song titles and station info, through wired headphones, the speaker or Bluetooth. Wired headphones must be plugged in as the antenna. Needs the FM driver and kernel from `mt6835-linux-7.4`. Mono only, no AM.
+- **New Radio app** (`src/radio`): FM with scan, favorites, song titles and station info, through wired headphones, the speaker or Bluetooth. Wired headphones must be plugged in as the antenna. Needs the FM driver and kernel from `mt6835-linux-7.4`. No AM.
 - **Auto-Brightness stays off after a restart** when you switch it off in Settings. Before, it came back on.
 - The 80% charging switch says what it is for. Switching it on at 95% stopped a normal charge on the phone; a charge stopping at 80% by itself has not been watched yet.
 - Confirmed on the phone: camera video quality, the mirrored front preview, recording with Quick Settings open, quick swipes, and zoom, hide and delete in Photos.
