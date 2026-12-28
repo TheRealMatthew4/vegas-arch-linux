@@ -1,5 +1,8 @@
 # Change log
 
+## Known bug: USB drives can crash or freeze the phone (2026-12-27)
+Plugging in a USB drive can crash or freeze the phone. It happened twice on one phone, both times on the lock screen; the drive had also mounted correctly several times before. The first crash came one second after the USB host driver loaded. The cause is not confirmed and a fix is being worked on. Until then, do not rely on USB host mode.
+
 ## 2026-12-27 (USB drives)
 - **USB host** (`src/usb-host`): loads the host driver when something is plugged into the USB-C port and mounts drives for Files. Needs the Linux 7.4 kernel with USB host support from `mt6835-linux-7.4`, published the same day; run `install.sh` with the `xhci-mtk-hcd.ko` from that build. Tried with one FAT drive on one phone.
 
