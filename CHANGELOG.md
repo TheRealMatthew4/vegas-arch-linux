@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-28 (Phone Screen and Software confirmed)
+- Phone Screen on the PC and the keyboard fix for Software are confirmed working on the real phone. The Phone Screen page no longer says it is untested.
+
 ## 2026-12-28 (Phone Screen freeze when turning, keyboard in Software)
 - Phone Screen: turning the phone could freeze the picture, because the video encoders share a small address window and it was full. The neatvnc patch now uses fewer buffers and closes the old encoder before opening the new one. Tested on an invisible full-size screen at 60 frames per second, upright and sideways both ways. Rebuild `libneatvnc` to get it.
 - Software: the on-screen keyboard no longer opens on every page, only when you tap search (`src/software-keyboard`). The older workaround was skipped because Software is started through D-Bus.
