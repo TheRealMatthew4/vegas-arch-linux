@@ -1,5 +1,10 @@
 # Change log
 
+## 2026-12-28 (GPU by default, power menu fixed)
+- **Power menu fixed:** holding power failed with an error since the Android button was removed on 2026-12-26.
+- **GPU by default:** Camera, PC Touchpad, Software, the charging screen and the power-off and restart prompts no longer force drawing on the processor. That setting was left over from the 5.15 graphics driver. The app drawer, app switcher and lock screen still fall back to processor drawing after a crash.
+- **Flatpak apps** already draw on the GPU (checked in five apps). They can now be handed files from outside their sandbox; this needs the `mt6835-linux-7.4` kernel of the same day, which adds FUSE.
+
 ## 2026-12-28 (USB drive crash fixed)
 - **USB drives no longer crash or freeze the phone.** The fix is in the `mt6835-linux-7.4` kernel of the same day; update the kernel first.
 - `src/usb-host`: the kernel now starts host mode by itself, so the loader script and its rule are gone and `install.sh` takes no arguments. It removes the old files.

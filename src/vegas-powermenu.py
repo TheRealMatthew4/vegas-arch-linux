@@ -218,7 +218,7 @@ class PowerMenu(Gtk.Overlay):
             self.dismiss()
 
     def show_menu(self):
-        self.set_choice(3, mode_choice())
+        self.set_choice(len(CHOICES), mode_choice())
         self.grid.set_visible(True)
         self.message.set_visible(False)
         self.ask.set_visible(False)

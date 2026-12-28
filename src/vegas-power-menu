@@ -11,4 +11,4 @@ if pgrep -u "$(id -u)" -fx "/usr/bin/python3 /usr/local/bin/vegas-drawer" >/dev/
   exec gapplication action org.archvegas.Drawer power
 fi
 # Desktop mode: no drawer is running, so start a menu just for this
-LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=cairo exec /usr/local/bin/vegas-drawer --power
+LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so exec /usr/local/bin/vegas-drawer --power

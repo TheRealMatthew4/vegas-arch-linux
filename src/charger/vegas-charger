@@ -6,7 +6,6 @@ Shows the battery level while charging. Unplugging the charger powers the phone 
 starts the normal desktop.
 """
 import os, subprocess, sys
-os.environ.setdefault("GSK_RENDERER", "cairo")
 import gi
 gi.require_version("Gtk", "4.0")
 from gi.repository import GLib, Gtk

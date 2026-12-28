@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import os, subprocess
-os.environ.setdefault("GSK_RENDERER", "cairo")
 if not os.environ.get("WAYLAND_DISPLAY") and os.path.exists(f"/run/user/{os.getuid()}/wayland-0"):
     os.environ["WAYLAND_DISPLAY"] = "wayland-0"
 import gi
