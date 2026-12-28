@@ -1,5 +1,9 @@
 # Change log
 
+## 2026-12-28 (Phone Screen freeze when turning, keyboard in Software)
+- Phone Screen: turning the phone could freeze the picture, because the video encoders share a small address window and it was full. The neatvnc patch now uses fewer buffers and closes the old encoder before opening the new one. Tested on an invisible full-size screen at 60 frames per second, upright and sideways both ways. Rebuild `libneatvnc` to get it.
+- Software: the on-screen keyboard no longer opens on every page, only when you tap search (`src/software-keyboard`). The older workaround was skipped because Software is started through D-Bus.
+
 ## 2026-12-28 (Phone Screen: smooth screen sharing to a PC)
 - New `src/phone-screen`: shows the phone's screen on a PC through the phone's GPU and video encoder. About 34 full screens per second with a 3D game running, where stock `wayvnc` managed less than one. A patch for neatvnc 1.0.3 and a PC launcher that works over USB or wirelessly through SSH.
 - Not tested yet: mouse and keyboard control in this version, turning the phone while sharing, and portrait.

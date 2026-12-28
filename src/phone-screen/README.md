@@ -26,4 +26,4 @@ Install TigerVNC 1.16 (other versions need H.264 support too) and copy `phone-sc
 
 `phone-screen` fits a 1920x1080 monitor, `phone-screen 2388x1080` sends full size, and `phone-screen -ViewOnly` only looks.
 
-Not tested yet: control by mouse and keyboard in this version, turning the phone while sharing, and portrait.
+Turning while sharing was tested on an invisible screen, not yet on the real one. Not tested yet: control by mouse and keyboard in this version.

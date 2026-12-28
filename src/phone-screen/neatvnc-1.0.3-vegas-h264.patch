@@ -96,24 +96,33 @@ index 6635786..3558972 100644
  	encoder = h264_encoder_v4l2m2m_impl.create(width, height, format, quality);
  	if (encoder) {
 diff --git a/src/enc/h264/open-h264.c b/src/enc/h264/open-h264.c
-index ad42a82..8c10faa 100644
+index ad42a82..778148f 100644
 --- a/src/enc/h264/open-h264.c
 +++ b/src/enc/h264/open-h264.c
-@@ -240,8 +240,11 @@ static int open_h264_resize(struct open_h264_context* self, struct nvnc_frame* f
+@@ -240,21 +240,27 @@ static int open_h264_resize(struct open_h264_context* self, struct nvnc_frame* f
  {
  	int quality = 51 - round((50.0 / 9.0) * (float)self->parent->quality);
  
 -	struct h264_encoder* encoder = h264_encoder_create(fb->width,
 -			fb->height, fb->fourcc_format, quality);
+-	if (!encoder)
+-		return -1;
 +	uint16_t width, height;
 +	nvnc_frame_get_effective_logical_size(fb, &width, &height);
+ 
++	/* close the old one first: there may not be room for both */
+ 	if (self->encoder)
+ 		h264_encoder_destroy(self->encoder);
++	self->encoder = NULL;
++	self->width = self->height = 0;
 +
 +	struct h264_encoder* encoder = h264_encoder_create(width,
 +			height, fb->fourcc_format, quality);
- 	if (!encoder)
- 		return -1;
++	if (!encoder)
++		return -1;
  
-@@ -253,8 +256,8 @@ static int open_h264_resize(struct open_h264_context* self, struct nvnc_frame* f
+ 	h264_encoder_set_userdata(encoder, self);
+ 	h264_encoder_set_packet_handler_fn(encoder, open_h264_handle_packet);
  
  	self->encoder = encoder;
  
@@ -124,7 +133,7 @@ index ad42a82..8c10faa 100644
  	self->format = fb->fourcc_format;
  	self->needs_reset = true;
  	self->quality_changed = false;
-@@ -266,7 +269,10 @@ static int open_h264_ctx_encode(struct open_h264_context* self, struct nvnc_fram
+@@ -266,7 +272,10 @@ static int open_h264_ctx_encode(struct open_h264_context* self, struct nvnc_fram
  {
  	DTRACE_PROBE1(neatvnc, open_h264_encode, fb->pts);
  
@@ -136,7 +145,7 @@ index ad42a82..8c10faa 100644
  			fb->fourcc_format != self->format ||
  			self->quality_changed) {
  		if (open_h264_resize(self, fb) < 0)
-@@ -350,11 +356,14 @@ static int open_h264_encode(struct encoder* enc,
+@@ -350,11 +359,14 @@ static int open_h264_encode(struct encoder* enc,
  		struct nvnc_frame* fb = composite->fbs[i];
  		assert(fb);
  
@@ -155,10 +164,10 @@ index ad42a82..8c10faa 100644
  		if (!region_intersects_box(damage, &box))
 diff --git a/src/enc/h264/vegas-impl.c b/src/enc/h264/vegas-impl.c
 new file mode 100644
-index 0000000..c8d2c13
+index 0000000..0ca48f7
 --- /dev/null
 +++ b/src/enc/h264/vegas-impl.c
-@@ -0,0 +1,515 @@
+@@ -0,0 +1,516 @@
 +/*
 + * Copyright (c) 2026 TheRealMatthew4
 + * SPDX-License-Identifier: ISC
@@ -193,8 +202,9 @@ index 0000000..c8d2c13
 +#include <GLES2/gl2.h>
 +#include <GLES2/gl2ext.h>
 +
-+#define N_SRC 4
-+#define N_DST 8		/* with few, a late reader stalls this encoder */
++/* all encoders share a 252 MB window, and a full screen buffer takes 16 MB of it */
++#define N_SRC 2
++#define N_DST 3
 +#define FPS 60		/* the encoder divides its bits by this; without it the picture is starved */
 +
 +/* one GPU context for the whole process; everything runs on the main thread */
