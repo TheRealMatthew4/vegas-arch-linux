@@ -316,6 +316,7 @@ class Window(Gtk.ApplicationWindow):
         GLib.timeout_add(150, self.tick)
         start = os.environ.get("VEGAS_FILES_START")
         self.go(start if start else None, push=False)
+        self.watch_drives()
         self.apply_view()
         pre = os.environ.get("VEGAS_FILES_PRE")
         if pre:
@@ -323,7 +324,7 @@ class Window(Gtk.ApplicationWindow):
 
     def pre_run(self, pre):
         """Test aid: 'sel a,b' selects by name, 'clip copy|cut' sets the clipboard from the selection,
-        'go PATH', 'dlg rename|delete|menu|new'."""
+        'go PATH', 'eject PATH', 'dlg rename|delete|menu|new'."""
         for step in pre.split(";"):
             op, _, arg = step.strip().partition(" ")
             if op == "sel":
@@ -332,6 +333,8 @@ class Window(Gtk.ApplicationWindow):
                 self.update_bottom()
             elif op == "clip":
                 self.set_clip(arg)
+            elif op == "eject":
+                self.eject(arg)
             elif op == "go":
                 self.go(arg)
             elif op == "dlg":
@@ -368,13 +371,41 @@ class Window(Gtk.ApplicationWindow):
         box.append(grid)
         box.append(label("Storage", "name", xalign=0, margin_start=6, margin_top=14, margin_bottom=2))
         for nm, p in self.volumes():
-            box.append(self.storage_row(nm, p))
+            row = self.storage_row(nm, p)
+            if p.startswith("/run/media/"):             # a drive on the USB port
+                row.set_hexpand(True)
+                line = Gtk.Box(spacing=10)
+                line.append(row)
+                line.append(button(icon("media-eject-symbolic", 30), "place", action=lambda p=p: self.eject(p)))
+                row = line
+            box.append(row)
 
     def place_tile(self, name, ic, path):
         inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, halign=Gtk.Align.START)
         inner.append(icon(ic, 34, "folder-icon"))
         inner.append(label(name, "place-name", xalign=0))
         return button(inner, "place", action=lambda: self.go(path))
+
+    def watch_drives(self):
+        """The kernel flags /proc/mounts when a drive comes or goes."""
+        self.mounts = open("/proc/mounts")
+        self.mounts.read()
+        GLib.io_add_watch(self.mounts.fileno(), GLib.PRIORITY_DEFAULT,
+                          GLib.IOCondition.PRI | GLib.IOCondition.ERR, self.drives_changed)
+
+    def drives_changed(self, *_a):
+        self.mounts.seek(0)
+        self.mounts.read()                                  # reading it clears the flag
+        here = [p for _n, p in self.volumes()]
+        def gone(p):
+            return p and p.startswith("/run/media/") and not any(p == v or p.startswith(v + "/") for v in here)
+        self.history = [p for p in self.history if not gone(p)]
+        if gone(self.path):
+            self.go(None, push=False)
+            self.say("The drive was removed", bad=True)
+        elif self.path is None:
+            self.fill_places()
+        return True
 
     def volumes(self):
         vols = [("Phone storage", "/")]
@@ -403,6 +434,26 @@ class Window(Gtk.ApplicationWindow):
         col.append(label(f"{human(free)} free of {human(total)}" if total else "", "sub", xalign=0))
         inner.append(col)
         return button(inner, "place", action=lambda: self.go(path))
+
+    def eject(self, path):
+        """Writes out what is still in memory and unmounts, off the UI thread: a slow drive takes a while."""
+        self.say(f"Ejecting {os.path.basename(path)}…")
+
+        def work():
+            r = subprocess.run(["sudo", "-n", "umount", path], capture_output=True, text=True)
+            if r.returncode == 0:
+                os.sync()                   # FAT writes its "clean" mark after the unmount returns
+            GLib.idle_add(done, r.returncode, r.stderr)
+
+        def done(code, err):
+            if code == 0:
+                self.hide_say()
+                self.safe_to_remove(os.path.basename(path))
+            else:
+                self.say("Still in use, try again" if "busy" in err else "Could not eject the drive", bad=True)
+            self.fill_places()
+
+        threading.Thread(target=work, daemon=True).start()
 
     # ---- list and grid rows
     def factory(self, grid):
@@ -860,6 +911,13 @@ class Window(Gtk.ApplicationWindow):
         self.overlay.add_overlay(holder)
         if entry:
             GLib.idle_add(lambda: entry.grab_focus() and False)
+
+    def safe_to_remove(self, name):
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+        card.append(label("Safe to remove", "card-title", xalign=0))
+        card.append(label(f"{name} is finished. You can unplug it now.", "card-text", xalign=0, wrap=True))
+        card.append(button("OK", "choice go", action=self.close_dialog))
+        self.open_card(card)
 
     def close_dialog(self):
         if self.dialog:

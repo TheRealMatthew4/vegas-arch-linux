@@ -6,7 +6,7 @@ sms {number, text},
 contact_save {id?, name, number}, contact_delete {id},
 voicemail, read {number}, seen_calls, data {on}, airplane {on},
 hold, swap, merge, answer_end, reject (a waiting call), hangup,
-textcall {on} (answer or switch to text: the other person is transcribed, typed text is spoken to them), say {text}. Also sends {"contacts": [...]}, {"messages": [...]} to all clients. Every state change is sent to all clients.
+dial {number, text} (text: a text call once they answer), textcall {on} (answer or switch to text: the other person is transcribed, typed text is spoken to them), say {text}. Also sends {"contacts": [...]}, {"messages": [...]} to all clients. Every state change is sent to all clients.
 """
 import array, base64, calendar, glob, grp, json, math, mmap, os, queue, re, select, socket, struct, subprocess, sys, threading, time, wave
 sys.path.insert(0, "/usr/local/lib/vegas-phone")
@@ -1102,7 +1102,7 @@ class Phone:
                       "unread": 0, "missed": 0, "data": "off", "bars": 0, "carrier": "", "net": "",
                       "airplane": bool(settings().get("airplane")), "voicemail": int(settings().get("voicemail", 0)),
                       "waiting": "", "waiting_name": "", "held": "", "held_name": "", "conference": False,
-                      "textcall": False}
+                      "textcall": False, "textpending": False}
         self.busy = threading.Lock()
         self.holding = False
         self.data = Data(self)
@@ -1588,11 +1588,13 @@ class Phone:
             if n:
                 first = self.state["call"] == "idle"
                 if first:
-                    self.push(call="dialing", number=n, note="")
+                    # asked for as a text call: it starts once the other side picks up
+                    self.push(call="dialing", number=n, note="",
+                              textpending=bool(m.get("text")) and os.path.exists(TEXTCALL))
                 r = self.at.cmd("ATD%s;" % n)
                 if "OK" not in r:
                     log("dial:", r)
-                    self.push(call="idle" if first else "active", note="Could not call")
+                    self.push(call="idle" if first else "active", note="Could not call", textpending=False)
         elif cmd == "answer" and self.state["call"] == "ringing":
             self.at.cmd("ATA")
         elif cmd == "answer" and self.state["waiting"]:
@@ -1611,7 +1613,7 @@ class Phone:
         elif cmd == "textcall":
             if not m.get("on"):
                 self.textcall.end()
-                self.push(textcall=False)
+                self.push(textcall=False, textpending=False)
             elif self.state["call"] in ("ringing", "active") and os.path.exists(TEXTCALL):
                 self.textcall.begin()
                 self.push(textcall=True)
@@ -1690,7 +1692,8 @@ class Phone:
                     self.ended(self.history.finish())
                     self.in_call("idle", 0)
                     self.push(call="idle", muted=False, speaker=False, since=0, note="Call ended",
-                              waiting="", held="", conference=False, textcall=False)
+                              waiting="", held="", conference=False, textcall=False,
+                              textpending=False)
                 continue
             missing = 0
             ringing = [c for c in calls if c[2] in ("4", "5") and self.unwanted(c[4])]
@@ -1729,6 +1732,9 @@ class Phone:
             self.in_call(call, since)
             self.push(call=call, number=num, since=since, note="", waiting=waiting, held=held,
                       conference=conference)
+            if call == "active" and self.state["textpending"]:
+                self.textcall.begin()
+                self.push(textcall=True, textpending=False)
             if call == "ringing":
                 self.ringer.start()
             else:

@@ -1,5 +1,10 @@
 # Change log
 
+## 2026-12-27 (text call controls, USB drives in Files)
+- **Text call from the start:** a Text call button under the keypad and on a contact's page; it begins when the other side answers. On an incoming call it sits between Decline and Answer. Tried on live calls.
+- **Text call screen:** ending the call is a small button in the top corner, and a keypad sends numbers for phone menus (also on the lock screen). The reply box no longer hides behind the keyboard.
+- **Files:** drives under `/run/media` have an eject button and a "Safe to remove" message shown after the data is written; the list updates when a drive comes or goes. USB host mode itself is not published yet.
+
 ## 2026-12-27 (text calling, double tap to wake)
 - **Text call** in the Phone app: the other person's words appear as they talk, and what you type is spoken to them, all on the phone. A second, stronger model rewrites each sentence with punctuation at a pause. Tried on live calls; it still gets some words wrong. The change that splits very long speech at a gap has been tried with recordings only. Set up with `src/phone/textcall-setup.sh`; see `src/phone/README.md`.
 - **Double tap to wake** (`src/vegas-screend`): turns the screen on while the phone is awake with the screen off. It does not work once the phone is asleep. Tested with simulated taps.

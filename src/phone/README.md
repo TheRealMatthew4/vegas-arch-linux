@@ -34,12 +34,14 @@ MIT, except the icons in `icons/`, which are Google's Material Symbols under the
 ## Text call
 
 Read what the other person says, live, and type replies that are spoken to them. Tap **Text call** on an incoming
-call or during one. Everything runs on the phone and the conversation is not saved. You do not hear the call while
-text calling, and the lock screen's call view does not have the button yet. The greeting tells the other person
+call or during one, or start one from the keypad or a contact. Everything runs on the phone and the conversation is not saved. You do not hear the call while
+text calling. On the lock screen you can read and use the ready-made replies; typing needs the phone unlocked. The greeting tells the other person
 that text calling is in use.
 
 Run `install.sh` on the phone, then `textcall-setup.sh` on a PC to download the engine
 ([sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)) and the models: a streaming Zipformer for the live words,
-NVIDIA Parakeet TDT 0.6b v2 to rewrite each sentence at a pause, and the Piper `en_US-lessac-medium` voice. Check
-each model's licence before you pass it on. English only. It uses about 800 MB of memory or more during a call.
+NVIDIA Parakeet TDT 0.6b v2 to rewrite each sentence at a pause, and the Piper `en_US-lessac-medium` voice. Licences:
+sherpa-onnx is Apache-2.0, espeak-ng (the voice's pronunciation data) GPL-3.0 or later, Parakeet CC-BY-4.0, and the
+Zipformer's source repository is tagged Apache-2.0. **The lessac voice is trained on the Blizzard 2013 Lessac data,
+whose licence allows research use only**, so do not use it in anything commercial or pass it on. English only. It uses about 800 MB of memory or more during a call.
 

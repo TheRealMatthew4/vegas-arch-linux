@@ -4,7 +4,7 @@ import re
 import socket
 import time
 
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import Gdk, GLib, Gtk, Pango
 
 CSS = """
 .lockcall { background: #111318; color: #e3e2e6; }
@@ -14,6 +14,14 @@ CSS = """
 .lockcall button.lc-red { background: #dc362e; } .lockcall button.lc-green { background: #35a853; }
 .lockcall button.lc-grey { background: #282a2f; }
 .lockcall button.lc-grey.on { background: #dbe2f9; color: #141b2c; }
+.lc-them, .lc-mine { font-size: 21px; border-radius: 20px; padding: 10px 16px; }
+.lc-them { background: #282a2f; color: #e3e2e6; } .lc-mine { background: #dbe2f9; color: #141b2c; }
+.lc-partial { color: #a9abb4; }
+.lockcall button.lc-end { font-size: 18px; }
+.lockcall button.lc-endsmall { background: #dc362e; padding: 0; }
+.lockcall button.lc-key { background: #282a2f; font-size: 26px; border-radius: 20px; }
+.lc-digits { font-size: 26px; }
+.lockcall button.lc-chip { background: #282a2f; font-size: 18px; padding: 12px 6px; }
 """
 
 
@@ -23,6 +31,7 @@ class Feed:
     def __init__(self, on_change):
         self.on_change = on_change
         self.state = {"call": "idle"}
+        self.lines = []                                     # what was said in a text call
         self.sock, self.buf = None, b""
         css = Gtk.CssProvider()
         css.load_from_string(CSS)
@@ -63,6 +72,9 @@ class Feed:
             if "call" in d:
                 self.state = d
                 self.on_change()
+            elif "transcript" in d:
+                self.lines = d["transcript"]
+                self.on_change()
         return True
 
     def send(self, **m):
@@ -91,10 +103,21 @@ class CallView(Gtk.Box):
         face = Gtk.Image(icon_name="avatar-default-symbolic", pixel_size=85, halign=Gtk.Align.CENTER, margin_top=30)
         face.add_css_class("lc-face")
         face.set_size_request(170, 170)
-        for w in (self.status, self.who, face):
+        self.text = self.text_view()
+        for w in (self.text_end, self.status, self.who, face):
             self.append(w)
-        self.append(Gtk.Box(vexpand=True))
+        self.face = face
+        self.gap = Gtk.Box(vexpand=True)
+        self.append(self.gap)
+        self.append(self.text)
+        self.to_text = Gtk.Button(label="Text call", focusable=False, halign=Gtk.Align.CENTER, margin_bottom=24)
+        self.to_text.add_css_class("lc-chip")
+        self.to_text.set_size_request(180, -1)
+        self.to_text.connect("clicked", lambda _b: (activity(), feed.send(cmd="textcall", on=True)))
+        self.append(self.to_text)
         self.ringing = self.row(("Decline", "call-stop-symbolic", "lc-red", lambda: feed.send(cmd="hangup")),
+                                ("Text call", "user-available-symbolic", "lc-grey",
+                                 lambda: feed.send(cmd="textcall", on=True)),
                                 ("Answer", "call-start-symbolic", "lc-green", lambda: feed.send(cmd="answer")))
         self.talking = self.row(
             ("Mute", "microphone-disabled-symbolic", "lc-grey",
@@ -109,6 +132,92 @@ class CallView(Gtk.Box):
         self.last, self.over_timer = "idle", 0
         self.since, self.name = 0, ""
         self.update()
+
+    def text_view(self):
+        """A text call without unlocking: what is said, and ready-made replies. Typing needs the Phone app."""
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, vexpand=True, visible=False,
+                       margin_start=14, margin_end=14, margin_bottom=30)
+        self.said = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, valign=Gtk.Align.END)
+        end = Gtk.Button(child=Gtk.Image(icon_name="call-stop-symbolic", pixel_size=22), focusable=False,
+                         halign=Gtk.Align.END)          # small and in the corner: hard to hit by accident
+        end.add_css_class("lc-endsmall")
+        end.set_size_request(48, 48)
+        end.connect("clicked", lambda _b: (self.activity(), self.feed.send(cmd="hangup")))
+        end.set_visible(False)
+        end.set_margin_top(52)                          # clear of the camera and rounded corner
+        end.set_margin_end(18)
+        self.text_end = end
+        scroll = Gtk.ScrolledWindow(vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER, child=self.said)
+        adj = scroll.get_vadjustment()
+        adj.connect("changed", lambda a: a.set_value(a.get_upper() - a.get_page_size()))
+        page.append(scroll)
+        chips = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+        for i, (short, words) in enumerate((("Yes", "Yes."), ("No", "No."), ("One moment", "One moment, please."),
+                                            ("Say again", "Sorry, could you say that again?"),
+                                            ("Call later", "I will call you back later."),
+                                            ("Bye", "Thank you. Goodbye."))):
+            b = Gtk.Button(label=short, focusable=False, hexpand=True)
+            b.add_css_class("lc-chip")
+            b.connect("clicked", lambda _b, w=words: (self.activity(), self.feed.send(cmd="say", text=w)))
+            chips.attach(b, i % 3, i // 3, 1, 1)
+        page.append(chips)
+        self.chips = chips
+        # numbers for phone menus, in place of the replies
+        self.digits = Gtk.Label(ellipsize=Pango.EllipsizeMode.START)
+        self.digits.add_css_class("lc-digits")
+        keys = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+        for i, k in enumerate("123456789*0#"):
+            b = Gtk.Button(label=k, focusable=False, hexpand=True)
+            b.add_css_class("lc-key")
+            b.set_size_request(-1, 62)
+            b.connect("clicked", lambda _b, k=k: self.tone(k))
+            keys.attach(b, i % 3, i // 3, 1, 1)
+        self.keys = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, visible=False)
+        self.keys.append(self.digits)
+        self.keys.append(keys)
+        page.append(self.keys)
+        hint = Gtk.Label(label="Unlock the phone to type a reply")
+        hint.add_css_class("lc-cap")
+        page.append(hint)
+        ends = Gtk.Box(spacing=12)
+        for title, cls, cb in (("Switch to voice", "lc-chip", lambda: self.feed.send(cmd="textcall", on=False)),
+                               ("Keypad", "lc-chip", self.keypad)):
+            b = Gtk.Button(label=title, focusable=False, hexpand=True)
+            b.add_css_class(cls)
+            b.add_css_class("lc-end")
+            b.set_size_request(-1, 64)
+            b.connect("clicked", lambda _b, f=cb: (self.activity(), f()))
+            ends.append(b)
+        self.keys_button = b
+        page.append(ends)
+        self.shown = None
+        return page
+
+    def keypad(self, show=None):
+        show = not self.keys.get_visible() if show is None else show
+        self.keys.set_visible(show)
+        self.chips.set_visible(not show)
+        self.keys_button.set_label("Hide keypad" if show else "Keypad")
+
+    def tone(self, key):
+        self.activity()
+        self.feed.send(cmd="dtmf", key=key)
+        self.digits.set_label(self.digits.get_label() + key)
+
+    def fill_lines(self):
+        if self.shown == self.feed.lines:                    # the call timer updates once a second
+            return
+        self.shown = self.feed.lines
+        while (c := self.said.get_first_child()):
+            self.said.remove(c)
+        for x in self.feed.lines:
+            mine = x["who"] == "me"
+            words = Gtk.Label(label=x["text"], xalign=0, wrap=True, wrap_mode=Pango.WrapMode.WORD_CHAR,
+                              max_width_chars=26, halign=Gtk.Align.END if mine else Gtk.Align.START)
+            words.add_css_class("lc-mine" if mine else "lc-them")
+            if not x["final"]:
+                words.add_css_class("lc-partial")
+            self.said.append(words)
 
     def over(self):
         self.over_timer = 0
@@ -141,8 +250,13 @@ class CallView(Gtk.Box):
                 length = max(0, int(time.time() - self.since)) if self.last == "active" and self.since else None
                 self.status.set_label("Call ended" if length is None else "Call ended · %02d:%02d" % divmod(length, 60))
                 self.who.set_label(self.name)
-                for row in (self.ringing, self.talking, self.second):
+                for row in (self.ringing, self.talking, self.second, self.to_text, self.text, self.text_end):
                     row.set_visible(False)
+                self.keypad(False)
+                self.digits.set_label("")
+                self.face.set_visible(True)
+                self.gap.set_visible(True)
+                self.status.set_margin_top(110)
                 self.set_visible(True)
                 self.over_timer = GLib.timeout_add(3500, self.over)
             elif not self.over_timer:
@@ -164,8 +278,17 @@ class CallView(Gtk.Box):
         waiting = s.get("waiting")
         if waiting:
             self.status.set_label("Second call: %s" % (s.get("waiting_name") or pretty(waiting)))
+        texting = bool(s.get("textcall")) and call != "ringing" and not waiting
         self.second.set_visible(bool(waiting))
         self.ringing.set_visible(call == "ringing")
-        self.talking.set_visible(call != "ringing" and not waiting)
+        self.talking.set_visible(call != "ringing" and not waiting and not texting)
+        self.to_text.set_visible(call == "active" and not waiting and not texting)
+        self.text.set_visible(texting)
+        self.text_end.set_visible(texting)
+        self.face.set_visible(not texting)
+        self.gap.set_visible(not texting)
+        self.status.set_margin_top(0 if texting else 110)
+        if texting:
+            self.fill_lines()
         for button, lit in ((self.talking.buttons[0], s.get("muted")), (self.talking.buttons[2], s.get("speaker"))):
             (button.add_css_class if lit else button.remove_css_class)("on")

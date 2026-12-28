@@ -61,6 +61,8 @@ window.msg { background: #1b1b1f; }
 .msg button.ctl { min-width: 104px; min-height: 76px; border-radius: 38px; background: #46464f; }
 .msg button.ctl.on { background: #dbe1ff; color: #1f2d55; border-radius: 22px; }
 .msg button.end { background: #dc362e; color: #fff; border-radius: 40px; min-height: 80px; min-width: 200px; }
+.msg button.endsmall { background: #dc362e; color: #fff; border-radius: 999px; min-width: 44px; min-height: 44px; padding: 0; }
+.msg button.textanswer { background: #3f4759; color: #fff; border-radius: 40px; min-height: 80px; min-width: 130px; }
 .msg button.answer { background: #35a853; color: #fff; border-radius: 40px; min-height: 80px; min-width: 130px; }
 .msg button.decline { background: #dc362e; color: #fff; border-radius: 40px; min-height: 80px; min-width: 130px; }
 .msg button.tabtext { font-size: 15px; }
@@ -128,7 +130,8 @@ class Window(M.Window):
         self.dialog_layer = None
 
         self.lines = []                                      # the text call's conversation
-        self.stack = Gtk.Stack(vexpand=True)
+        # as tall as the page on show, not the tallest one: a tall hidden page held the text call under the keyboard
+        self.stack = Gtk.Stack(vexpand=True, vhomogeneous=False)
         self.root = Gtk.Overlay(child=self.stack)
         self.set_child(self.root)
         self.pages = {}
@@ -176,8 +179,9 @@ class Window(M.Window):
                     self.close_over(redraw=False)
                 if d["call"] not in ("dialing", "active"):
                     self.ending = 0
-                if d.get("textcall") and not before.get("textcall"):
+                if (d.get("textcall") or d.get("textpending")) and not (before.get("textcall") or before.get("textpending")):
                     self.typing.set_text("")
+                    self.text_keypad(False)
                 if d["call"] == "ringing" and was != "ringing":
                     self.bring_up()
                 if d["call"] in ("idle", "dialing"):
@@ -322,7 +326,7 @@ class Window(M.Window):
         if call == "ringing":
             name = "ring"
         elif call in ("dialing", "active") and not self.adding:
-            name = "text" if self.state.get("textcall") else "call"
+            name = "text" if self.state.get("textcall") or self.state.get("textpending") else "call"
         else:
             name = {"home": "home", "search": "search"}.get(self.page, "info")
         self.stack.set_visible_child_name(name)
@@ -633,7 +637,8 @@ class Window(M.Window):
         col.append(label(self.shown(c["name"]), "caller", xalign=0.5, wrap=True, margin_top=10, margin_bottom=10))
         row = box(spacing=8, homogeneous=True)
         for ic, text, cb in (("call", "Call", lambda: self.call(c["number"])),
-                             ("chat", "Message", lambda: self.message(c["number"]))):
+                             ("chat", "Message", lambda: self.message(c["number"])),
+                             ("chat", "Text call", lambda: self.call(c["number"], True))):
             row.append(button(box(icon(ic), label(text, xalign=0.5), v=True, spacing=6), cb, "card"))
         col.append(row)
         col.append(button(box(box(label(pretty(key(c["number"])), "row1"), label("Mobile", "sub"), v=True,
@@ -761,6 +766,9 @@ class Window(M.Window):
                       sensitive=self.state["radio"] == "on")
         low.append(box(ibutton("keyboard_arrow_down", self.back), Gtk.Box(hexpand=True), call, Gtk.Box(hexpand=True),
                        box(width_request=48)))
+        low.append(button(box(icon("chat", 20), label("Text call"), spacing=10),
+                          lambda: self.dial_typed(True), "soft", halign=Gtk.Align.CENTER,
+                          sensitive=self.state["radio"] == "on"))
         sheet.append(low)
         sheet.add_css_class("padbg")
         return sheet
@@ -772,18 +780,18 @@ class Window(M.Window):
                 tone(k)
         self.refresh()
 
-    def dial_typed(self):
+    def dial_typed(self, text=False):
         if self.typed:
-            self.call(self.typed)
+            self.call(self.typed, text)
         elif self.calls:                       # like the stock app: brings back the last number
             self.typed = self.calls[-1]["number"]
             self.refresh()
 
-    def call(self, number):
+    def call(self, number, text=False):
         if self.state["radio"] != "on":
             return self.dialog("Can't call", "Cellular is not on yet.", [("OK", None)])
         self.close_dialog()
-        self.send(cmd="dial", number=number)
+        self.send(cmd="dial", number=number, text=text)
         self.pad = False
 
     # ---- in a call
@@ -898,13 +906,12 @@ class Window(M.Window):
         extra = box(spacing=12, halign=Gtk.Align.CENTER, margin_bottom=30)
         if number and number != "Unknown":
             extra.append(button(box(icon("chat", 20), label("Message"), spacing=10), reply, "soft"))
-        extra.append(button(box(icon("chat", 20), label("Text call"), spacing=10),
-                            lambda: self.send(cmd="textcall", on=True), "soft"))
         page.append(extra)
         row = box(homogeneous=True, margin_bottom=56)
-        for cls, ic, text, cmd in (("decline", "call_end_fill", "Decline", "hangup"),
-                                   ("answer", "call", "Answer", "answer")):
-            row.append(box(button(icon(ic, 34), lambda cmd=cmd: self.send(cmd=cmd), cls, halign=Gtk.Align.CENTER),
+        for cls, ic, text, cmd in (("decline", "call_end_fill", "Decline", {"cmd": "hangup"}),
+                                   ("textanswer", "chat", "Text call", {"cmd": "textcall", "on": True}),
+                                   ("answer", "call", "Answer", {"cmd": "answer"})):
+            row.append(box(button(icon(ic, 34), lambda cmd=cmd: self.send(**cmd), cls, halign=Gtk.Align.CENTER),
                            label(text, "sub", xalign=0.5), v=True, spacing=8))
         page.append(row)
 
@@ -913,7 +920,9 @@ class Window(M.Window):
         page = box(v=True, spacing=10, margin_start=12, margin_end=12, margin_top=14, margin_bottom=14)
         self.text_who = label("", "row1", xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END)
         self.text_timer = label("", "callstatus")
-        page.append(box(self.text_who, self.text_timer, spacing=10))
+        # small and out of the way of the typing, so a call is not ended by accident
+        page.append(box(self.text_who, self.text_timer,
+                        ibutton("call_end_fill", self.hang_up, "endsmall", px=22), spacing=12))
         self.said = box(v=True, spacing=8, valign=Gtk.Align.END)
         self.text_scroll = scroller(self.said)
         self.text_scroll.set_vexpand(True)
@@ -927,25 +936,41 @@ class Window(M.Window):
             chips.append(button(label(short), lambda t=text: self.send(cmd="say", text=t), "soft"))
         strip = Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER,
                                    hscrollbar_policy=Gtk.PolicyType.EXTERNAL, child=chips)
-        page.append(strip)
         self.typing = Gtk.Entry(hexpand=True, placeholder_text="Type to speak")
         self.typing.add_css_class("typebox")
         self.typing.connect("activate", lambda *_: self.speak())
-        page.append(box(self.typing, button(label("Send"), self.speak, "pill"), spacing=8))
+        self.text_typing = box(strip, box(self.typing, button(label("Send"), self.speak, "pill"), spacing=8),
+                               v=True, spacing=10)
+        page.append(self.text_typing)
+        # numbers for phone menus: tones on the line, in place of the typing
+        self.text_digits = label("", "typed", xalign=0.5, ellipsize=Pango.EllipsizeMode.START)
+        self.text_keys = box(self.text_digits, self.keypad(self.send_tone), v=True, spacing=8)
+        self.text_keys.set_visible(False)
+        page.append(self.text_keys)
+        self.keys_label = label("Keypad")
         page.append(box(button(label("Switch to voice"), lambda: self.send(cmd="textcall", on=False), "soft",
-                               valign=Gtk.Align.CENTER, hexpand=True, halign=Gtk.Align.START),
-                        button(icon("call_end_fill", 28), self.hang_up, "decline"), spacing=10))
+                               hexpand=True, halign=Gtk.Align.START),
+                        button(self.keys_label, self.text_keypad, "soft"), spacing=10))
         self.pages["text"] = page
         self.stack.add_named(page, "text")
 
+    def text_keypad(self, show=None):
+        show = not self.text_keys.get_visible() if show is None else show
+        if show:
+            self.set_focus(None)                     # puts the on-screen keyboard away
+        self.text_keys.set_visible(show)
+        self.text_typing.set_visible(not show)
+        self.keys_label.set_label("Hide keypad" if show else "Keypad")
+
     def speak(self):
         text = self.typing.get_text().strip()
-        if text:
+        if text and self.state.get("textcall"):        # not answered yet: keep what is typed
             self.send(cmd="say", text=text)
             self.typing.set_text("")
 
     def fill_text(self):
         self.text_who.set_label(self.who(self.state["number"]))
+        self.text_digits.set_label(self.dtmf)
         self.text_timer.set_label(self.elapsed() if self.state["call"] == "active" else "Calling…")
 
     def fill_lines(self):
@@ -1091,6 +1116,10 @@ class App(Gtk.Application):
         w.lines = d.get("lines", [])
         w.fill_lines()
         w.refresh()
+        if d.get("keys"):
+            w.dtmf = d["keys"]
+            w.text_keypad(True)
+            w.refresh()
 
     def do_activate(self):
         (self.get_windows() or [Window(self)])[0].present()
