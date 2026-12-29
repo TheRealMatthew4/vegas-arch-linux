@@ -1,5 +1,12 @@
 # Change log
 
+## 2026-12-29 (fingerprint reader)
+- **The fingerprint reader works** (`src/fingerprint`): add up to 5 fingers in Settings and unlock by touching the power button while the lock screen is lit. The PIN still works, and is needed after a restart, after 5 wrong touches, and to add or remove a finger.
+- After "Teach more", the last 6 touches with the right finger were all recognised, in about 0.8 seconds each. Not tested yet: other people's fingers. Do not rely on it for protection until then.
+- FPC's own program is needed and not included; copy it from the phone's own Android. It runs as a normal root service, not in the protected part of the processor that Android uses.
+- New "Fingerprint sensor" app shows a live picture from the sensor.
+- Sleep: `/run/vegas-nosleep` now also keeps the phone awake when it is set during one of the short wake-ups for the modem.
+
 ## 2026-12-28 (Bluetooth headphones)
 - Sound now moves to Bluetooth headphones when they connect, even if another output was chosen before (`phone/etc/pipewire/pipewire-pulse.conf.d`). Radio follows along too.
 

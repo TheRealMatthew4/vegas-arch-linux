@@ -814,6 +814,11 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         pbtn.connect("clicked", lambda *_: subprocess.Popen(["/usr/local/bin/vegas-lock", "--setup"]))
         pin_row.add_suffix(pbtn)
         lock_grp.add(pin_row)
+        if os.path.exists("/usr/local/bin/vegas-fingerprint"):
+            fp_row = Adw.ActionRow(title="Fingerprint", subtitle="Unlock with a finger on the power button", activatable=True)
+            fp_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            fp_row.connect("activated", lambda _r: subprocess.Popen(["/usr/local/bin/vegas-fingerprint"]))
+            lock_grp.add(fp_row)
 
         ui_grp = Adw.PreferencesGroup(title="Interface Mode")
         page.add(ui_grp)

@@ -1,0 +1,23 @@
+[Unit]
+Description=Fingerprint reader
+After=local-fs.target
+
+[Service]
+ExecStart=/usr/local/lib/vegas-fingerprint/venv/bin/python -s /usr/local/lib/vegas-fingerprint/fpd.py
+CPUAffinity=6 7
+Nice=-10
+Restart=on-failure
+RestartSec=3
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/run /var/lib/vegas-fingerprint /home/alarm/.config
+StateDirectory=vegas-fingerprint
+StateDirectoryMode=0700
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

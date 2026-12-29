@@ -1,0 +1,6 @@
+[Unit]
+Description=Start the fingerprint sensor when its viewer is open
+[Path]
+PathExists=/run/user/1000/fp-live/alive
+[Install]
+WantedBy=multi-user.target

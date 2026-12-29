@@ -1,0 +1,293 @@
+#!/usr/bin/python3
+"""Add, try and remove fingerprints. Talks to the phone-fingerprint service."""
+import importlib.machinery
+import importlib.util
+import json
+import socket
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, Gtk
+
+SOCK = "/run/vegas-fingerprint.sock"
+
+
+def lock_module():
+    """The PIN pad of the lock screen program."""
+    loader = importlib.machinery.SourceFileLoader("vegas_lock", "/usr/local/bin/vegas-lock")
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("vegas_lock", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+class Request:
+    """One request; on_msg(dict) is called for every answer and on_end() when the service hangs up."""
+
+    def __init__(self, msg, on_msg, on_end=None):
+        self.on_msg, self.on_end, self.buf, self.watch = on_msg, on_end, b"", 0
+        self.s = socket.socket(socket.AF_UNIX)
+        try:
+            self.s.settimeout(1)
+            self.s.connect(SOCK)
+            self.s.sendall(json.dumps(msg).encode() + b"\n")
+            self.s.setblocking(False)
+            self.watch = GLib.io_add_watch(self.s.fileno(), GLib.PRIORITY_DEFAULT,
+                                           GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.read)
+        except OSError:
+            GLib.idle_add(self.ended)
+
+    def ended(self):
+        self.close()
+        if self.on_end:
+            self.on_end()
+
+    def close(self):
+        if self.watch:
+            GLib.source_remove(self.watch)
+            self.watch = 0
+        self.s.close()
+
+    def read(self, *_a):
+        try:
+            data = self.s.recv(65536)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.watch = 0
+            self.ended()
+            return False
+        self.buf += data
+        *lines, self.buf = self.buf.split(b"\n")
+        for line in lines:
+            self.on_msg(json.loads(line))
+        return self.watch != 0
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="org.vegas.Fingerprint")
+        self.req = None
+        self.fingers = []
+
+    def do_activate(self):
+        if self.props.active_window:
+            return self.props.active_window.present()
+        self.lock = lock_module()
+        self.lock.load_css()
+        self.nav = Adw.NavigationView()
+        self.nav.connect("popped", lambda *_: (self.stop(), self.refresh()))
+        self.toasts = Adw.ToastOverlay(child=self.nav)
+        self.win = Adw.ApplicationWindow(application=self, title="Fingerprint", content=self.toasts)
+        self.win.connect("close-request", lambda *_: self.stop())
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, margin_top=12, margin_bottom=24,
+                           margin_start=14, margin_end=14)
+        self.nav.push(self.page("Fingerprint", Gtk.ScrolledWindow(child=self.box, vexpand=True,
+                                                                  hscrollbar_policy=Gtk.PolicyType.NEVER)))
+        self.win.present()
+        self.refresh()
+
+    def page(self, title, child):
+        view = Adw.ToolbarView(content=child)
+        view.add_top_bar(Adw.HeaderBar(show_end_title_buttons=False))
+        return Adw.NavigationPage(title=title, child=view)
+
+    def stop(self):
+        if self.req:
+            self.req.close()
+            self.req = None
+        return False
+
+    def ask(self, msg, on_msg, on_end=None):
+        self.stop()
+        self.req = Request(msg, on_msg, on_end)
+
+    def toast(self, text):
+        self.toasts.add_toast(Adw.Toast(title=text, timeout=4))
+
+    # list of fingers
+    def refresh(self):
+        self.ask({"cmd": "status"}, self.show, lambda: self.fill(None))
+
+    def show(self, st):
+        self.stop()
+        self.fill(st)
+
+    def fill(self, st):
+        while (c := self.box.get_first_child()) is not None:
+            self.box.remove(c)
+        if st is None:
+            self.box.append(Adw.StatusPage(icon_name="auth-fingerprint-symbolic", title="Not available",
+                                           description="The fingerprint service is not answering."))
+            return
+        self.fingers = st["fingers"]
+        grp = Adw.PreferencesGroup(title="Fingers", description="Your PIN always works too. It is needed after a "
+                                                                 "restart and after 5 wrong touches.")
+        for f in self.fingers:
+            row = Adw.ActionRow(title=GLib.markup_escape_text(f["name"]))
+            row.add_prefix(Gtk.Image(icon_name="auth-fingerprint-symbolic"))
+            if f.get("more"):
+                m = Gtk.Button(label="Teach more", valign=Gtk.Align.CENTER)
+                m.connect("clicked", lambda _b, f=f: self.pin("Enter your PIN",
+                                                             lambda p: self.enroll(f["name"], p, f["id"])))
+                row.add_suffix(m)
+            b = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER, tooltip_text="Remove")
+            b.add_css_class("flat")
+            b.connect("clicked", lambda _b, f=f: self.pin(f"Enter your PIN to remove\n{f['name']}",
+                                                         lambda p: self.delete(f, p)))
+            row.add_suffix(b)
+            grp.add(row)
+        if not self.fingers:
+            grp.add(Adw.ActionRow(title="No finger added yet"))
+        self.box.append(grp)
+        if not st["pin"]:
+            self.box.append(self.button("Set a PIN first", self.set_pin, True))
+            return
+        if len(self.fingers) < 5:
+            self.box.append(self.button("Add a Finger", self.name, True))
+        if self.fingers:
+            self.box.append(self.button("Try It", self.try_it, False))
+
+    def button(self, text, fn, main):
+        b = Gtk.Button(label=text, halign=Gtk.Align.CENTER)
+        b.add_css_class("pill")
+        if main:
+            b.add_css_class("suggested-action")
+        b.connect("clicked", lambda *_: fn())
+        return b
+
+    def set_pin(self):
+        GLib.spawn_command_line_async("/usr/local/bin/vegas-lock --setup")
+        self.win.close()
+
+    def pin(self, prompt, use):
+        pad = self.lock.PinPad(prompt, use, on_cancel=self.nav.pop)
+        self.pad = pad
+        self.nav.push(self.page("PIN", Gtk.ScrolledWindow(child=pad, vexpand=True)))
+
+    def delete(self, f, pin):
+        def got(m):
+            self.stop()
+            if m.get("event") == "error":
+                return self.pad.reset(m["text"])
+            self.toast(f"{f['name']} removed")
+            self.nav.pop()
+        self.ask({"cmd": "delete", "id": f["id"], "pin": pin}, got)
+
+    # adding one
+    def name(self):
+        used = {f["name"] for f in self.fingers}
+        grp = Adw.PreferencesGroup(title="Which finger?")
+        for n in ("Right thumb", "Right index finger", "Right middle finger", "Left thumb", "Left index finger",
+                  "Left middle finger"):
+            if n in used:
+                continue
+            row = Adw.ActionRow(title=n, activatable=True)
+            row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+            row.connect("activated", lambda _r, n=n: self.pin("Enter your PIN", lambda p: self.enroll(n, p)))
+            grp.add(row)
+        self.nav.push(self.page("Add a Finger", Gtk.ScrolledWindow(child=Adw.Clamp(
+            child=grp, margin_top=12, margin_start=14, margin_end=14, margin_bottom=24), vexpand=True)))
+
+    def enroll(self, name, pin, ident=None):
+        started = []
+
+        def got(m):
+            e = m.get("event")
+            if not started:
+                if e == "error":
+                    self.stop()
+                    return self.pad.reset(m["text"])
+                started.append(1)
+                self.pages(name)
+            if e == "error":
+                self.stop()
+                self.title.set_label("That did not work")
+                return self.text.set_label(m["text"])
+            if "percent" in m:
+                self.bar.set_fraction(m["percent"] / 100)
+                self.count.set_label(f"{m['percent']} %")
+            self.text.set_label(m.get("text", ""))
+            if e == "progress":
+                self.icon.set_css_classes(["success"] if m.get("good") else ["warning"])
+                GLib.timeout_add(500, lambda: self.icon.set_css_classes(["dim-label"]))
+            if e == "done":
+                self.stop()
+                self.icon.set_css_classes(["success"])
+                self.title.set_label("Finger learned")
+                self.text.set_label("Next time the phone is locked, touch the power button to unlock.")
+                self.done.set_label("Done")
+
+        def ended():
+            self.req = None
+            if started:
+                self.title.set_label("Stopped")
+                self.text.set_label("Go back and try again.")
+        self.ask({"cmd": "enroll", "pin": pin, "name": name, "id": ident}, got, ended)
+
+    def pages(self, title):
+        self.icon = Gtk.Image(icon_name="auth-fingerprint-symbolic", pixel_size=120, margin_top=24)
+        self.icon.set_css_classes(["dim-label"])
+        self.title = Gtk.Label(label="Touch the power button", wrap=True, justify=Gtk.Justification.CENTER)
+        self.title.add_css_class("title-2")
+        self.text = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        self.bar = Gtk.ProgressBar(margin_top=12)
+        self.count = Gtk.Label(label="0 %")
+        tip = Gtk.Label(label="Hold the phone the way you do when unlocking it. Rest your finger on the button without "
+                              "pressing it in, hold for a second, lift, and touch again. Move a little each time.",
+                        wrap=True, justify=Gtk.Justification.CENTER)
+        tip.add_css_class("dim-label")
+        self.done = Gtk.Button(label="Cancel", halign=Gtk.Align.CENTER, margin_top=12)
+        self.done.add_css_class("pill")
+        self.done.connect("clicked", lambda *_: self.home())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=20, margin_end=20,
+                      margin_bottom=24)
+        for w in (self.icon, self.title, self.text, self.bar, self.count, tip, self.done):
+            box.append(w)
+        page = self.page(title, Gtk.ScrolledWindow(child=box, vexpand=True, hscrollbar_policy=Gtk.PolicyType.NEVER))
+        self.nav.push(page)
+
+    def home(self):
+        self.stop()
+        self.nav.pop_to_page(self.nav.get_navigation_stack().get_item(0))
+
+    # trying it
+    def try_it(self):
+        icon = Gtk.Image(icon_name="auth-fingerprint-symbolic", pixel_size=120, margin_top=24)
+        icon.set_css_classes(["dim-label"])
+        title = Gtk.Label(label="Touch the power button", wrap=True, justify=Gtk.Justification.CENTER)
+        title.add_css_class("title-2")
+        text = Gtk.Label(label="Try other fingers too: they must not be recognized.", wrap=True,
+                         justify=Gtk.Justification.CENTER)
+        tally = Gtk.Label(wrap=True, justify=Gtk.Justification.CENTER)
+        tally.add_css_class("dim-label")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_start=20, margin_end=20)
+        for w in (icon, title, text, tally):
+            box.append(w)
+        self.nav.push(self.page("Try It", box))
+        n = [0, 0]
+
+        def got(m):
+            e = m.get("event")
+            if e == "match":
+                n[0] += 1
+                icon.set_css_classes(["success"])
+                title.set_label(m["name"])
+                text.set_label(f"Recognized in {m['ms'] / 1000:.1f} s, score {m['score']} of 1000")
+            elif e == "nomatch":
+                n[1] += 1
+                icon.set_css_classes(["error"])
+                title.set_label("Not recognized")
+                text.set_label(f"Score {m['score']}, needs 220")
+            else:
+                icon.set_css_classes(["dim-label"])
+                title.set_label("Touch again")
+                text.set_label(m.get("text", ""))
+            tally.set_label(f"{n[0]} recognized, {n[1]} not recognized")
+        self.ask({"cmd": "verify", "test": True}, got, lambda: title.set_label("Stopped. Go back and try again."))
+
+
+App().run()

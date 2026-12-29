@@ -1,0 +1,6 @@
+[Unit]
+Description=Fingerprint sensor pictures for the viewer
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/python3 /usr/local/lib/vegas-fingerprint/livegrab.py
+ExecStopPost=/usr/bin/sleep 1

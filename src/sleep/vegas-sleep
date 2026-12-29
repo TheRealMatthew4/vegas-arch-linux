@@ -103,6 +103,7 @@ while :; do
     sleep 4    # its request is served, and a call or text shows up
     n=0; while [ -e /run/vegas-phone.busy ] && [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done    # picture message
     [ "$(cat /run/vegas-screen/state)" = off ] || break
+    [ ! -e /run/vegas-nosleep ] || break    # someone wants to work over SSH
     no_call || break
     # the timed wake passed while we were up
     [ -z "$wake" ] || [ -n "$(cat /sys/class/rtc/rtc0/wakealarm)" ] || break

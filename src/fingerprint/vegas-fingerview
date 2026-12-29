@@ -1,0 +1,67 @@
+#!/usr/bin/python3
+"""Live view of the fingerprint sensor (pictures come from livegrab.py; nothing is saved)."""
+import os
+import gi
+gi.require_version("Gtk", "4.0"); gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, GLib, Gtk, Graphene
+
+D = "/run/user/1000/fp-live"; W, H = 32, 100
+
+
+class View(Gtk.Widget):
+    def __init__(self):
+        super().__init__(hexpand=True, vexpand=True); self.tex = None
+
+    def do_snapshot(self, s):
+        w, h = self.get_width(), self.get_height(); k = min(w / W, h / H); a, b = W * k, H * k
+        r = Graphene.Rect().init((w - a) / 2, (h - b) / 2, a, b)
+        c = Gdk.RGBA(); c.parse("#26262b"); s.append_color(c, r)
+        if self.tex: s.append_scaled_texture(self.tex, 2, r)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="org.vegas.FingerView"); self.seen = 0; self.n = 0; self.t = 0
+
+    def do_activate(self):
+        self.win = win = Adw.ApplicationWindow(application=self, title="Fingerprint sensor")
+        head = Adw.HeaderBar(); self.info = Gtk.Label(label="Starting the sensor…", wrap=True, justify=Gtk.Justification.CENTER)
+        self.info.add_css_class("title-4"); self.fps = Gtk.Label(label=" "); self.fps.add_css_class("dim-label")
+        self.view = View(); box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, margin_start=12, margin_end=12, margin_bottom=16)
+        for x in (self.info, self.view, self.fps): box.append(x)
+        win.connect("close-request", self.stop)
+        tv = Adw.ToolbarView(); tv.add_top_bar(head); tv.set_content(box); win.set_content(tv); win.present()
+        GLib.timeout_add(30, self.poll); GLib.timeout_add_seconds(1, self.beat); self.beat()
+
+    def stop(self, *a):
+        try: os.remove(D + "/alive")
+        except OSError: pass
+        self.closed = True; return False
+
+    def beat(self):
+        if getattr(self, "closed", False): return False
+        try: os.makedirs(D, mode=0o700, exist_ok=True); open(D + "/alive", "w").close()
+        except OSError: pass
+        self.fps.set_label(f"{self.n} pictures per second" if self.n else " "); self.n = 0
+        return True
+
+    def poll(self):
+        try:
+            m = os.stat(D + "/frame").st_mtime_ns
+            if m == self.seen: return True
+            f = open(D + "/frame", "rb").read()
+        except OSError: return True
+        if len(f) != W * H: return True
+        self.seen = m; self.n += 1
+        s = sorted(f); lo, hi = s[W * H // 50], s[W * H * 49 // 50]; full = sum(1 for v in f if v < 250) / (W * H)
+        if hi - lo < 25 or full < 0.08:
+            self.view.tex = None; self.info.set_label("Rest a finger on the power button.\nDo not press it.")
+        else:
+            t = bytes(min(255, max(0, (v - lo) * 255 // (hi - lo))) for v in range(256)); g = f.translate(t)
+            rgb = bytes(b for v in g for b in (v, v, v))
+            self.view.tex = Gdk.MemoryTexture.new(W, H, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(rgb), W * 3)
+            self.info.set_label("Finger on the sensor: %d %% covered\n " % round(100 * full))
+        self.view.queue_draw(); return True
+
+
+App().run()

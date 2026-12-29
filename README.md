@@ -14,6 +14,10 @@ kept [further down](#earlier-bring-up-on-linux-515-history) as history.
 
 Plug a USB drive into the USB-C port and it shows up in Files, with an eject button. Set up with [`src/usb-host`](src/usb-host); it needs the 7.4 kernel from 2026-12-28 or later, because the one from the day before could crash. Tried with one drive on one phone.
 
+## Fingerprint reader
+
+The sensor in the power button unlocks the lock screen, with the PIN as backup: [`src/fingerprint`](src/fingerprint). You supply FPC's program from the phone's own Android. New: refusing other people's fingers has not been tested with real fingers yet.
+
 ## FM radio
 
 The Radio app plays FM through headphones, the speaker or Bluetooth, with wired headphones as the antenna: [`src/radio`](src/radio).

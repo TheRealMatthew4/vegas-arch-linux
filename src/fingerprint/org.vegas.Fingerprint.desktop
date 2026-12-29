@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=Fingerprint
+Exec=/usr/local/bin/vegas-fingerprint
+Icon=auth-fingerprint-symbolic
+NoDisplay=true

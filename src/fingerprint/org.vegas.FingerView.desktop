@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Fingerprint sensor
+Comment=See the fingerprint sensor live
+Exec=/usr/local/bin/vegas-fingerview
+Icon=auth-fingerprint-symbolic
+Terminal=false
+Categories=Utility;

@@ -15,8 +15,10 @@ import hmac
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -229,6 +231,101 @@ def call_screen():
         return None
 
 
+class Finger:
+    """Asks the fingerprint service (phone-fingerprint) while locked and lit. A fault here only means: use the PIN."""
+    SOCK = "/run/vegas-fingerprint.sock"
+
+    def __init__(self, service):
+        self.service = service
+        self.sock, self.watch, self.buf = None, 0, b""
+        self.retry = 0.0
+        self.off = False                                 # nothing to do until the next lock
+
+    def start(self):
+        if self.sock is not None or self.off or time.monotonic() < self.retry or not has_pin():
+            return
+        self.retry = time.monotonic() + 2
+        s = socket.socket(socket.AF_UNIX)
+        try:
+            s.settimeout(0.5)
+            s.connect(self.SOCK)
+            s.sendall(b'{"cmd": "verify"}\n')
+            s.setblocking(False)
+        except OSError:
+            s.close()
+            return
+        self.sock, self.buf = s, b""
+        self.watch = GLib.io_add_watch(s.fileno(), GLib.PRIORITY_DEFAULT,
+                                       GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.read)
+        self.service.finger_text("Swipe up or touch the power button")
+
+    def stop(self):
+        if self.watch:
+            GLib.source_remove(self.watch)
+            self.watch = 0
+        if self.sock is not None:
+            self.sock.close()
+            self.sock = None
+
+    def read(self, *_a):
+        try:
+            data = self.sock.recv(4096)
+        except BlockingIOError:
+            return GLib.SOURCE_CONTINUE
+        except OSError:
+            data = b""
+        if not data:
+            self.watch = 0
+            self.stop()
+            return GLib.SOURCE_REMOVE
+        self.buf += data
+        *lines, self.buf = self.buf.split(b"\n")
+        for line in lines:
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            event = msg.get("event")
+            if event == "match":
+                self.watch = 0
+                self.stop()
+                self.service.unlock()
+                return GLib.SOURCE_REMOVE
+            if event == "nomatch":
+                self.service.touch()
+                self.service.finger_text("Finger not recognized. Try again")
+            elif event == "again":
+                self.service.touch()
+                self.service.finger_text(str(msg.get("text", "Touch again")))
+            elif event == "pin":
+                self.off = True
+                self.service.finger_text("Swipe up and enter your PIN" + (
+                    " after a restart" if msg.get("why") == "restart" else ""))
+            elif event == "none":
+                self.off = True
+                self.service.finger_text("Swipe up to unlock")
+            if self.off:
+                self.watch = 0
+                self.stop()
+                return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def pin_entered(self, pin):
+        """The right PIN was typed: fingers may unlock again."""
+        self.stop()
+
+        def tell():
+            try:
+                with socket.socket(socket.AF_UNIX) as s:
+                    s.settimeout(10)
+                    s.connect(self.SOCK)
+                    s.sendall(json.dumps({"cmd": "pinok", "pin": pin}).encode() + b"\n")
+                    s.recv(4096)
+            except OSError:
+                pass
+        threading.Thread(target=tell, daemon=True).start()
+
+
 class LockScreen:
     """The content shown on one monitor while locked: clock page, swipe up to the PIN pad."""
 
@@ -244,9 +341,9 @@ class LockScreen:
         for w in (self.clock, self.date, self.battery):
             top.append(w)
         cover.append(top)
-        hint = label("Swipe up to unlock", "hint")
-        hint.set_margin_bottom(36)
-        cover.append(hint)
+        self.hint = label("Swipe up to unlock", "hint")
+        self.hint.set_margin_bottom(36)
+        cover.append(self.hint)
         self.pad = PinPad("Enter PIN", self.submit, on_activity=service.touch)
         page = Gtk.Box(hexpand=True, vexpand=True)
         self.pad.set_hexpand(True)
@@ -295,6 +392,7 @@ class LockScreen:
     def submit(self, pin):
         ok, message = check_pin(pin)
         if ok:
+            self.service.finger.pin_entered(pin)
             self.service.unlock()
         else:
             self.pad.reset(message)
@@ -317,6 +415,7 @@ class Service:
     def __init__(self):
         self.screens = []
         self.lock = None
+        self.finger = Finger(self)
         self.last_touch = time.monotonic()
         self.screen_on = self.read_screen()
         load_css()
@@ -356,6 +455,20 @@ class Service:
             if s.call is not None:
                 s.call.update()
 
+    def finger_text(self, text):
+        for s in self.screens:
+            s.hint.set_label(text)
+
+    def finger_check(self):
+        """Listen for a finger only while the lock screen is lit."""
+        try:
+            if self.lock is not None and self.screen_on:
+                self.finger.start()
+            else:
+                self.finger.stop()
+        except Exception as e:
+            print(f"vegas-lock: fingerprint: {e}", flush=True)
+
     def touch(self):
         self.last_touch = time.monotonic()
 
@@ -376,8 +489,10 @@ class Service:
             self.engage()
         for s in self.screens:
             s.tick()
+        self.finger_check()
 
     def engage(self):
+        self.finger.off = False
         if self.lock is not None:
             for s in self.screens:
                 s.rest()
@@ -403,6 +518,7 @@ class Service:
         LOCKED_FLAG.unlink(missing_ok=True)
 
     def unlock(self):
+        self.finger.stop()
         if self.lock is None:
             return
         self.lock.unlock()
@@ -411,6 +527,7 @@ class Service:
         LOCKED_FLAG.unlink(missing_ok=True)
 
     def tick(self):
+        self.finger_check()
         if self.lock is not None:
             for s in self.screens:
                 s.tick()
