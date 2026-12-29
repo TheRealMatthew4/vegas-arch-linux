@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-28 (Bluetooth headphones)
+- Sound now moves to Bluetooth headphones when they connect, even if another output was chosen before (`phone/etc/pipewire/pipewire-pulse.conf.d`). Radio follows along too.
+
 ## 2026-12-28 (Radio and calls)
 - Fixed: Radio kept playing during a phone call. The phone service now marks calls in `/run/vegas-in-call`, and Radio pauses from the first ring until the call ends.
 - Radio no longer shows close, maximize and minimize buttons; close it from the app switcher.

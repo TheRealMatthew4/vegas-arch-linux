@@ -349,7 +349,7 @@ class Radio(threading.Thread):
         self.jobs = queue.Queue()
         self.state = {"on": False, "busy": "", "freq": 933, "text": "", "name": "", "call": "", "type": "", "rssi": None, "stereo": False, "jack": True,
                       "out": "headphones", "outputs": [], "stations": None, "problem": ""}
-        self.resume, self.next_watch = False, 0
+        self.resume, self.next_watch, self.bluetooth = False, 0, None
         self.pi, self.ps, self.last_ps = None, "", 0
 
     def do(self, *job):
@@ -425,12 +425,23 @@ class Radio(threading.Thread):
 
     def look(self):
         jack = jack_in()
-        self.state.update(jack=jack, outputs=outputs(jack))
+        have = outputs(jack)
+        self.state.update(jack=jack, outputs=have)
+        now = [i for i, _ in have if i.startswith("bluez")]
+        if self.bluetooth is None:                          # just opened: Bluetooth if the phone plays there
+            new = [i for i in now if i == run("pactl", "get-default-sink").strip()]
+        else:                                               # headphones that have just connected
+            new = [i for i in now if i not in self.bluetooth]
+        self.bluetooth = now
+        if new:
+            self.state["out"] = new[0]
 
     def watch(self):
         s = self.state
         before = dict(s)
         self.look()
+        if s["on"] and s["out"] != before["out"] and not os.path.exists(CALL):
+            self.sound.start(s["out"])
         if s["on"] and os.path.exists(CALL):
             self.shut()
             self.resume = True
