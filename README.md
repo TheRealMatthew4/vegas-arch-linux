@@ -22,6 +22,10 @@ The sensor in the power button unlocks the lock screen, with the PIN as backup: 
 
 Hold both volume buttons for 2 seconds to close the app in front, or the one that has locked up the phone: [`src/force-close`](src/force-close).
 
+## Graphics memory
+
+[`src/mesa-heap`](src/mesa-heap) raises a fixed limit in the Mali graphics driver that made very detailed 3D scenes fail and the phone crawl.
+
 ## FM radio
 
 The Radio app plays FM through headphones, the speaker or Bluetooth, with wired headphones as the antenna: [`src/radio`](src/radio).

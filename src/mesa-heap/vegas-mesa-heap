@@ -1,0 +1,154 @@
+#!/usr/bin/python3
+"""Raises the geometry memory limit of Mesa's Panfrost driver from 128 MB to 512 MB (Mali chips without CSF, like the G57).
+
+A scene with a lot of geometry (FurMark) fills the 128 MB on every frame. The chip then reports errors without end, parts
+of the picture are missing and the whole desktop crawls. The memory is only taken when a program really needs it.
+Mesa has no setting for this, so this changes the one number in the installed library:
+
+    dev->tiler_heap = panfrost_bo_create(dev, 128 * 1024 * 1024, PAN_BO_INVISIBLE | PAN_BO_GROWABLE, "Tiler heap");
+
+A library is only changed if exactly one place in it is that call. Everything else is left alone.
+
+usage: vegas-mesa-heap status | system | flatpak | undo
+  system    the phone's own Mesa (/usr/lib); the original is kept in /var/lib/vegas-mesa-heap
+  flatpak   makes changed copies of Flatpak's drivers, as the driver "host"; Flatpak's own files are not touched
+"""
+import glob
+import os
+import shutil
+import struct
+import sys
+
+OLD, NEW = 128, 512                                            # MB
+KEEP = "/var/lib/vegas-mesa-heap"
+FLATPAK = "/var/lib/flatpak"
+DEFAULT = f"{FLATPAK}/runtime/org.freedesktop.Platform.GL.default/aarch64"
+HOST = f"{FLATPAK}/extension/org.freedesktop.Platform.GL.host/aarch64"
+
+
+def mov_x1(mb):
+    return struct.pack("<I", 0xd2a00001 | (mb * 16) << 5)       # movz x1, #mb*16, lsl #16
+
+
+def calls(d, mb):
+    """Offsets of "mov x1, #mb" that belong to panfrost_bo_create(dev, mb, 6, "Tiler heap")."""
+    out, at, want = [], -1, mov_x1(mb)
+    while (at := d.find(want, at + 1)) >= 0:
+        if at % 4 or at < 64:
+            continue
+        near = {o: struct.unpack_from("<I", d, o)[0] for o in range(at - 48, min(at + 48, len(d) - 4), 4)}
+        flags = any(w == 0x528000c2 for w in near.values())      # mov w2, #6
+        text = False
+        for o, w in near.items():
+            if w & 0x9f00001f != 0x90000003:                     # adrp x3, page
+                continue
+            page = (w >> 5 & 0x7ffff) << 2 | w >> 29 & 3
+            page = (o >> 12) + (page - (1 << 21) if page >> 20 else page)
+            for w2 in near.values():
+                if w2 & 0xffc003ff == 0x91000063:                # add x3, x3, #rest
+                    a = (page << 12) + (w2 >> 10 & 0xfff)
+                    text |= d[a:a + 11] == b"Tiler heap\0"
+        if flags and text:
+            out.append(at)
+    return out
+
+
+def state(d):
+    old, new = calls(d, OLD), calls(d, NEW)
+    return "original" if (len(old), len(new)) == (1, 0) else "raised" if (len(old), len(new)) == (0, 1) else "unknown"
+
+
+def raised(d):
+    """The changed library, or None."""
+    if state(d) != "original":
+        return None
+    at = calls(d, OLD)[0]
+    return d[:at] + mov_x1(NEW) + d[at + 4:]
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def put(path, data, like):
+    """Replace path in one step. Programs that run keep the old file."""
+    tmp = path + ".vegas-new"
+    with open(tmp, "wb") as f:
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    shutil.copystat(like, tmp)
+    st = os.stat(like)
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, path)
+
+
+def libraries(where):
+    return [p for p in sorted(glob.glob(where + "/libgallium-*.so")) if not os.path.islink(p)]
+
+
+def system():
+    for path in libraries("/usr/lib"):
+        d = read(path)
+        new = raised(d)
+        if new is None:
+            print(f"{path}: {state(d)}, nothing changed")
+            continue
+        os.makedirs(KEEP, mode=0o755, exist_ok=True)
+        for old in glob.glob(KEEP + "/libgallium-*.so"):
+            os.unlink(old)
+        shutil.copy2(path, f"{KEEP}/{os.path.basename(path)}")
+        put(path, new, path)
+        print(f"{path}: raised to {NEW} MB")
+
+
+def flatpak():
+    seen = set()
+    for active in sorted(glob.glob(DEFAULT + "/*/active")):
+        branch, src = active.split("/")[-2], os.path.realpath(active)
+        libs = {os.path.relpath(p, src + "/files"): read(p) for p in
+                libraries(src + "/files/lib") + libraries(src + "/files/lib/aarch64-linux-gnu")}
+        new = {p: raised(d) for p, d in libs.items()}
+        dest, mark = f"{HOST}/{branch}", os.path.basename(src)
+        seen.add(branch)
+        if os.path.exists(dest + "/.from-" + mark):
+            print(f"Flatpak {branch}: up to date")
+            continue
+        # every branch gets a copy, also one that could not be changed: with the driver "host" only copies are used
+        tmp = f"{HOST}/.new-{branch}"
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(HOST, exist_ok=True)
+        shutil.copytree(src + "/files", tmp, symlinks=True, copy_function=os.link)
+        for p, d in new.items():
+            if d is not None:
+                put(f"{tmp}/{p}", d, f"{src}/files/{p}")
+        open(f"{tmp}/.from-{mark}", "w").close()
+        shutil.rmtree(dest, ignore_errors=True)
+        os.rename(tmp, dest)
+        print(f"Flatpak {branch}: " + (f"raised to {NEW} MB" if any(new.values()) else "copied, limit not found"))
+    for d in glob.glob(HOST + "/*"):
+        if os.path.basename(d) not in seen:
+            shutil.rmtree(d)
+
+
+def undo():
+    for old in glob.glob(KEEP + "/libgallium-*.so"):
+        path = "/usr/lib/" + os.path.basename(old)
+        if os.path.exists(path) and state(read(path)) == "raised":
+            put(path, read(old), old)
+            print(path, "restored")
+        os.unlink(old)
+    print("Flatpak: remove FLATPAK_GL_DRIVERS from /etc/environment and restart; then", HOST, "can go")
+
+
+def status():
+    for path in libraries("/usr/lib") + sorted(glob.glob(HOST + "/*/lib/libgallium-*.so")):
+        print(f"{path}: {state(read(path))}")
+
+
+if __name__ == "__main__":
+    todo = {"status": status, "system": system, "flatpak": flatpak, "undo": undo}.get(" ".join(sys.argv[1:]))
+    if not todo:
+        sys.exit(__doc__)
+    todo()

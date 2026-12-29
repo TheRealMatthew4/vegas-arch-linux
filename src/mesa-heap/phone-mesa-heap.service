@@ -1,0 +1,8 @@
+[Unit]
+Description=Raise the geometry memory limit in Flatpak's graphics drivers
+ConditionPathIsDirectory=/var/lib/flatpak/runtime/org.freedesktop.Platform.GL.default
+
+[Service]
+Type=oneshot
+Nice=10
+ExecStart=/usr/local/sbin/vegas-mesa-heap flatpak

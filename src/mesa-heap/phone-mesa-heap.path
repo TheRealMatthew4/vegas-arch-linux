@@ -1,0 +1,8 @@
+[Unit]
+Description=Watch for updates of Flatpak's graphics drivers
+
+[Path]
+PathChanged=/var/lib/flatpak/.changed
+
+[Install]
+WantedBy=multi-user.target

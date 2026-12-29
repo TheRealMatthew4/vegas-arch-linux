@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Path
+Target = usr/lib/libgallium-*.so
+
+[Action]
+Description = Raising the geometry memory limit of the Mali graphics driver...
+When = PostTransaction
+Exec = /usr/local/sbin/vegas-mesa-heap system

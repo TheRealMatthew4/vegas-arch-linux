@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-29 (graphics memory)
+- **Fixed: programs with very detailed 3D scenes failed on every frame** and slowed the whole phone to a crawl. Mesa's driver for this Mali chip allows 128 MB for geometry; `src/mesa-heap` raises it to 512 MB, for the phone's own programs and Flatpak apps, and does so again after updates. FurMark's normal OpenGL test now draws completely (4 to 8 fps); its "knot" test still fails. Ordinary apps use no more memory than before.
+
 ## 2026-12-29 (closing a stuck app)
 - **Hold both volume buttons for 2 seconds to close an app** (`src/force-close`), even when it has locked up the screen. It closes the app that hogs the graphics chip, or else the app in front. Closing with the real buttons works; a real lock-up has not been tried yet.
 
