@@ -1,5 +1,10 @@
 # Change log
 
+## 2026-12-29 (calls through ModemManager)
+- **Calls now work in both directions through the optional ModemManager setup**, so standard phone apps can be used. Tried with [DroidDialer](https://github.com/TheRealMatthew4/DroidDialer): four outgoing calls and three incoming ones, one of them ringing for 15 seconds.
+- What was wrong: ModemManager did not know this modem's label for 4G calls and ignored them, stumbled over messages of the modem while dialling, ended a ringing call after 10 seconds, and did not notice the other side hanging up.
+- The setup is still off by default, and the phone's own Phone app does not need it.
+
 ## 2026-12-29 (one sound button in calls)
 - **One button now chooses where a call is heard**, in the Phone app and on the lock screen: earpiece, speaker, Bluetooth and, when plugged in, wired headphones. It shows the place in use. Before, there was no clear way back to the earpiece.
 - **Calls over Bluetooth headphones work**: confirmed in a real call, with the earlier Bluetooth button. The new button is tested without a phone call only.

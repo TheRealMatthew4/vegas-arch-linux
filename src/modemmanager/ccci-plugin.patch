@@ -546,10 +546,10 @@ index 0000000..2a62f8a
 +#endif
 diff --git a/src/plugins/ccci/mm-broadband-modem-ccci.c b/src/plugins/ccci/mm-broadband-modem-ccci.c
 new file mode 100644
-index 0000000..9517a15
+index 0000000..fd2bf85
 --- /dev/null
 +++ b/src/plugins/ccci/mm-broadband-modem-ccci.c
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,472 @@
 +/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
@@ -561,23 +561,35 @@ index 0000000..9517a15
 +#include <stdio.h>
 +
 +#include "ModemManager.h"
++#include "mm-base-call.h"
 +#include "mm-base-modem-at.h"
 +#include "mm-bearer-ccci.h"
 +#include "mm-broadband-modem-ccci.h"
++#include "mm-call-list.h"
 +#include "mm-errors-types.h"
 +#include "mm-iface-modem.h"
++#include "mm-iface-modem-3gpp.h"
++#include "mm-iface-modem-voice.h"
 +#include "mm-log-object.h"
++#include "mm-modem-helpers.h"
 +
 +struct _MMBroadbandModemCcci {
 +    MMBroadbandModem parent;
++    guint            check_id;      /* timer that reads the list of calls */
++    gboolean         check_ongoing;
++    guint            empty_lists;
++    gint64           dialled_at;
 +};
 +
 +static void iface_modem_init (MMIfaceModemInterface *iface);
++static void iface_modem_voice_init (MMIfaceModemVoiceInterface *iface);
 +
 +static MMIfaceModemInterface *iface_modem_parent;
++static MMBroadbandModemClass *modem_parent;
 +
 +G_DEFINE_TYPE_EXTENDED (MMBroadbandModemCcci, mm_broadband_modem_ccci, MM_TYPE_BROADBAND_MODEM, 0,
-+                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init))
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init)
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM_VOICE, iface_modem_voice_init))
 +
 +/*****************************************************************************/
 +/* 5G is missing from the standard answers about what the modem can do */
@@ -738,9 +750,248 @@ index 0000000..9517a15
 +                         NULL);
 +}
 +
++/*****************************************************************************/
++/* Messages the modem sends by itself. Any that are not taken out can end up in the reply to a command: a call
++ * that had started was then reported as failed. */
++
++static void
++registration_changed (MMPortSerialAt *port, GMatchInfo *match, MMBroadbandModemCcci *self)
++{
++    g_autofree gchar            *which = g_match_info_fetch (match, 1);
++    MMModem3gppRegistrationState state;
++    guint                        stat = 0;
++
++    if (!mm_get_uint_from_match_info (match, 2, &stat) || stat > MM_MODEM_3GPP_REGISTRATION_STATE_ROAMING_CSFB_NOT_PREFERRED)
++        return;
++    state = (MMModem3gppRegistrationState) stat;
++    if (g_str_equal (which, "CEREG"))
++        mm_iface_modem_3gpp_update_eps_registration_state (MM_IFACE_MODEM_3GPP (self), state, FALSE);
++    else if (g_str_equal (which, "CGREG"))
++        mm_iface_modem_3gpp_update_ps_registration_state (MM_IFACE_MODEM_3GPP (self), state, FALSE);
++    else
++        mm_iface_modem_3gpp_update_cs_registration_state (MM_IFACE_MODEM_3GPP (self), state, FALSE);
++    /* 10 to 13 are all 4G or 5G on a 4G or 5G core; 13 is 4G with a 5G carrier added */
++    mm_iface_modem_3gpp_update_access_technologies (MM_IFACE_MODEM_3GPP (self), MM_MODEM_ACCESS_TECHNOLOGY_LTE);
++}
++
++static void
++setup_ports (MMBroadbandModem *self)
++{
++    MMPortSerialAt   *ports[2];
++    g_autoptr(GRegex) registration = NULL;
++    g_autoptr(GRegex) vendor = NULL;
++    guint             i;
++
++    modem_parent->setup_ports (self);
++
++    /* the generic handler only knows access technologies of one digit; this one reports 13 */
++    registration = g_regex_new ("\\r\\n\\+(CREG|CGREG|CEREG):\\s*([0-9]+),\"[^\"\\r\\n]*\",\"[^\"\\r\\n]*\",1[0-9][^\\r\\n]*\\r\\n",
++                                G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
++    /* MediaTek's own notices all start with E. ERAT is a command used here, so its reply must stay. */
++    vendor = g_regex_new ("\\r\\n\\+E(?!RAT)[A-Z0-9]+:[^\\r\\n]*\\r\\n", G_REGEX_RAW | G_REGEX_OPTIMIZE, 0, NULL);
++
++    ports[0] = mm_base_modem_peek_port_primary (MM_BASE_MODEM (self));
++    ports[1] = mm_base_modem_peek_port_secondary (MM_BASE_MODEM (self));
++    for (i = 0; i < G_N_ELEMENTS (ports); i++) {
++        if (!ports[i])
++            continue;
++        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], registration,
++                                                       (MMPortSerialAtUnsolicitedMsgFn) registration_changed, self, NULL);
++        mm_port_serial_at_add_unsolicited_msg_handler (ports[i], vendor, NULL, NULL, NULL);
++    }
++}
++
++/*****************************************************************************/
++/* Load the list of calls (Voice interface) */
++
++typedef struct {
++    gint going_on;
++    gint not_started;
++    gint not_listed;
++} CallCount;
++
++static void
++count_call (MMBaseCall *call, gpointer user_data)
++{
++    CallCount   *count = user_data;
++    MMCallState  state = mm_base_call_get_state (call);
++
++    if (state == MM_CALL_STATE_UNKNOWN)
++        count->not_started++;
++    else if (state != MM_CALL_STATE_TERMINATED)
++        count->going_on++;
++    /* a call gets its index from the list, so without one it has not been in there yet */
++    if (state == MM_CALL_STATE_DIALING && !mm_base_call_get_index (call))
++        count->not_listed++;
++}
++
++/* Returns how many calls are going on, or -1 while one is only prepared: the modem does not know that one yet */
++static gint
++known_calls (MMBroadbandModemCcci *self)
++{
++    g_autoptr(MMCallList) known = NULL;
++    CallCount             count = { 0, 0, 0 };
++
++    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &known, NULL);
++    if (!known)
++        return -1;
++    mm_call_list_foreach (known, (MMCallListForeachFunc) count_call, &count);
++    return count.not_started ? -1 : count.going_on;
++}
++
++/* The modem needs a few seconds to list a call that was just dialled. Until then an empty list says nothing. */
++#define LISTED_AFTER_SECS 10
++
++static gboolean
++waiting_for_listing (MMBroadbandModemCcci *self)
++{
++    g_autoptr(MMCallList) known = NULL;
++    CallCount             count = { 0, 0, 0 };
++
++    g_object_get (self, MM_IFACE_MODEM_VOICE_CALL_LIST, &known, NULL);
++    if (known)
++        mm_call_list_foreach (known, (MMCallListForeachFunc) count_call, &count);
++    if (!count.not_listed) {
++        self->dialled_at = 0;
++        return FALSE;
++    }
++    if (!self->dialled_at)
++        self->dialled_at = g_get_monotonic_time ();
++    return g_get_monotonic_time () - self->dialled_at < LISTED_AFTER_SECS * G_USEC_PER_SEC;
++}
++
++static gboolean
++load_call_list_finish (MMIfaceModemVoice *self, GAsyncResult *res, GList **calls, GError **error)
++{
++    GError *inner_error = NULL;
++    GList  *list = g_task_propagate_pointer (G_TASK (res), &inner_error);
++
++    if (inner_error) {
++        g_propagate_error (error, inner_error);
++        return FALSE;
++    }
++    *calls = list;
++    return TRUE;
++}
++
++static void
++clcc_ready (MMBaseModem *self, GAsyncResult *res, GTask *task)
++{
++    g_autoptr(GRegex)  mode = NULL;
++    g_autoptr(GRegex)  plus = NULL;
++    g_autofree gchar  *voice = NULL;
++    g_autofree gchar  *plain = NULL;
++    const gchar       *response;
++    GError            *error = NULL;
++    GList             *calls = NULL;
++
++    response = mm_base_modem_at_command_finish (self, res, &error);
++    if (response) {
++        /* calls over 4G and 5G have the modes 20 and up here, which the standard does not know: they are voice */
++        mode = g_regex_new ("(\\+CLCC:\\s*\\d+,\\d+,\\d+),2\\d,", 0, 0, NULL);
++        /* and an international number can come with two plus signs */
++        plus = g_regex_new ("\"\\+\\+", 0, 0, NULL);
++        voice = g_regex_replace (mode, response, -1, 0, "\\1,0,", 0, &error);
++        if (voice)
++            plain = g_regex_replace_literal (plus, voice, -1, 0, "\"+", 0, &error);
++    }
++    if (!plain || !mm_3gpp_parse_clcc_response (plain, self, &calls, &error))
++        g_task_return_error (task, error);
++    else if (!calls && waiting_for_listing (MM_BROADBAND_MODEM_CCCI (self)))
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_RETRY, "the call just dialled is not listed yet");
++    else
++        g_task_return_pointer (task, calls, (GDestroyNotify) mm_3gpp_call_info_list_free);
++    g_object_unref (task);
++}
++
++static void
++load_call_list (MMIfaceModemVoice *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    mm_base_modem_at_command (MM_BASE_MODEM (self), "+CLCC", 5, FALSE, (GAsyncReadyCallback) clcc_ready,
++                              g_task_new (self, NULL, callback, user_data));
++}
++
++/* The list of calls is always read here, so a call needs no time limit on its ringing (the default ends it
++ * after ten seconds), and every change of its state is seen. */
++static MMBaseCall *
++create_call (MMIfaceModemVoice *self, MMCallDirection direction, const gchar *number)
++{
++    return mm_base_call_new (MM_BASE_MODEM (self), direction, number, TRUE, TRUE, TRUE);
++}
++
++static void
++iface_modem_voice_init (MMIfaceModemVoiceInterface *iface)
++{
++    iface->create_call = create_call;
++    iface->load_call_list = load_call_list;
++    iface->load_call_list_finish = load_call_list_finish;
++}
++
++/*****************************************************************************/
++/* This modem does not announce the changes of a call on the command channel, so the list of calls is read every
++ * two seconds: for calls coming in, being answered, and ending on the other side. */
++
++#define CALL_CHECK_SECS 2
++
++/* Calls made by another program that shares the modem are not ours to report */
++static gboolean
++any_coming_in (GList *calls)
++{
++    for (; calls; calls = calls->next) {
++        MMCallInfo *info = calls->data;
++
++        if (info->direction == MM_CALL_DIRECTION_INCOMING &&
++            (info->state == MM_CALL_STATE_RINGING_IN || info->state == MM_CALL_STATE_WAITING))
++            return TRUE;
++    }
++    return FALSE;
++}
++
++static void
++call_check_ready (MMIfaceModemVoice *iface, GAsyncResult *res)
++{
++    MMBroadbandModemCcci *self = MM_BROADBAND_MODEM_CCCI (iface);
++    GList                *calls = NULL;
++    gint                  known = known_calls (self);
++
++    self->check_ongoing = FALSE;
++    if (known >= 0 && MM_IFACE_MODEM_VOICE_GET_IFACE (self)->load_call_list_finish (iface, res, &calls, NULL)) {
++        /* one empty list can be a slip of the modem; two in a row mean that the call is over */
++        self->empty_lists = calls || !known ? 0 : self->empty_lists + 1;
++        if (known ? (calls || self->empty_lists >= 2) : any_coming_in (calls))
++            mm_iface_modem_voice_report_all_calls (iface, calls);
++        mm_3gpp_call_info_list_free (calls);
++    }
++    g_object_unref (self);
++}
++
++static gboolean
++call_check (MMBroadbandModemCcci *self)
++{
++    MMModemState state = MM_MODEM_STATE_UNKNOWN;
++
++    g_object_get (self, MM_IFACE_MODEM_STATE, &state, NULL);
++    if (self->check_ongoing || state < MM_MODEM_STATE_REGISTERED || known_calls (self) < 0)
++        return G_SOURCE_CONTINUE;
++    self->check_ongoing = TRUE;
++    MM_IFACE_MODEM_VOICE_GET_IFACE (self)->load_call_list (MM_IFACE_MODEM_VOICE (g_object_ref (self)),
++                                                           (GAsyncReadyCallback) call_check_ready, NULL);
++    return G_SOURCE_CONTINUE;
++}
++
++static void
++dispose (GObject *object)
++{
++    MMBroadbandModemCcci *self = MM_BROADBAND_MODEM_CCCI (object);
++
++    g_clear_handle_id (&self->check_id, g_source_remove);
++    G_OBJECT_CLASS (mm_broadband_modem_ccci_parent_class)->dispose (object);
++}
++
 +static void
 +mm_broadband_modem_ccci_init (MMBroadbandModemCcci *self)
 +{
++    self->check_id = g_timeout_add_seconds (CALL_CHECK_SECS, (GSourceFunc) call_check, self);
 +}
 +
 +static void
@@ -767,6 +1018,9 @@ index 0000000..9517a15
 +static void
 +mm_broadband_modem_ccci_class_init (MMBroadbandModemCcciClass *klass)
 +{
++    modem_parent = MM_BROADBAND_MODEM_CLASS (g_type_class_peek_parent (klass));
++    MM_BROADBAND_MODEM_CLASS (klass)->setup_ports = setup_ports;
++    G_OBJECT_CLASS (klass)->dispose = dispose;
 +}
 diff --git a/src/plugins/ccci/mm-broadband-modem-ccci.h b/src/plugins/ccci/mm-broadband-modem-ccci.h
 new file mode 100644
