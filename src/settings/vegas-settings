@@ -155,6 +155,10 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         esim_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
         esim_row.connect("activated", lambda *_: self.open_esim())
         cell_grp.add(esim_row)
+        alert_row = Adw.ActionRow(title="Emergency alerts", subtitle="Severe weather, AMBER alerts and more", activatable=True)
+        alert_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+        alert_row.connect("activated", lambda *_: self.open_alerts())
+        cell_grp.add(alert_row)
         self.refresh_cell_status()
         GLib.timeout_add_seconds(2, self.refresh_cell_status)
 
@@ -195,6 +199,56 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             _sys.path.append("/usr/local/lib/vegas-esim")
         from vegas_esim_ui import EsimDialog
         EsimDialog().present(self)
+
+    def open_alerts(self):
+        """Which emergency alerts to show and how, and the ones received so far."""
+        got = {}
+        try:
+            s, f = self.phone_socket()
+            for _ in range(2):                  # its state, then the shared settings
+                got = json.loads(f.readline())
+            s.close()
+        except (OSError, ValueError):
+            pass
+        if "alert_how" not in got:
+            self.toast("The phone service is not running")
+            return
+        dialog = Adw.PreferencesDialog(title="Emergency alerts", search_enabled=False)
+        page = Adw.PreferencesPage()
+        dialog.add(page)
+        grp = Adw.PreferencesGroup(description="Sent by the authorities to every phone in an area. The tone is loud. "
+                                               "When the phone is muted, only national alerts still sound.")
+        page.add(grp)
+        ways = ["sound", "silent", "off"]
+        for key, title, sub in (("national", "National", "Nationwide emergencies. Very rare."),
+                                ("extreme", "Extreme threats", "Danger to life right now"),
+                                ("severe", "Severe threats", "Less urgent, but still dangerous"),
+                                ("amber", "AMBER alerts", "Missing children"),
+                                ("safety", "Public safety messages", "Advice such as where to find shelter"),
+                                ("test", "Tests", "Practice alerts from the authorities")):
+            row = Adw.ComboRow(title=title, subtitle=sub, model=Gtk.StringList.new(["With sound", "Silent", "Off"]))
+            how = got["alert_how"].get(key)
+            row.set_selected(ways.index(how) if how in ways else 0)
+            row.connect("notify::selected", lambda w, _p, k=key: self.phone_send(
+                {"cmd": "alert_how", "kind": k, "how": ways[w.get_selected()]}))
+            grp.add(row)
+        more = Adw.PreferencesGroup()
+        page.add(more)
+        ex = Adw.ActionRow(title="Show an example", subtitle="Makes no sound", activatable=True)
+        ex.connect("activated", lambda *_: self.phone_send({"cmd": "alert_example"}))
+        more.add(ex)
+        past = Adw.PreferencesGroup(title="Received")
+        page.add(past)
+        for a in reversed(got.get("alerts", [])[-20:]):
+            row = Adw.ExpanderRow(title=GLib.markup_escape_text(a["title"]),
+                                  subtitle=time.strftime("%B %-d, %-I:%M %p", time.localtime(a["time"])))
+            text = Gtk.Label(label=a["text"], wrap=True, xalign=0, selectable=True, margin_top=12, margin_bottom=12,
+                             margin_start=14, margin_end=14)
+            row.add_row(text)
+            past.add(row)
+        if not got.get("alerts"):
+            past.add(Adw.ActionRow(title="None yet"))
+        dialog.present(self)
 
     # The phone service (vegas-phoned) runs the modem; these rows only ask it.
     def phone_socket(self):

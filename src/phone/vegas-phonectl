@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""vegas-phonectl data-toggle | data-is-on | airplane-toggle | airplane-is-on: Quick Settings buttons."""
+"""vegas-phonectl data-toggle | data-is-on | airplane-toggle | airplane-is-on: Quick Settings buttons. alert-example: show a pretend alert."""
 import json, os, socket, sys
 
 try:
@@ -16,6 +16,9 @@ if sys.argv[1:] == ["airplane-is-on"]:
 if sys.argv[1:] == ["airplane-toggle"]:
     want = os.environ.get("SWAYNC_TOGGLE_STATE", "false" if state.get("airplane") else "true") == "true"
     s.sendall((json.dumps({"cmd": "airplane", "on": want}) + "\n").encode())
+    sys.exit(0)
+if sys.argv[1:] == ["alert-example"]:                 # what an emergency alert looks like, without a sound
+    s.sendall(b'{"cmd": "alert_example"}\n')
     sys.exit(0)
 on = state.get("data") != "off" and state.get("radio") == "on"
 if sys.argv[1:] == ["data-is-on"]:

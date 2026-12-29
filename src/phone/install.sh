@@ -16,7 +16,7 @@ install -m 755 vegas-phone-bar /usr/local/bin/
 python3 -I bar.py
 install -m 755 vegas-phonectl /usr/local/bin/
 python3 -I qs.py
-install -m 644 mms.py modemat.py /usr/local/lib/vegas-phone/
+install -m 644 mms.py modemat.py cbs.py alertview.py /usr/local/lib/vegas-phone/
 # only used with the standard modem setup (vegas-modem-setup standard)
 install -D -m 644 modemmanager.conf /etc/systemd/system/ModemManager.service.d/vegas.conf
 install -D -m 644 sysusers.conf /etc/sysusers.d/vegas-radio.conf
@@ -27,7 +27,7 @@ install -d /usr/local/share/vegas-messages/icons
 install -m 644 icons/*.svg /usr/local/share/vegas-messages/icons/
 # text call: the engine and models are fetched separately by textcall-setup.sh, run on a PC
 install -D -m 644 textcall-engine.py /usr/local/lib/vegas-textcall/engine.py
-install -m 755 vegas-dialer vegas-messages /usr/local/bin/
+install -m 755 vegas-dialer vegas-messages vegas-alert /usr/local/bin/
 install -m 644 org.vegas.Phone.desktop org.vegas.Messages.desktop /usr/share/applications/
 install -m 644 phone-calls.service /etc/systemd/system/
 python3 - <<'PY'

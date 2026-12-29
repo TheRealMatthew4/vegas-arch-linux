@@ -360,6 +360,16 @@ class LockScreen:
                 self.window.get_child().add_overlay(self.call)
             except Exception as e:
                 print(f"vegas-lock: no call screen: {e}", flush=True)
+        self.alert = None
+        if service.calls is not None:
+            try:
+                import alertview
+                alertview.load_css()
+                self.alert = alertview.AlertView(lambda i: (service.touch(), service.calls.send(cmd="alert_ok", id=i)))
+                self.window.get_child().add_overlay(self.alert)
+                self.alert.update(service.calls.state.get("alert"))
+            except Exception as e:
+                print(f"vegas-lock: no emergency alerts: {e}", flush=True)
         self.power = power_menu(service.touch)
         if self.power is not None:
             self.window.get_child().add_overlay(self.power)
@@ -419,7 +429,7 @@ class Service:
         self.last_touch = time.monotonic()
         self.screen_on = self.read_screen()
         load_css()
-        self.calls, self.lockcall = None, call_screen()
+        self.calls, self.lockcall, self.alerted = None, call_screen(), None
         if self.lockcall is not None:
             try:
                 self.calls = self.lockcall.Feed(self.call_changed)
@@ -451,7 +461,13 @@ class Service:
     def call_changed(self):
         if self.calls is not None and self.calls.state.get("call") == "ringing":
             self.touch()
+        alert = self.calls.state.get("alert") if self.calls is not None else None
+        if alert and alert["id"] != self.alerted:
+            self.touch()                                         # light for the usual time, from now
+        self.alerted = alert["id"] if alert else None
         for s in self.screens:
+            if s.alert is not None:
+                s.alert.update(alert)
             if s.call is not None:
                 s.call.update()
 

@@ -3,6 +3,7 @@
 
 Commands: on, off, dial {number}, answer, hangup, mute {on}, speaker {on}, bluetooth {on}, volume {step}, dtmf {key},
 sms {number, text},
+alert_ok {id}, alert_how {kind, how}, alert_example (emergency alerts),
 contact_save {id?, name, number}, contact_delete {id},
 voicemail, read {number}, seen_calls, data {on}, network {mode}, airplane {on},
 hold, swap, merge, answer_end, reject (a waiting call), hangup,
@@ -10,6 +11,7 @@ dial {number, text} (text: a text call once they answer), textcall {on} (answer 
 """
 import array, base64, calendar, glob, grp, json, math, mmap, os, queue, re, select, socket, struct, subprocess, sys, threading, time, wave
 sys.path.insert(0, "/usr/local/lib/vegas-phone")
+import cbs
 import mms
 import modemat
 
@@ -53,7 +55,9 @@ class AT:
         with self.lock:
             self.cmd("AT+CMGF=0")
             os.write(self.fd, ("AT+CMGS=%d\r" % length).encode())
-            if "> " not in self.until(rb"> |ERROR", 10):
+            asked = self.until(rb"> |ERROR", 10)
+            self.watch(asked)
+            if "> " not in asked:
                 os.write(self.fd, b"\x1b")
                 return None
             os.write(self.fd, pdu.encode() + b"\x1a")
@@ -656,6 +660,96 @@ class Ringer:
             self.stop.wait(2.0)
         if play:
             play.terminate(); play.wait()
+
+ALERT = "/run/vegas-alert.wav"
+ALERT_BEAT = [(2, .5), (1, .5), (1, .5)] * 2          # seconds of sound, then of pause
+
+def make_alert_tone():
+    """The two-tone attention signal of wireless emergency alerts. Only ever played for a real alert."""
+    out = array.array("h")
+    for on, pause in ALERT_BEAT:
+        n = int(48000 * on)
+        for i in range(n):
+            env = min(1.0, i / 240, (n - i) / 240)
+            v = int(14000 * env * (math.sin(2 * math.pi * 853 * i / 48000) + math.sin(2 * math.pi * 960 * i / 48000)))
+            out.extend((v, v))
+        out.extend([0] * (2 * int(48000 * pause)))
+    with wave.open(ALERT, "wb") as w:
+        w.setnchannels(2); w.setsampwidth(2); w.setframerate(48000); w.writeframes(out.tobytes())
+    os.chmod(ALERT, 0o644)
+
+class AlertCall:
+    """Gets attention for one alert: screen, window, vibration and, if wanted, the loud tone."""
+    def __init__(self, phone):
+        self.phone, self.stop, self.thread = phone, threading.Event(), None
+
+    def start(self, alert):
+        self.end()
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.run, args=(alert, self.stop), daemon=True)
+        self.thread.start()
+
+    def end(self):
+        if self.thread and self.thread is not threading.current_thread():
+            self.stop.set()
+            self.thread.join(5)
+        self.thread = None
+
+    def show(self):
+        try:
+            with open("/run/vegas-screen/ctl", "w") as f:
+                f.write("on\n")
+        except OSError as e:
+            log("alert: screen", e)
+        wl = sorted(n for n in os.listdir("/run/user/1000") if re.fullmatch(r"wayland-\d+", n))
+        if wl:
+            as_user("systemd-run", "--user", "--collect", "-q", "--unit=vegas-alert",
+                    "--setenv=WAYLAND_DISPLAY=" + wl[0], "--setenv=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so",
+                    "/usr/local/bin/vegas-alert", check=False, capture_output=True)       # fails if it is open already
+
+    def volume(self, alert):
+        """(volume, muted, may be raised). Headphones are never made louder: that could hurt."""
+        r = as_user("wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@", check=False, capture_output=True, text=True).stdout
+        m = re.search(r"Volume: ([\d.]+)", r)
+        node = as_user("wpctl", "inspect", "@DEFAULT_AUDIO_SINK@", check=False, capture_output=True, text=True).stdout
+        return (float(m[1]) if m else None, "MUTED" in r,
+                "bluez" not in node and "usb" not in node.lower() and not self.phone.audio.jack("Headphones Jack"))
+
+    def run(self, alert, stop):
+        try:
+            self.show()
+        except OSError as e:
+            log("alert:", e)
+        if alert.get("example"):
+            return
+        play, before = None, None
+        try:
+            if alert["how"] == "sound" and self.phone.state["call"] == "idle":
+                level, quiet, raisable = self.volume(alert)
+                if quiet and alert["kind"] != "national":
+                    log("alert: the phone is muted, so no tone")
+                else:
+                    if raisable and level is not None:
+                        before = level, quiet
+                        as_user("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "%.2f" % max(level, .9), check=False)
+                        as_user("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "0", check=False)
+                    play = subprocess.Popen(["runuser", "-u", "alarm", "--", "env"] + USER_ENV +
+                                            ["timeout", "20", "pw-play", ALERT])
+            for on, pause in ALERT_BEAT:
+                began = time.monotonic()
+                buzz(int(on * 1000))
+                if stop.wait(max(0, on + pause - (time.monotonic() - began))):
+                    break
+            if play and not stop.is_set():
+                play.wait(20)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log("alert:", e)
+        finally:
+            if play and play.poll() is None:
+                play.terminate(); play.wait()
+            if before:
+                as_user("wpctl", "set-volume", "@DEFAULT_AUDIO_SINK@", "%.2f" % before[0], check=False)
+                as_user("wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if before[1] else "0", check=False)
 
 STORE = "/var/lib/vegas-phone/messages.json"
 
@@ -1510,6 +1604,13 @@ class Phone:
         self.textcall = TextCall(self)
         self.ringer = Ringer()
         make_ring()
+        make_alert_tone()
+        self.alerts = cbs.Alerts()
+        self.alert_call = AlertCall(self)
+        self.alert_lock = threading.RLock()
+        self.showing = []                  # alerts not yet closed with OK, the newest first
+        self.awake_until = 0
+        self.heard, self.broadcast = "", []
         self.sms = Messages()
         self.history = History()
         self.contacts = Contacts()
@@ -1521,7 +1622,7 @@ class Phone:
                       "unread": 0, "missed": 0, "data": "off", "bars": 0, "carrier": "", "net": "",
                       "airplane": bool(settings().get("airplane")), "voicemail": int(settings().get("voicemail", 0)),
                       "waiting": "", "waiting_name": "", "held": "", "held_name": "", "conference": False,
-                      "textcall": False, "textpending": False}
+                      "textcall": False, "textpending": False, "alert": None}
         self.busy = threading.Lock()
         self.holding = False
         self.rsrp5 = None                  # 5G signal in dBm, None while on 4G
@@ -1540,9 +1641,12 @@ class Phone:
             changed, self.state = self.state["radio"] != new["radio"], new
             if changed:
                 self.top_bar()
-            self.hold_awake(new["call"] != "idle")
+            self.keep_awake()
             mark_call(new["call"] != "idle")
             self.send_all(new)
+
+    def keep_awake(self):
+        self.hold_awake(self.state["call"] != "idle" or time.monotonic() < self.awake_until)
 
     def counts(self):
         return {"unread": sum(1 for m in self.sms.all if m["in"] and m.get("read") is False),
@@ -1622,6 +1726,55 @@ class Phone:
         """Delivery reports arrive on their own: "+CDS: <length>" and then the PDU."""
         for pdu in re.findall(r"\+CDS:\s*\d+\s*\n([0-9A-Fa-f]+)", text):
             self.reports.append(pdu)
+        # An emergency alert: "+CBM: <length>" and then the message. It can be long, so it may come in pieces.
+        self.heard += text
+        while (m := re.search(r"\+CBM:\s*\d+\s*\n([0-9A-Fa-f]+)\r?\n", self.heard)):
+            self.broadcast.append(m[1])
+            self.heard = self.heard[m.end():]
+        self.heard = self.heard[-6000:]
+
+    def alarms(self):
+        """Emergency alerts that came in."""
+        while self.broadcast:
+            pdu = self.broadcast.pop(0)
+            try:
+                a = self.alerts.take(pdu, settings().get("alerts", {}))
+            except (IndexError, ValueError, OSError) as e:
+                log("could not read an alert:", e, pdu[:40])
+                continue
+            log("alert: channel", cbs.channel(pdu), "shown" if a else "not shown (repeat, switched off or no alert)")
+            if a:
+                self.alarm(a)
+
+    def alarm(self, a):
+        with self.alert_lock:
+            self.showing = [a] + [x for x in self.showing if not x.get("example")]
+            self.awake_until = time.monotonic() + 120
+            self.push(alert=a)
+            self.alert_call.start(a)
+        later = threading.Timer(121, self.keep_awake)
+        later.daemon = True
+        later.start()
+        self.send_shared()
+
+    def alert_ok(self, ident):
+        with self.alert_lock:
+            self.alert_call.end()
+            self.showing = [x for x in self.showing if x["id"] != ident]
+            if not self.showing:
+                self.awake_until = 0
+            self.push(alert=self.showing[0] if self.showing else None)
+
+    def alert_example(self):
+        """Shows what an alert looks like. Never makes a sound, is marked as an example and is not kept."""
+        if any(not x.get("example") for x in self.showing):
+            return
+        pdu = cbs.encode(4373, 1, "TORNADO WARNING in this area until 4:15 PM. Take shelter now in a basement or an "
+                                  "inside room on the lowest floor. Check local news. This text is only an example.")
+        m = cbs.decode(pdu)
+        self.alarm({"id": -int(time.time()), "channel": 0, "serial": 0, "kind": "severe", "example": True,
+                    "title": cbs.KINDS[cbs.kind(m["channel"])[0]], "text": m["text"], "time": int(time.time()),
+                    "how": "silent"})
 
     def delivery(self):
         while self.reports:
@@ -1742,7 +1895,8 @@ class Phone:
             self.minute = -1
 
     def shared(self):
-        return {"prefs": prefs(), "threads": threads(), "own": self.own}
+        return {"prefs": prefs(), "threads": threads(), "own": self.own, "alerts": self.alerts.all,
+                "alert_how": dict(cbs.DEFAULTS, **settings().get("alerts", {}))}
 
     def send_shared(self):
         self.send_all(self.shared())
@@ -1787,7 +1941,7 @@ class Phone:
             elif self.state["airplane"]:                        # switched on while we were starting
                 self.radio_off("Airplane mode")
             else:
-                self.at.cmd("AT+CNMI=2,1,0,1,0")          # store texts, pass delivery reports on
+                self.at.cmd("AT+CNMI=2,1,2,1,0")          # store texts; pass emergency alerts and delivery reports on
                 self.at.cmd("AT+CCWA=1,1")                 # call waiting
                 self.at.cmd("AT+COPS=3,0")                 # only picks names, not numbers, for AT+COPS?
                 self.push(radio="on", note="")
@@ -1894,6 +2048,16 @@ class Phone:
         cmd = m.get("cmd")
         if cmd == "airplane":
             self.airplane(bool(m.get("on")))
+            return
+        if cmd == "alert_ok":
+            self.alert_ok(m.get("id"))
+            return
+        if cmd == "alert_example":
+            self.alert_example()
+            return
+        if cmd == "alert_how" and m.get("kind") in cbs.KINDS and m.get("how") in cbs.CHOICES:
+            remember(alerts=dict(settings().get("alerts", {}), **{m["kind"]: m["how"]}))
+            self.send_shared()
             return
         if cmd == "data":
             self.data.set(bool(m.get("on")))
@@ -2120,6 +2284,7 @@ class Phone:
             silent = 0
             ticks += 1
             try:
+                self.alarms()
                 self.delivery()
                 if ticks % 5 == 0 and self.state["call"] == "idle":
                     self.fetch()

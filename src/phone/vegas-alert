@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+"""Shows the emergency alert vegas-phoned is holding, on top of all apps, until OK is pressed.
+
+Started by vegas-phoned, with LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so. While the phone is locked the lock
+screen shows the same alert itself, because nothing else can draw over it."""
+import json
+import socket
+import sys
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import GLib, Gtk, Gtk4LayerShell as Layer
+sys.path.insert(0, "/usr/local/lib/vegas-phone")
+import alertview
+
+
+class App:
+    def __init__(self):
+        self.loop, self.buf = GLib.MainLoop(), b""
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect("/run/vegas-phone.sock")
+        alertview.load_css()
+        self.view = alertview.AlertView(self.ok)
+        self.window = Gtk.Window(child=self.view, decorated=False)
+        Layer.init_for_window(self.window)
+        Layer.set_namespace(self.window, "vegas-alert")
+        Layer.set_layer(self.window, Layer.Layer.OVERLAY)
+        Layer.set_exclusive_zone(self.window, -1)
+        for edge in (Layer.Edge.TOP, Layer.Edge.BOTTOM, Layer.Edge.LEFT, Layer.Edge.RIGHT):
+            Layer.set_anchor(self.window, edge, True)
+        GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, self.read)
+        self.loop.run()
+
+    def ok(self, ident):
+        self.sock.sendall((json.dumps({"cmd": "alert_ok", "id": ident}) + "\n").encode())
+
+    def read(self, *_):
+        data = self.sock.recv(65536)
+        if not data:
+            self.loop.quit()
+            return False
+        *lines, self.buf = (self.buf + data).split(b"\n")
+        for line in lines:
+            state = json.loads(line)
+            if "call" in state:
+                alert = state.get("alert")
+                if not alert:
+                    self.loop.quit()
+                    return False
+                self.view.update(alert)
+                self.window.present()
+        return True
+
+
+if __name__ == "__main__":
+    if not Gtk.init_check():
+        sys.exit("no display")
+    App()

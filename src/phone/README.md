@@ -54,3 +54,8 @@ sherpa-onnx is Apache-2.0, espeak-ng (the voice's pronunciation data) GPL-3.0 or
 Zipformer's source repository is tagged Apache-2.0. **The lessac voice is trained on the Blizzard 2013 Lessac data,
 whose licence allows research use only**, so do not use it in anything commercial or pass it on. English only. It uses about 800 MB of memory or more during a call.
 
+## Emergency alerts
+
+`cbs.py` decodes the alerts the modem passes on, `vegas-phoned` decides what to do with them, and `alertview.py` draws them, in `vegas-alert` over the desktop and in `vegas-lock` over the lock screen. Each kind can be with sound, silent or off (Settings, Network, Emergency alerts). `vegas-phonectl alert-example` shows a pretend alert without a sound. When the phone is muted only national alerts sound.
+
+**No real alert has been received with this yet, so do not rely on it alone.** Tested with made-up messages: `python3 cbs.py` and `python3 test_alerts.py`, on a PC. The attention tone is the real one; play it only for real alerts.

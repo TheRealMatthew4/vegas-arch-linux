@@ -1,5 +1,9 @@
 # Change log
 
+## 2026-12-29 (emergency alerts)
+- **Emergency alerts** (severe weather, AMBER alerts and others): shown full screen, also over the lock screen, with the alert tone and vibration. Settings, Network, Emergency alerts chooses "With sound", "Silent" or "Off" for each kind, shows an example and lists the alerts received.
+- **No real alert has arrived yet**, so do not rely on this alone. Tested with made-up messages inside the phone. The tone was checked by ear. Alerts while the phone sleeps and the modem passing on a real alert are untried. State and local test channels are not listened to, alerts are shown without comparing the phone's position with the warned area, and with the optional ModemManager setup alerts do not work.
+
 ## 2026-12-29 (charger after a USB device)
 - **The phone not charging after swapping a USB drive for the charger:** a cause was found and fixed in the kernel (`mt6835-linux-7.4`, 2026-12-29). It was seen once. The cause comes from the code and matching log times; two swaps with the fix went fine, but the charger did not send the early reset that triggers the fault.
 - **New backup check** (`src/port-check`): if the phone keeps feeding power into the USB-C port by mistake, it saves the logs and restarts the port after about 30 seconds.
