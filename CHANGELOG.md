@@ -1,5 +1,9 @@
 # Change log
 
+## 2026-12-29 (charger after a USB device)
+- **The phone not charging after swapping a USB drive for the charger:** a cause was found and fixed in the kernel (`mt6835-linux-7.4`, 2026-12-29). It was seen once. The cause comes from the code and matching log times; two swaps with the fix went fine, but the charger did not send the early reset that triggers the fault.
+- **New backup check** (`src/port-check`): if the phone keeps feeding power into the USB-C port by mistake, it saves the logs and restarts the port after about 30 seconds.
+
 ## 2026-12-29 (USB drives after fast charging)
 - **USB drives no longer disconnect every 5 seconds after the phone has fast charged.** The charge pump's safety timer was left on, and that chip also passes power to USB devices. The timer now only runs while fast charging. Checked with a drive after a real fast charge.
 - **Charging while using USB devices works** through a USB-C hub with a power delivery input: a drive and a keyboard worked while the phone charged with 2.8 A. Tried with one hub, at normal charging speed; 30 W fast charging did not start through it.

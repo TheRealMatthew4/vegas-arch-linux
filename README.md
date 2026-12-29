@@ -14,7 +14,7 @@ kept [further down](#earlier-bring-up-on-linux-515-history) as history.
 
 Plug a USB drive into the USB-C port and it shows up in Files, with an eject button. Set up with [`src/usb-host`](src/usb-host); it needs the 7.4 kernel from 2026-12-28 or later, because the one from the day before could crash. Tried with one drive on one phone.
 
-With a USB-C hub that has a power delivery input, the phone charges while a drive and a keyboard are in use (tried with one hub, normal charging speed). Known problem: once, after swapping a drive for the charger, the phone did not charge until the charger was unplugged for 10 seconds and plugged in again. If you use `src/fast-charge`, take the version from 2026-12-29 or later: the older one made drives disconnect every few seconds.
+With a USB-C hub that has a power delivery input, the phone charges while a drive and a keyboard are in use (tried with one hub, normal charging speed). Once, after swapping a drive for the charger, the phone did not charge; the likely cause is fixed in the kernel from 2026-12-29, and [`src/port-check`](src/port-check) restarts the port if it still happens. If you use `src/fast-charge`, take the version from 2026-12-29 or later: the older one made drives disconnect every few seconds.
 
 ## Fingerprint reader
 
