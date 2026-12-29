@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-29 (fingerprint reader: other fingers)
+- Tested with real fingers: 5 touches with other fingers were refused, scoring 144 at most where 220 is needed. The right finger scored 243 or more in 13 recognised touches. Still a small test on one phone.
+
 ## 2026-12-29 (fingerprint reader)
 - **The fingerprint reader works** (`src/fingerprint`): add up to 5 fingers in Settings and unlock by touching the power button while the lock screen is lit. The PIN still works, and is needed after a restart, after 5 wrong touches, and to add or remove a finger.
 - After "Teach more", the last 6 touches with the right finger were all recognised, in about 0.8 seconds each. Not tested yet: other people's fingers. Do not rely on it for protection until then.

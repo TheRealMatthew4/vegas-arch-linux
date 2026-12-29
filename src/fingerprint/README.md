@@ -2,7 +2,7 @@
 
 The sensor in the power button (FPC, hardware ID `0x2c21`, 32 × 100 pixels) working on mainline Linux: add fingers in Settings and unlock the lock screen with them. The PIN always keeps working.
 
-**Status:** adding a finger and unlocking work on one phone with one finger: the last 6 touches were all recognised, in about 0.8 seconds each. **Whether it refuses other people's fingers has not been tested with real fingers yet.** Until then, treat it as a convenience, not as protection.
+**Status:** works on one phone with one finger added. After "Teach more", 13 touches were recognised (scores 243 to 551, mostly in under a second), and 5 touches with other fingers were refused (144 at most; 220 is needed). That is a small test and says little about rare mistakes, so keep a good PIN and treat this as a convenience.
 
 ## Parts
 | File | What it does |

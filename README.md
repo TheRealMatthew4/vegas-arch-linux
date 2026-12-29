@@ -16,7 +16,7 @@ Plug a USB drive into the USB-C port and it shows up in Files, with an eject but
 
 ## Fingerprint reader
 
-The sensor in the power button unlocks the lock screen, with the PIN as backup: [`src/fingerprint`](src/fingerprint). You supply FPC's program from the phone's own Android. New: refusing other people's fingers has not been tested with real fingers yet.
+The sensor in the power button unlocks the lock screen, with the PIN as backup: [`src/fingerprint`](src/fingerprint). You supply FPC's program from the phone's own Android. Tried on one phone: it knew the right finger and refused others in a small test.
 
 ## FM radio
 
