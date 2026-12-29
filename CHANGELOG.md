@@ -1,5 +1,9 @@
 # Change log
 
+## 2026-12-29 (one sound button in calls)
+- **One button now chooses where a call is heard**, in the Phone app and on the lock screen: earpiece, speaker, Bluetooth and, when plugged in, wired headphones. It shows the place in use. Before, there was no clear way back to the earpiece.
+- **Calls over Bluetooth headphones work**: confirmed in a real call, with the earlier Bluetooth button. The new button is tested without a phone call only.
+
 ## 2026-12-29 (emergency alerts)
 - **Emergency alerts** (severe weather, AMBER alerts and others): shown full screen, also over the lock screen, with the alert tone and vibration. Settings, Network, Emergency alerts chooses "With sound", "Silent" or "Off" for each kind, shows an example and lists the alerts received.
 - **No real alert has arrived yet**, so do not rely on this alone. Tested with made-up messages inside the phone. The tone was checked by ear. Alerts while the phone sleeps and the modem passing on a real alert are untried. State and local test channels are not listened to, alerts are shown without comparing the phone's position with the warned area, and with the optional ModemManager setup alerts do not work.

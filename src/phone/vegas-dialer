@@ -810,6 +810,14 @@ class Window(M.Window):
         b = button(icon(ic, 28), cb, "ctl" + (" on" if lit else ""), halign=Gtk.Align.CENTER)
         return box(b, label(text, "sub", xalign=0.5), v=True, spacing=6)
 
+    def sound_button(self):
+        """One button for where the call is heard: it shows the present place, a tap goes to the next."""
+        now, all_ = self.state.get("output", "earpiece"), self.state.get("outputs", ["earpiece", "speaker"])
+        to = all_[(all_.index(now) + 1) % len(all_)] if now in all_ else all_[0]
+        ic, text = {"speaker": ("volume_up", "Speaker"), "bluetooth": ("bluetooth", "Bluetooth"),
+                    "headphones": ("headphones", "Headphones")}.get(now, ("call", "Earpiece"))
+        return self.control(ic, text, lambda: self.send(cmd="output", to=to), now != "earpiece")
+
     def fill_call(self):
         s, page = self.state, self.pages["call"]
         clear(page)
@@ -853,11 +861,7 @@ class Window(M.Window):
         grid = Gtk.Grid(column_homogeneous=True, row_spacing=16, margin_bottom=26)
         cells = [self.control("mic_off", "Mute", lambda: self.send(cmd="mute", on=not s["muted"]), s["muted"]),
                  self.control("dialpad", "Keypad", self.toggle_tones, self.tones),
-                 self.control("volume_up", "Speaker", lambda: self.send(cmd="speaker", on=not s["speaker"]),
-                              s["speaker"])]
-        if s.get("headset"):
-            cells.append(self.control("bluetooth", "Bluetooth",
-                                      lambda: self.send(cmd="bluetooth", on=not s.get("bluetooth")), s.get("bluetooth")))
+                 self.sound_button()]
         if held_:
             cells += [self.control("merge", "Merge", lambda: self.send(cmd="merge")),
                       self.control("swap_calls", "Swap", lambda: self.send(cmd="swap"))]

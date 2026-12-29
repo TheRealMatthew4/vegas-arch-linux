@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """vegas-phoned: modem, calls and call audio for the vegas phone. Talks JSON lines on /run/vegas-phone.sock.
 
-Commands: on, off, dial {number}, answer, hangup, mute {on}, speaker {on}, bluetooth {on}, volume {step}, dtmf {key},
+Commands: on, off, dial {number}, answer, hangup, mute {on}, output {to} (earpiece, speaker, bluetooth, headphones), speaker {on}, bluetooth {on}, volume {step}, dtmf {key},
 sms {number, text},
 alert_ok {id}, alert_how {kind, how}, alert_example (emergency alerts),
 contact_save {id?, name, number}, contact_delete {id},
@@ -225,6 +225,9 @@ class Audio:
     def __init__(self):
         self.speaker = False
         self.phones = self.headmic = False
+        self.ear = False                # the earpiece was chosen although headphones are plugged in
+        self.going = False              # on its way to the headset: takes a moment
+        self.moving = threading.Lock()
         self.level = 4
         self.saved = None
         self.thread = None
@@ -247,7 +250,23 @@ class Audio:
         """Move the call to the headset or back, without holding up the sound."""
         threading.Thread(target=self.move, args=(on,), daemon=True).start()
 
+    def outputs(self):
+        """Where the call can be heard, in the order the button goes through them."""
+        return ["earpiece", "speaker"] + (["bluetooth"] if self.headset.name else []) + \
+            (["headphones"] if self.phones else [])
+
+    def output(self):
+        return "bluetooth" if self.going or self.blue_ready else "speaker" if self.speaker else \
+            "headphones" if self.phones and not self.ear else "earpiece"
+
     def move(self, on):
+        with self.moving:               # one change after the other, however fast the button is pressed
+            self.move_now(on)
+
+    def move_now(self, on):
+        if on:
+            self.going = True
+            self.changed()
         ok = on and bool(self.thread) and not self.text and self.headset.on()
         if ok and self.stop.is_set():
             ok = False
@@ -258,6 +277,7 @@ class Audio:
                     break
                 time.sleep(0.05)
             self.headset.off()
+        self.going = False
         self.changed()
 
     def watch(self):
@@ -292,10 +312,11 @@ class Audio:
         if (phones, mic) == (self.phones, self.headmic):
             return
         self.phones, self.headmic = phones, mic
+        self.ear = False                                # just plugged in: they get the call
         for side in ("HPL", "HPR"):
             self.amix(side + " Mux", "Audio Playback" if phones else "Open")
-        self.amix("PGA_L_Mux", "AIN1" if mic else "AIN0")
         self.amps()
+        self.changed()
 
     def amps(self):
         if self.texting or self.blue:                   # silent: the player now carries other sound to the caller
@@ -304,11 +325,12 @@ class Audio:
             for side in ("HPL", "HPR"):
                 self.amix(side + " Mux", "Open")
             return
+        self.amix("PGA_L_Mux", "AIN1" if self.headmic and not self.ear else "AIN0")
         if self.phones:
             for side in ("HPL", "HPR"):
-                self.amix(side + " Mux", "Audio Playback")
+                self.amix(side + " Mux", "Open" if self.ear else "Audio Playback")
         att = str(self.LEVELS[self.level - 1])
-        if self.phones and not self.speaker:
+        if self.phones and not self.speaker and not self.ear:
             self.amix("Headset Volume", "%d,%d" % ((self.level + 3,) * 2))
             for side in ("Earpiece", "Left", "Right"):
                 self.amix(side + " PCM Playback Volume", "1023" if side == "Earpiece" else "720")
@@ -403,7 +425,7 @@ class Audio:
             os.write(sph, bytes.fromhex(on[0])); drain(0.3)
             os.write(sph, bytes.fromhex(on[1])); drain(0.3)
             self.save_amps()
-            self.phones = self.headmic = False
+            self.phones = self.headmic = self.ear = False
             self.amps()
             for c in self.CTL:
                 self.amix(c, "on")
@@ -502,7 +524,7 @@ class Audio:
                 for side in ("HPL", "HPR"):
                     self.amix(side + " Mux", "Open")
                 self.amix("PGA_L_Mux", "AIN0")
-            self.phones = self.headmic = False
+            self.phones = self.headmic = self.ear = self.going = False
             for a, v in (self.saved or {}).items():
                 self.amix(a + " PCM Playback Volume", v)
             self.speaker = False
@@ -1037,7 +1059,7 @@ class Proximity:
         while True:
             time.sleep(0.2)
             s = self.phone.state
-            wanted = s["call"] in ("dialing", "active") and not s["speaker"] and not s.get("bluetooth") and not self.phone.audio.phones \
+            wanted = s["call"] in ("dialing", "active") and not s["speaker"] and not s.get("bluetooth") and (not self.phone.audio.phones or self.phone.audio.ear) \
                 and prefs()["proximity"]
             if not wanted or not self.path:
                 if self.near:
@@ -1600,7 +1622,7 @@ class Phone:
         self.minute = -1
         self.refused = set()
         self.audio = Audio()
-        self.audio.changed = lambda: self.push(headset=self.audio.headset.name, bluetooth=self.audio.blue_ready)
+        self.audio.changed = lambda: self.push(headset=self.audio.headset.name, bluetooth=self.audio.blue_ready, **self.sound())
         self.textcall = TextCall(self)
         self.ringer = Ringer()
         make_ring()
@@ -1619,6 +1641,7 @@ class Phone:
         mark_call(False)                                    # left over if we were stopped during a call
         self.state = {"radio": "off", "call": "idle", "number": "", "since": 0, "muted": False, "note": "",
                       "speaker": False, "level": 4, "headset": "", "bluetooth": False,
+                      "output": "earpiece", "outputs": ["earpiece", "speaker"],
                       "unread": 0, "missed": 0, "data": "off", "bars": 0, "carrier": "", "net": "",
                       "airplane": bool(settings().get("airplane")), "voicemail": int(settings().get("voicemail", 0)),
                       "waiting": "", "waiting_name": "", "held": "", "held_name": "", "conference": False,
@@ -1631,6 +1654,9 @@ class Phone:
         self.mail = Mail(self)
         self.state.update(self.counts())
         self.badge()
+
+    def sound(self):
+        return {"output": self.audio.output(), "outputs": self.audio.outputs()}
 
     def push(self, **kw):
         new = dict(self.state, **kw)
@@ -2227,6 +2253,18 @@ class Phone:
             if self.audio.thread and self.audio.regs:
                 self.audio.mic()
             self.push(muted=self.audio.muted)
+        elif cmd == "output" and m.get("to") in self.audio.outputs():
+            a, to = self.audio, m["to"]
+            a.ear, a.speaker = to == "earpiece", to == "speaker"
+            if to == "bluetooth":
+                a.going = True
+                a.bluetooth(True)
+            elif a.blue or a.blue_ready or a.going:
+                a.going = a.blue_ready = False
+                a.bluetooth(False)
+            if a.thread:
+                a.amps()
+            self.push(speaker=a.speaker, **self.sound())
         elif cmd == "bluetooth":
             if m.get("on") and self.audio.speaker:
                 self.audio.speaker = False
@@ -2238,7 +2276,7 @@ class Phone:
                 self.audio.bluetooth(False)
             if self.audio.thread:
                 self.audio.amps()
-            self.push(speaker=self.audio.speaker)
+            self.push(speaker=self.audio.speaker, **self.sound())
         elif cmd == "volume":
             self.audio.level = max(1, min(5, self.audio.level + (1 if m.get("step", 0) > 0 else -1)))
             if self.audio.thread:
@@ -2303,7 +2341,8 @@ class Phone:
                     self.textcall.end()
                     self.ended(self.history.finish())
                     self.in_call("idle", 0)
-                    self.push(call="idle", muted=False, speaker=False, headset="", bluetooth=False, since=0, note="Call ended",
+                    self.push(call="idle", muted=False, speaker=False, headset="", bluetooth=False,
+                              output="earpiece", outputs=["earpiece", "speaker"], since=0, note="Call ended",
                               waiting="", held="", conference=False, textcall=False,
                               textpending=False)
                 continue

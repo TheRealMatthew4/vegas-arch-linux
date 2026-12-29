@@ -31,9 +31,15 @@ and sets everything up. Tested on one phone and one carrier.
 
 Settings > Network > Cellular has **Automatic** (5G, or 4G where 5G is slow), **5G preferred** and **4G only**. If the network refuses 4G alone, 5G is allowed again after 40 seconds and 4G is retried later.
 
-## Keypad tones and Bluetooth calls
+## Where the call is heard
 
-Pressing keypad buttons in a call plays the tones to you as well. With Bluetooth headphones connected, a call can be moved to them from the call screen or the lock screen; this needs the `vegas_btstp` driver from 2026-12-29. **Neither has been tried in a real call yet.**
+One button on the call screen, and on the lock screen's call screen, shows where the call is heard. Each tap goes to the next place: earpiece, speaker, Bluetooth (with a headset connected) and headphones (when plugged in). Plugging headphones in moves the call to them. Bluetooth needs the `vegas_btstp` driver from 2026-12-29 or later.
+
+Moving a call to Bluetooth headphones worked in a real call. **The single button is newer and has not been tried in a real call yet**; its logic is tested with `python3 test_output.py`, on a PC.
+
+## Keypad tones
+
+Pressing keypad buttons in a call plays the tones to you as well. This has not been confirmed in a real call yet.
 
 ## Licence
 
