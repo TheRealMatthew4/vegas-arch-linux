@@ -83,6 +83,7 @@ class Pump:
             raise Stop("no SC8541 at 0x6a")
         # that driver only writes when the phone starts or stops powering a USB device
         if self.get(0x0F) & 0x20 or self.get(0x40) & 0x60:
+            self.watchdog_off()
             raise Stop("the phone is powering a USB device")
 
     def __del__(self):
@@ -107,6 +108,13 @@ class Pump:
     def enable(self, on):
         v = self.get(0x0F)
         self.put(0x0F, v | 0x10 if on else v & ~0x10)
+        if not on:
+            self.watchdog_off()
+
+    def watchdog_off(self):
+        """Only the pump needs it. Left on, it cuts the power of a USB drive every 5 seconds."""
+        if not self.get(0x0F) & 0x10:
+            self.put(0x10, self.get(0x10) | 0x04)
 
     def pet(self):
         """Only a write restarts the chip's watchdog; if this script dies the pump stops by itself."""
@@ -295,6 +303,10 @@ def watchdog_test(pump, port, asked, amps):
 
 def auto():
     """Fast charge whenever it helps; otherwise leave everything to the normal charger."""
+    try:
+        Pump().enable(False)                            # the chip keeps its settings over a restart
+    except (Stop, OSError) as e:
+        print("pump:", e, flush=True)
     fails, wait_until, hot, seen = 0, 0, False, 0
     while True:
         time.sleep(3)

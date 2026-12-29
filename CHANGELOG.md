@@ -1,5 +1,10 @@
 # Change log
 
+## 2026-12-29 (USB drives after fast charging)
+- **USB drives no longer disconnect every 5 seconds after the phone has fast charged.** The charge pump's safety timer was left on, and that chip also passes power to USB devices. The timer now only runs while fast charging. Checked with a drive after a real fast charge.
+- **Charging while using USB devices works** through a USB-C hub with a power delivery input: a drive and a keyboard worked while the phone charged with 2.8 A. Tried with one hub, at normal charging speed; 30 W fast charging did not start through it.
+- **Known problem:** once, right after swapping a USB drive for the charger, the phone kept acting as the power source and did not charge. It did not happen on a second try, and the cause is not known yet. After such a swap, check that the phone says it is charging; if not, unplug the charger for 10 seconds and plug it in again.
+
 ## 2026-12-29 (graphics memory)
 - **Fixed: programs with very detailed 3D scenes failed on every frame** and slowed the whole phone to a crawl. Mesa's driver for this Mali chip allows 128 MB for geometry; `src/mesa-heap` raises it to 512 MB, for the phone's own programs and Flatpak apps, and does so again after updates. FurMark's normal OpenGL test now draws completely (4 to 8 fps); its "knot" test still fails. Ordinary apps use no more memory than before.
 
