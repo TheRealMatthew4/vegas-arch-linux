@@ -1,0 +1,20 @@
+#!/bin/sh
+# vegas-modem-setup standard|own|status
+#   standard  ModemManager gets the modem, so any Linux phone app can use it; our own service shares it
+#   own       only our own service uses the modem (the default)
+F=/var/lib/vegas-phone/standard-modem
+case "$1" in
+standard)
+    command -v ModemManager >/dev/null || { echo "ModemManager is not installed"; exit 1; }
+    modinfo ccci_wwan >/dev/null 2>&1 || { echo "the ccci_wwan kernel module is not installed"; exit 1; }
+    [ ! -e /run/vegas-in-call ] || { echo "not during a call"; exit 1; }
+    touch $F ;;
+own)
+    [ ! -e /run/vegas-in-call ] || { echo "not during a call"; exit 1; }
+    rm -f $F; systemctl stop ModemManager ;;
+status)
+    [ -e $F ] && echo standard || echo own
+    systemctl is-active ModemManager phone-calls; exit 0 ;;
+*)  sed -n '2,4s/^# *//p' "$0"; exit 2 ;;
+esac
+systemctl restart phone-calls

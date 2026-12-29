@@ -115,6 +115,13 @@ class CallView(Gtk.Box):
         self.to_text.set_size_request(180, -1)
         self.to_text.connect("clicked", lambda _b: (activity(), feed.send(cmd="textcall", on=True)))
         self.append(self.to_text)
+        self.to_blue = Gtk.Button(label="Bluetooth", focusable=False, halign=Gtk.Align.CENTER, margin_bottom=24,
+                                  visible=False)
+        self.to_blue.add_css_class("lc-chip")
+        self.to_blue.set_size_request(180, -1)
+        self.to_blue.connect("clicked", lambda _b: (activity(), feed.send(cmd="bluetooth",
+                                                                          on=not feed.state.get("bluetooth"))))
+        self.append(self.to_blue)
         self.ringing = self.row(("Decline", "call-stop-symbolic", "lc-red", lambda: feed.send(cmd="hangup")),
                                 ("Text call", "user-available-symbolic", "lc-grey",
                                  lambda: feed.send(cmd="textcall", on=True)),
@@ -250,7 +257,7 @@ class CallView(Gtk.Box):
                 length = max(0, int(time.time() - self.since)) if self.last == "active" and self.since else None
                 self.status.set_label("Call ended" if length is None else "Call ended · %02d:%02d" % divmod(length, 60))
                 self.who.set_label(self.name)
-                for row in (self.ringing, self.talking, self.second, self.to_text, self.text, self.text_end):
+                for row in (self.ringing, self.talking, self.second, self.to_text, self.to_blue, self.text, self.text_end):
                     row.set_visible(False)
                 self.keypad(False)
                 self.digits.set_label("")
@@ -290,5 +297,7 @@ class CallView(Gtk.Box):
         self.status.set_margin_top(0 if texting else 110)
         if texting:
             self.fill_lines()
+        self.to_blue.set_visible(bool(s.get("headset")) and s.get("call") in ("active", "dialing") and not texting)
+        self.to_blue.set_label("Use the phone" if s.get("bluetooth") else "Bluetooth")
         for button, lit in ((self.talking.buttons[0], s.get("muted")), (self.talking.buttons[2], s.get("speaker"))):
             (button.add_css_class if lit else button.remove_css_class)("on")

@@ -1,5 +1,11 @@
 # Change log
 
+## 2026-12-29 (network mode, keypad tones, Bluetooth calls, ModemManager)
+- **Network mode in Settings:** Automatic, 5G preferred or 4G only. Automatic uses 4G where 5G is slow. If 4G alone is refused, 5G is allowed again after 40 seconds; this fallback has only been tried in a simulation.
+- **Keypad tones:** you now hear them when pressing buttons in a call. Not tried in a real call yet.
+- **Calls on Bluetooth headphones:** a Bluetooth button on the call screen and the lock screen. Needs the new `vegas_btstp` from `mt6835-linux-7.4`. Not tried in a real call yet.
+- **Optional ModemManager support** (`src/modemmanager`), off by default, so standard Linux programs can use the modem. Calls and texts through it still need testing.
+
 ## 2026-12-29 (fingerprint reader: other fingers)
 - Tested with real fingers: 5 touches with other fingers were refused, scoring 144 at most where 220 is needed. The right finger scored 243 or more in 13 recognised touches. Still a small test on one phone.
 

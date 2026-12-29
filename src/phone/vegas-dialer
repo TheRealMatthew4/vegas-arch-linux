@@ -855,6 +855,9 @@ class Window(M.Window):
                  self.control("dialpad", "Keypad", self.toggle_tones, self.tones),
                  self.control("volume_up", "Speaker", lambda: self.send(cmd="speaker", on=not s["speaker"]),
                               s["speaker"])]
+        if s.get("headset"):
+            cells.append(self.control("bluetooth", "Bluetooth",
+                                      lambda: self.send(cmd="bluetooth", on=not s.get("bluetooth")), s.get("bluetooth")))
         if held_:
             cells += [self.control("merge", "Merge", lambda: self.send(cmd="merge")),
                       self.control("swap_calls", "Swap", lambda: self.send(cmd="swap"))]

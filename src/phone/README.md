@@ -8,6 +8,7 @@ The dialer, the messaging app and the service behind them, for the Moto G Power 
 | `vegas-phoned` | Service: calls, call audio, SMS and MMS, mobile data, airplane mode. Apps talk to it on `/run/vegas-phone.sock` |
 | `vegas-dialer`, `vegas-messages` | The Phone and Messages apps (GTK4) |
 | `lockcall.py`, `vegas-lock` | Calls on the lock screen |
+| `vegas-modem-setup`, `modemat.py`, `modemmanager.conf`, `sysusers.conf`, `50-vegas-modem.rules` | Optional: share the modem with ModemManager ([`src/modemmanager`](../modemmanager)) |
 | `modem-up.sh`, `at.py`, `vegas-mipc` | Bring the modem up; send AT commands and MIPC frames |
 | `vegas-phone-bar`, `vegas-phonectl`, `bar.py`, `qs.py` | Top-bar badge, Quick Settings buttons |
 
@@ -25,6 +26,14 @@ Those were recorded from one phone and are **not** published. The service looks 
 
 You make your own from your own rooted phone: [`modem-setup/`](../../modem-setup/SETUP.md) records them
 and sets everything up. Tested on one phone and one carrier.
+
+## Network mode
+
+Settings > Network > Cellular has **Automatic** (5G, or 4G where 5G is slow), **5G preferred** and **4G only**. If the network refuses 4G alone, 5G is allowed again after 40 seconds and 4G is retried later.
+
+## Keypad tones and Bluetooth calls
+
+Pressing keypad buttons in a call plays the tones to you as well. With Bluetooth headphones connected, a call can be moved to them from the call screen or the lock screen; this needs the `vegas_btstp` driver from 2026-12-29. **Neither has been tried in a real call yet.**
 
 ## Licence
 

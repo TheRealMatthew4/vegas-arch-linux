@@ -1,0 +1,7 @@
+// The phone's user may call, text and read SIM contacts through ModemManager. Settings of the modem stay with root.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "alarm" &&
+        ["org.freedesktop.ModemManager1.Voice", "org.freedesktop.ModemManager1.Messaging",
+         "org.freedesktop.ModemManager1.Contacts"].indexOf(action.id) >= 0)
+        return polkit.Result.YES;
+});

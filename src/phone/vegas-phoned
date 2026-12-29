@@ -1,16 +1,17 @@
 #!/usr/bin/python3
 """vegas-phoned: modem, calls and call audio for the vegas phone. Talks JSON lines on /run/vegas-phone.sock.
 
-Commands: on, off, dial {number}, answer, hangup, mute {on}, speaker {on}, volume {step}, dtmf {key},
+Commands: on, off, dial {number}, answer, hangup, mute {on}, speaker {on}, bluetooth {on}, volume {step}, dtmf {key},
 sms {number, text},
 contact_save {id?, name, number}, contact_delete {id},
-voicemail, read {number}, seen_calls, data {on}, airplane {on},
+voicemail, read {number}, seen_calls, data {on}, network {mode}, airplane {on},
 hold, swap, merge, answer_end, reject (a waiting call), hangup,
 dial {number, text} (text: a text call once they answer), textcall {on} (answer or switch to text: the other person is transcribed, typed text is spoken to them), say {text}. Also sends {"contacts": [...]}, {"messages": [...]} to all clients. Every state change is sent to all clients.
 """
 import array, base64, calendar, glob, grp, json, math, mmap, os, queue, re, select, socket, struct, subprocess, sys, threading, time, wave
 sys.path.insert(0, "/usr/local/lib/vegas-phone")
 import mms
+import modemat
 
 SOCK = "/run/vegas-phone.sock"
 TEXTCALL = "/usr/local/lib/vegas-textcall/engine.py"
@@ -30,7 +31,7 @@ class AT:
 
     def open(self):
         if self.fd is None:
-            self.fd = os.open("/dev/ttyC0", os.O_RDWR | os.O_NONBLOCK)
+            self.fd = modemat.open_at()
 
     def close(self):
         with self.lock:
@@ -88,12 +89,133 @@ class AT:
             self.watch(buf.decode("latin1"))
             return [l.strip() for l in buf.decode("latin1").split("\n") if l.strip()]
 
+class Headset:
+    """A Bluetooth headset during a call: what the caller says goes to it, its microphone goes to the modem.
+    All of it through the desktop's sound system, which has the headset's call mode."""
+    FORMAT = ["--raw", "--rate=32000", "--channels=2", "--format=s16le", "--latency-msec=30"]
+
+    def __init__(self):
+        self.name = ""                  # the connected headset that can do calls
+        self.card = self.before = self.sink = ""
+        self.ear = self.mic = None
+        self.heard = b""
+        self.lock = threading.Lock()
+
+    @staticmethod
+    def sound(*args):
+        r = run("runuser", "-u", "alarm", "--", "env", "LC_ALL=C", *USER_ENV, "timeout", "5", "pactl", *args)
+        return r.stdout if r.returncode == 0 else ""
+
+    def look(self):
+        """Find a connected headset with a call mode: (card, call profiles, profile in use)."""
+        self.name = ""
+        try:
+            cards = json.loads(self.sound("-f", "json", "list", "cards") or "[]")
+        except ValueError:
+            cards = []
+        for c in cards:
+            if c.get("name", "").startswith("bluez_card."):
+                calls = [p for p in c.get("profiles", {}) if p.startswith("headset-head-unit")]
+                if calls:
+                    self.name = c.get("properties", {}).get("device.description", "Bluetooth")
+                    return c["name"], calls, c.get("active_profile", "")
+        return None
+
+    def on(self):
+        """Switch the headset to calls and start both directions. Takes a second or two."""
+        with self.lock:
+            if self.ear:
+                return True
+            found = self.look()
+            if not found:
+                return False
+            self.card, calls, self.before = found
+            # the plain name picks the best sound both sides know
+            if not self.before.startswith("headset"):
+                self.sound("set-card-profile", self.card, min(calls, key=len))
+            address = self.card.split(".", 1)[1]
+            sink = source = ""
+            for _ in range(20):
+                sink = next((l.split()[1] for l in self.sound("list", "short", "sinks").splitlines()
+                             if address in l), "")
+                source = next((l.split()[1] for l in self.sound("list", "short", "sources").splitlines()
+                               if address in l.replace(":", "_") and ".monitor" not in l), "")
+                if sink and source:
+                    break
+                time.sleep(0.25)
+            if not sink or not source:
+                log("bluetooth: the headset did not switch to calls")
+                self.restore()
+                return False
+            self.sink = sink
+            user = ["runuser", "-u", "alarm", "--", "env"] + USER_ENV
+            self.heard = b""
+            self.mic = subprocess.Popen(user + ["parec", "--device=" + source] + self.FORMAT, stdout=subprocess.PIPE)
+            self.ear = subprocess.Popen(user + ["pacat", "--playback", "--device=" + sink] + self.FORMAT,
+                                        stdin=subprocess.PIPE)
+            for f in (self.mic.stdout, self.ear.stdin):
+                os.set_blocking(f.fileno(), False)
+            log("bluetooth: call sound on the headset")
+            return True
+
+    def swap(self, out):
+        """Play a piece to the headset and return as much from its microphone. Never waits."""
+        ear, mic = self.ear, self.mic
+        if not ear or not mic:
+            return bytes(len(out))
+        try:
+            os.write(ear.stdin.fileno(), out)
+        except (BlockingIOError, ValueError):
+            pass
+        except OSError:
+            return None                 # it went away
+        try:
+            new = os.read(mic.stdout.fileno(), 65536)
+            if not new:
+                return None
+            self.heard += new
+        except (BlockingIOError, ValueError):
+            pass
+        if len(self.heard) > 6 * len(out):          # more than 120 ms behind: catch up
+            self.heard = self.heard[-2 * len(out):]
+        piece, self.heard = self.heard[:len(out)], self.heard[len(out):]
+        return piece + bytes(len(out) - len(piece))
+
+    def volume(self, level):
+        if self.sink:
+            self.sound("set-sink-volume", self.sink, "%d%%" % (25 + 15 * level))
+
+    def restore(self):
+        if self.card and self.before and not self.before.startswith("headset"):
+            self.sound("set-card-profile", self.card, self.before)
+        self.card = self.before = ""
+
+    def off(self):
+        with self.lock:
+            for p in (self.ear, self.mic):
+                if p:
+                    p.terminate()
+                    try:
+                        p.wait(2)
+                    except subprocess.TimeoutExpired:
+                        p.kill(); p.wait()
+                    for f in (p.stdin, p.stdout):
+                        try:
+                            if f:
+                                f.close()
+                        except OSError:
+                            pass
+            self.ear = self.mic = None
+            self.restore()
+
 class Audio:
     """Call audio: modem speech engine, then modem -> speaker and microphone -> modem."""
     CTL = ["UL1_CH1 ADDA_UL_CH1", "UL1_CH2 ADDA_UL_CH2", "ADDA_DL_CH1 DL1_CH1", "ADDA_DL_CH2 DL1_CH2",
            "I2S3_CH1 DL1_CH1", "I2S3_CH2 DL1_CH2"]
 
     AMPS = ["Earpiece", "Left", "Right"]
+    KEYS = {k: (low, high) for low, row in ((697, "123"), (770, "456"), (852, "789"), (941, "*0#"))
+            for high, k in zip((1209, 1336, 1477), row)}
     LEVELS = [192, 144, 96, 48, 0]                      # volume 1..5
 
     def __init__(self):
@@ -105,12 +227,46 @@ class Audio:
         self.stop = threading.Event()
         self.muted = False
         self.waiting = False
+        self.tones = []                 # keypad tones to play here: [key, samples done]
         self.regs = None
         self.text = False               # text call wanted
         self.texting = False            # and routed: mic and speaker off, typed text goes to the caller
         self.speech = bytearray()       # spoken text still to be sent
         self.speech_lock = threading.Lock()
         self.hear = lambda pcm: None
+        self.headset = Headset()
+        self.blue = False               # the call is on the headset: microphone and speaker here are off
+        self.blue_ready = False         # and its sound is running
+        self.changed = lambda: None
+
+    def bluetooth(self, on):
+        """Move the call to the headset or back, without holding up the sound."""
+        threading.Thread(target=self.move, args=(on,), daemon=True).start()
+
+    def move(self, on):
+        ok = on and bool(self.thread) and not self.text and self.headset.on()
+        if ok and self.stop.is_set():
+            ok = False
+        self.blue_ready = ok
+        if not ok:
+            for _ in range(20):         # let the sound go back to the phone first
+                if not self.blue:
+                    break
+                time.sleep(0.05)
+            self.headset.off()
+        self.changed()
+
+    def watch(self):
+        """During a call: notice a headset that comes or goes. One that is there at the start gets the call."""
+        stop, first, name = self.stop, True, ""
+        while not stop.wait(0.2 if first else 3):
+            if not self.blue:
+                self.headset.look()
+            if self.headset.name and (first or not name) and not self.text and not self.phones:
+                self.move(True)
+            if first or name != self.headset.name:
+                self.changed()
+            first, name = False, self.headset.name
 
     def rd(self, o):
         return struct.unpack_from("<I", self.regs, o)[0]
@@ -138,7 +294,7 @@ class Audio:
         self.amps()
 
     def amps(self):
-        if self.texting:                                # silent: the player now carries the typed text
+        if self.texting or self.blue:                   # silent: the player now carries other sound to the caller
             for side in ("Earpiece", "Left", "Right"):
                 self.amix(side + " PCM Playback Volume", "1023")
             for side in ("HPL", "HPR"):
@@ -170,22 +326,51 @@ class Audio:
     def mic(self):
         for o in (0x460, 0x464):                       # AFE_CONN17/18 bit 3: microphone -> modem
             v = self.rd(o)
-            self.wr(o, v & ~(1 << 3) if self.muted or self.texting else v | (1 << 3))
+            self.wr(o, v & ~(1 << 3) if self.muted or self.texting or self.blue else v | (1 << 3))
 
-    def route_text(self, on):
-        self.texting = on
+    def route(self, text, blue):
+        self.texting, self.blue = text, blue
+        on = text or blue
         for o, bit in ((0x460, 5), (0x464, 6)):         # AFE_CONN17/18: player (DL1) -> modem
             v = self.rd(o)
             self.wr(o, v | (1 << bit) if on else v & ~(1 << bit))
         self.mic()
         self.amps()
 
+    def key(self, k):
+        """Let the user hear a key. The network makes the tone the other side hears."""
+        if self.thread and not self.texting:
+            del self.tones[2:]          # typing faster than it plays: do not fall behind
+            self.tones.append([k, 0])
+
+    def tone(self, out):
+        """Mix the next piece of the oldest key's tone in: 120 ms, softly in and out."""
+        k, done = self.tones[0]
+        low, high = (2 * math.pi * f / 32000 for f in self.KEYS[k])
+        a = array.array("h", out)
+        for i in range(0, len(a) - 1, 2):
+            if done >= 5120:            # with 40 ms of silence before the next key
+                break
+            if done < 3840:
+                v = int(2600 * min(1, done / 160, (3840 - done) / 160)
+                        * (math.sin(low * done) + math.sin(high * done)))
+                a[i] = max(-32768, min(32767, a[i] + v))
+                a[i + 1] = max(-32768, min(32767, a[i + 1] + v))
+            done += 1
+        self.tones[0][1] = done
+        if done >= 5120:
+            self.tones.pop(0)
+        return a.tobytes()
+
     def start(self):
         if self.thread:
             return
+        self.tones = []
         self.stop.clear()
+        self.blue = self.blue_ready = False
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
+        threading.Thread(target=self.watch, daemon=True).start()
 
     def end(self):
         if not self.thread:
@@ -194,6 +379,8 @@ class Audio:
         self.thread.join(10)
         self.thread = None
         self.muted = False
+        self.blue_ready = False
+        self.headset.off()
 
     def run(self):
         if self.regs is None:
@@ -222,7 +409,7 @@ class Audio:
             out_cmd = ["aplay", "-D", "plughw:0,0"] + fmt
             # the desktop's sound system can be holding the speaker: then play through it instead
             shared = ["runuser", "-u", "alarm", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000", "pacat", "--playback",
-                      "--raw", "--rate=32000", "--channels=2", "--format=s16le", "--latency-msec=60"]
+                      "--device=alsa_output.platform-sound.HiFi__Speaker__sink", "--raw", "--rate=32000", "--channels=2", "--format=s16le", "--latency-msec=60"]
             play = subprocess.Popen(out_cmd, stdin=subprocess.PIPE)
             start, routed, looked = time.time(), False, 0
             heard = peak = frames = 0
@@ -243,8 +430,8 @@ class Audio:
                 if routed:
                     top = max((abs(v) for v in array.array("h", b[:len(b) & ~1])), default=0)
                     peak, frames, heard = max(peak, top), frames + 1, heard + (top > 500)
-                if routed and self.text != self.texting:
-                    self.route_text(self.text)
+                if routed and (self.text, self.blue_ready and not self.text) != (self.texting, self.blue):
+                    self.route(self.text, self.blue_ready and not self.text)
                 if self.texting:
                     self.hear(b)
                     with self.speech_lock:
@@ -258,6 +445,15 @@ class Audio:
                         a[i] = max(-32768, min(32767, a[i] + v))
                         a[i + 1] = max(-32768, min(32767, a[i + 1] + v))
                     out = a.tobytes()
+                if self.tones and routed and not self.texting:
+                    out = self.tone(out)
+                if self.blue:
+                    out = self.headset.swap(out)
+                    if out is None:                                # switched off or out of reach: back to the phone
+                        self.blue_ready, out = False, bytes(len(b))
+                        self.bluetooth(False)
+                    elif self.muted:
+                        out = bytes(len(b))
                 if play.poll() is not None:                        # speaker busy: go through the sound system
                     try:
                         play.stdin.close()
@@ -280,7 +476,7 @@ class Audio:
             self.wr(0x53c, 0x56)
             for o, bit in ((0x460, 5), (0x464, 6)):
                 self.wr(o, self.rd(o) & ~(1 << 3 | 1 << bit))
-            self.texting = False
+            self.texting = self.blue = False
             self.wr(0x470, 0); self.wr(0x474, 0)
             os.write(sph, struct.pack("<IHHII", 0xffffffff, 0, 0x2f21, 5, 0)); drain(0.5)
             if play and play.stdin:
@@ -747,7 +943,7 @@ class Proximity:
         while True:
             time.sleep(0.2)
             s = self.phone.state
-            wanted = s["call"] in ("dialing", "active") and not s["speaker"] and not self.phone.audio.phones \
+            wanted = s["call"] in ("dialing", "active") and not s["speaker"] and not s.get("bluetooth") and not self.phone.audio.phones \
                 and prefs()["proximity"]
             if not wanted or not self.path:
                 if self.near:
@@ -792,6 +988,10 @@ def remember(**kw):
         f.flush(); os.fsync(f.fileno())
     os.replace(SETTINGS + ".new", SETTINGS)
 
+NETWORK_LOG = "/var/lib/vegas-phone/network.log"
+WEAK_5G = -101                          # dBm: 5G was fast at -96 and very slow from -105 down
+MODES = ("auto", "5g", "4g")
+
 class Data:
     """Mobile data. The network gives IPv6 only, with its own DNS64 name servers, so names that only have
     IPv4 addresses work too. Wi-Fi stays preferred: its route has the lower metric, and the mobile name
@@ -806,6 +1006,205 @@ class Data:
         self.again = self.checked = 0
         self.lost = 0
         self.wake = threading.Event()
+        self.mode = settings().get("network", "auto")
+        if self.mode not in MODES:
+            self.mode = "auto"
+        self.four = None                        # True while the modem is held on 4G, None: not asked yet
+        self.weak = self.fails = 0
+        self.next = self.until = self.block = self.since = 0
+        self.gap, self.hold = 300, 1800
+        self.refused = 1800                     # how long to leave 4G alone where it takes nobody by itself
+        self.gone = 0
+        self.area = ""
+        self.seen = (None, 0, 0)
+        self.calm = time.time()
+
+    def set_mode(self, mode):
+        if mode not in MODES:
+            return
+        self.mode = mode
+        remember(network=mode)
+        self.weak = self.fails = self.next = self.until = self.block = 0
+        self.gap, self.hold, self.refused = 300, 1800, 1800
+        self.phone.push(network=mode)
+        self.wake.set()
+
+    def note(self, *a):
+        """Why the network was switched. No place is written down, only signal and times."""
+        line = " ".join(str(x) for x in a)
+        log("network:", line)
+        try:
+            with open(NETWORK_LOG) as f:
+                old = f.readlines()[-199:]
+        except OSError:
+            old = []
+        with open(NETWORK_LOG, "w") as f:
+            f.writelines(old + [time.strftime("%Y-%m-%d %I:%M:%S %p ") + line + "\n"])
+
+    def rat(self):
+        """(network in use: 11 5G, 13 4G, 255 none; allowed: 3 4G only, 22 both)"""
+        r = re.search(r"\+ERAT: (\d+),\d+,(\d+)", "\n".join(self.phone.at.cmd("AT+ERAT?", 4)))
+        return (int(r.group(1)), int(r.group(2))) if r else (255, 0)
+
+    def where(self):
+        """The network's area code, only to notice that the phone has moved. Never logged or stored."""
+        r = re.search(r'\+ECELL: \d+,\d+,"?\w+"?,"?(\w+)"?,', "\n".join(self.phone.at.cmd("AT+ECELL", 4)))
+        return r.group(1) if r else ""
+
+    def free(self):
+        """No call, and no picture message on its way."""
+        return self.phone.state["call"] == "idle" and not os.path.exists("/run/vegas-phone.busy")
+
+    def count(self):
+        n = 0
+        for k in ("rx_bytes", "tx_bytes"):
+            with open("/sys/class/net/%s/statistics/%s" % (self.ifc, k)) as f:
+                n += int(f.read())
+        return n
+
+    def playing(self):
+        """True while anything plays or records. Not being able to tell counts as playing."""
+        for kind in ("sink-inputs", "source-outputs"):
+            r = run("runuser", "-u", "alarm", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000", "timeout", "8",
+                    "pactl", "list", kind)
+            if r.returncode or "Corked: no" in r.stdout:
+                return True
+        return False
+
+    def quiet(self):
+        """True once next to nothing went over mobile data for two minutes and nothing is playing. Videos load
+        in bursts, so one quiet moment means nothing."""
+        n, now = self.count(), time.time()
+        (ifc, was, then), self.seen = self.seen, (self.ifc, n, now)
+        if ifc != self.ifc or now <= then or (n - was) / (now - then) >= 3000:
+            self.calm = now
+        return now - self.calm >= 120 and not self.playing()
+
+    def check(self):
+        """20 large packets, about 50 KB with the replies: True good, False slow, None no answer at all."""
+        out = run("ping", "-6", "-q", "-I", self.ifc, "-s", "1200", "-i", "0.02", "-c", "20", "-w", "3",
+                  "2001:4860:4860::8888").stdout
+        loss, delay = re.search(r"([\d.]+)% packet loss", out), re.search(r"= [\d.]+/([\d.]+)/", out)
+        self.seen = (self.ifc, self.count(), time.time())       # our own packets are not the user's
+        if not loss or not delay:
+            return None
+        loss, delay = float(loss.group(1)), float(delay.group(1))
+        good = loss < 30 and delay < 500
+        self.note("check: %d%% lost, %d ms, signal %s:" % (loss, delay, self.phone.rsrp5 or "4G"), "good" if good else "slow")
+        return good
+
+    def switch(self, four, why):
+        """Move the modem to 4G only, or let it use 5G again. Mobile data is away for up to half a minute."""
+        if not self.free():
+            return False
+        self.note("to 4G:" if four else "5G allowed:", why)
+        self.down()
+        self.phone.push(data=self.state())
+        self.phone.at.cmd("AT+ERAT=3" if four else "AT+ERAT=22,32", 15)
+        self.four, self.since = four, time.time()
+        self.phone.rsrp5 = None
+        self.weak = self.fails = self.lost = 0
+        for _ in range(40):
+            time.sleep(1)
+            if self.phone.state["radio"] != "on":
+                return False
+            if self.rat()[0] != 255:
+                break
+        else:
+            self.note("no network after 40 s")
+            if four:
+                self.back()
+            return False
+        for _ in range(3):
+            if not self.want or self.ifc or self.phone.state["call"] != "idle":
+                break
+            self.up()
+        return bool(self.ifc)
+
+    def back(self):
+        """4G by itself gives no service at all here, not even for calls: allow 5G again whatever was chosen."""
+        if self.switch(False, "4G alone has no service here, next try in %d min" % (self.refused // 60)):
+            self.gone = 0
+        self.block = time.time() + self.refused
+        self.refused = min(self.refused * 2, 14400)
+
+    def steer(self):
+        """Keep to the chosen network mode. Automatic: 5G, unless it is weak and slow here and 4G is better."""
+        if self.four is None:
+            self.four = self.rat()[1] == 3
+            self.until = time.time() + self.hold
+        if not self.free():
+            return
+        if self.four and self.rat()[0] == 255:
+            self.gone = self.gone or time.time()
+            if time.time() - self.gone > 60:
+                self.back()
+            return
+        self.gone = 0
+        if self.mode != "auto":
+            if self.four and self.mode != "4g":
+                self.switch(False, "chosen in Settings")
+            elif self.mode == "4g" and not self.four:
+                if not self.block:
+                    self.switch(True, "chosen in Settings")
+                elif time.time() > self.block and (not self.ifc or self.quiet()):
+                    if self.switch(True, "trying 4G again"):
+                        self.refused = 1800
+            return
+        now = time.time()
+        if not self.ifc:
+            if self.four and now > self.since + 180:        # 4G gives no data here
+                self.block = now + 3600
+                self.switch(False, "no data on 4G")
+            return
+        idle = self.quiet()
+        if self.four:
+            if now < self.since + 300 or not idle:
+                return
+            moved = False
+            if now < self.until:
+                area = self.where()
+                moved = bool(area and self.area and area != self.area)
+                self.area = self.area or area
+                if not moved:
+                    return
+                self.hold = 1800
+            if self.switch(False, "moved, trying 5G" if moved else "trying 5G again"):
+                time.sleep(12)                              # time for a fresh signal reading
+                if self.check():
+                    self.hold, self.gap, self.next = 1800, 300, time.time() + 300
+                    return
+            elif not self.free():
+                return
+            self.hold = min(self.hold * 2, 14400)
+            self.area = ""
+            self.switch(True, "5G is still slow here, next try in %d min" % (self.hold // 60))
+            self.until = time.time() + self.hold
+            return
+        level = self.phone.rsrp5
+        if level is None or level > WEAK_5G:
+            self.weak = self.fails = 0
+            self.gap = 300
+            return
+        self.weak += 1
+        if self.weak < 3 or now < self.next or now < self.block or not idle:
+            return
+        good = self.check()
+        if good is None:
+            self.next = now + 300
+        elif good:
+            self.fails, self.next, self.gap = 0, now + self.gap, min(self.gap * 2, 1800)
+        else:
+            self.fails += 1
+            self.next = now + 20
+            if self.fails < 2:
+                return
+            self.area = ""
+            if self.switch(True, "5G is weak and slow (%d dBm)" % level) and self.check():
+                self.until = time.time() + self.hold
+            elif self.four and self.free():
+                self.block = time.time() + 3600
+                self.switch(False, "4G is no better")
 
     def set(self, on):
         self.want, self.tries, self.again = on, 0, 0
@@ -847,9 +1246,11 @@ class Data:
         return []
 
     def up(self):
+        for n in range(4):                            # what an earlier connection left: addresses and a route
+            run("ip", "link", "set", "ccmni%d" % n, "down")
         r = subprocess.run(["python3", "/usr/local/sbin/vegas-mipc", "frames-volte.txt", "DATA_ACT_CALL_REQ"],
                            cwd=PRIV, capture_output=True, text=True, timeout=150)
-        m = re.search(r"8109 = ([0-9a-f]{32})", r.stdout)
+        m = re.search(r"[08]109 = ([0-9a-f]{32})", r.stdout)
         if not m:
             log("data: no address from the modem")
             return
@@ -898,6 +1299,10 @@ class Data:
                 if self.phone.state["radio"] != "on" or not self.want:
                     self.down()
                     self.tries = 0
+                    if self.phone.state["radio"] != "on":
+                        self.four = None
+                    elif self.mode != "auto":
+                        self.steer()
                 elif self.phone.state["call"] == "idle":
                     if self.ifc and not (self.alive() and self.passing()):
                         log("data: lost, connecting again")
@@ -910,7 +1315,8 @@ class Data:
                     elif self.ifc:
                         self.tries = 0
                         self.names()
-                self.phone.push(data=self.state())
+                    self.steer()
+                self.phone.push(data=self.state(), held4g=bool(self.four))
             except (OSError, subprocess.TimeoutExpired) as e:
                 log("data:", e)
 
@@ -1100,6 +1506,7 @@ class Phone:
         self.minute = -1
         self.refused = set()
         self.audio = Audio()
+        self.audio.changed = lambda: self.push(headset=self.audio.headset.name, bluetooth=self.audio.blue_ready)
         self.textcall = TextCall(self)
         self.ringer = Ringer()
         make_ring()
@@ -1110,14 +1517,16 @@ class Phone:
         self.clients = []
         mark_call(False)                                    # left over if we were stopped during a call
         self.state = {"radio": "off", "call": "idle", "number": "", "since": 0, "muted": False, "note": "",
-                      "speaker": False, "level": 4,
+                      "speaker": False, "level": 4, "headset": "", "bluetooth": False,
                       "unread": 0, "missed": 0, "data": "off", "bars": 0, "carrier": "", "net": "",
                       "airplane": bool(settings().get("airplane")), "voicemail": int(settings().get("voicemail", 0)),
                       "waiting": "", "waiting_name": "", "held": "", "held_name": "", "conference": False,
                       "textcall": False, "textpending": False}
         self.busy = threading.Lock()
         self.holding = False
+        self.rsrp5 = None                  # 5G signal in dBm, None while on 4G
         self.data = Data(self)
+        self.state.update(network=self.data.mode, held4g=False)
         self.mail = Mail(self)
         self.state.update(self.counts())
         self.badge()
@@ -1382,6 +1791,7 @@ class Phone:
                 self.at.cmd("AT+CCWA=1,1")                 # call waiting
                 self.at.cmd("AT+COPS=3,0")                 # only picks names, not numbers, for AT+COPS?
                 self.push(radio="on", note="")
+                self.standard()
         except (OSError, subprocess.TimeoutExpired) as e:
             log("on:", e)
             self.push(radio="off", note="Modem did not start")
@@ -1390,6 +1800,14 @@ class Phone:
             later.start()
         finally:
             self.busy.release()
+
+    def standard(self):
+        """The standard modem setup: hand the plain command channel to ModemManager, for other apps."""
+        if modemat.standard():
+            r = run("modprobe", "ccci_wwan")
+            if not r.returncode:
+                r = run("systemctl", "start", "ModemManager")
+            log("standard modem service:", (r.stderr.strip() or "failed") if r.returncode else "started")
 
     def retry(self):
         if self.state["radio"] == "off" and settings().get("cellular", True) and not self.state["airplane"]:
@@ -1437,6 +1855,7 @@ class Phone:
                 if rsrp != 255:
                     dbm = rsrp - 141
                     bars = 4 if dbm >= -90 else 3 if dbm >= -100 else 2 if dbm >= -110 else 1
+                self.rsrp5 = v[7] - 157 if net == "5G" and len(v) > 7 and v[7] != 255 else None
         self.push(bars=bars, carrier=carrier, net=net)
         self.top_bar()
         if not self.own and self.own_number():
@@ -1478,6 +1897,9 @@ class Phone:
             return
         if cmd == "data":
             self.data.set(bool(m.get("on")))
+            return
+        if cmd == "network":                                # auto, 5g or 4g
+            self.data.set_mode(m.get("mode"))
             return
         if cmd == "identity":                               # Settings asks; only ever sent on request
             got = [x for l in self.at.cmd("AT+CGSN") for x in re.findall(r"(?<!\d)\d{15}(?!\d)", l)]
@@ -1641,8 +2063,15 @@ class Phone:
             if self.audio.thread and self.audio.regs:
                 self.audio.mic()
             self.push(muted=self.audio.muted)
+        elif cmd == "bluetooth":
+            if m.get("on") and self.audio.speaker:
+                self.audio.speaker = False
+                self.push(speaker=False)
+            self.audio.bluetooth(bool(m.get("on")))
         elif cmd == "speaker":
             self.audio.speaker = bool(m.get("on"))
+            if self.audio.speaker and self.audio.blue:
+                self.audio.bluetooth(False)
             if self.audio.thread:
                 self.audio.amps()
             self.push(speaker=self.audio.speaker)
@@ -1650,9 +2079,14 @@ class Phone:
             self.audio.level = max(1, min(5, self.audio.level + (1 if m.get("step", 0) > 0 else -1)))
             if self.audio.thread:
                 self.audio.amps()
+                if self.audio.blue:
+                    self.audio.headset.volume(self.audio.level)
             self.push(level=self.audio.level)
         elif cmd == "dtmf" and re.fullmatch(r"[0-9*#]", str(m.get("key", ""))):
-            self.at.cmd("AT+VTS=" + m["key"])
+            self.audio.key(m["key"])
+            r = self.at.cmd("AT+VTS=" + m["key"])
+            if "OK" not in r:                               # not which key: that can be part of a PIN
+                log("keypad: the modem refused a key:", " ".join(r)[-40:])
         elif cmd == "off" and self.state["call"] == "idle":
             remember(cellular=False)
             self.radio_off("Cellular is off")
@@ -1704,7 +2138,7 @@ class Phone:
                     self.textcall.end()
                     self.ended(self.history.finish())
                     self.in_call("idle", 0)
-                    self.push(call="idle", muted=False, speaker=False, since=0, note="Call ended",
+                    self.push(call="idle", muted=False, speaker=False, headset="", bluetooth=False, since=0, note="Call ended",
                               waiting="", held="", conference=False, textcall=False,
                               textpending=False)
                 continue

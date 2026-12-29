@@ -16,7 +16,13 @@ install -m 755 vegas-phone-bar /usr/local/bin/
 python3 -I bar.py
 install -m 755 vegas-phonectl /usr/local/bin/
 python3 -I qs.py
-install -m 644 mms.py /usr/local/lib/vegas-phone/
+install -m 644 mms.py modemat.py /usr/local/lib/vegas-phone/
+# only used with the standard modem setup (vegas-modem-setup standard)
+install -D -m 644 modemmanager.conf /etc/systemd/system/ModemManager.service.d/vegas.conf
+install -D -m 644 sysusers.conf /etc/sysusers.d/vegas-radio.conf
+systemd-sysusers vegas-radio.conf
+install -D -m 644 50-vegas-modem.rules /etc/polkit-1/rules.d/50-vegas-modem.rules
+install -m 755 vegas-modem-setup /usr/local/sbin/
 install -d /usr/local/share/vegas-messages/icons
 install -m 644 icons/*.svg /usr/local/share/vegas-messages/icons/
 # text call: the engine and models are fetched separately by textcall-setup.sh, run on a PC

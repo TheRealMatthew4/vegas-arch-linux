@@ -1,0 +1,874 @@
+diff --git a/meson.build b/meson.build
+index d815ec3..318230c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -338,6 +338,7 @@ plugins_options_reqs = {
+   'gosuncn': {'available': true, 'shared': []},
+   'haier': {'available': true, 'shared': []},
+   'huawei': {'available': true, 'shared': []},
++  'ccci': {'available': true, 'shared': []},
+   'intel': {'available': true, 'shared': ['xmm']},
+   'iridium': {'available': true, 'shared': []},
+   'linktop': {'available': true, 'shared': []},
+diff --git a/meson_options.txt b/meson_options.txt
+index c0609fe..07da17c 100644
+--- a/meson_options.txt
++++ b/meson_options.txt
+@@ -39,6 +39,7 @@ option('plugin_foxconn', type: 'feature', value: 'auto', description: 'enable fo
+ option('plugin_gosuncn', type: 'feature', value: 'auto', description: 'enable gosuncn plugin support')
+ option('plugin_haier', type: 'feature', value: 'auto', description: 'enable haier plugin support')
+ option('plugin_huawei', type: 'feature', value: 'auto', description: 'enable huawei plugin support')
++option('plugin_ccci', type: 'feature', value: 'auto', description: 'enable MediaTek built-in modem (CCCI) plugin support')
+ option('plugin_intel', type: 'feature', value: 'auto', description: 'enable intel plugin support')
+ option('plugin_iridium', type: 'feature', value: 'auto', description: 'enable iridium plugin support')
+ option('plugin_linktop', type: 'feature', value: 'auto', description: 'enable linktop plugin support')
+diff --git a/src/plugins/ccci/mm-bearer-ccci.c b/src/plugins/ccci/mm-bearer-ccci.c
+new file mode 100644
+index 0000000..2c1f877
+--- /dev/null
++++ b/src/plugins/ccci/mm-bearer-ccci.c
+@@ -0,0 +1,496 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Data connections of the modem built into MediaTek phone chips.
++ *
++ * AT commands can not start one here. It takes MIPC, the binary protocol the modem speaks on channels of its
++ * own: a 16 byte header (magic, 0, SIM, message, transaction, length) followed by fields (type, length, value),
++ * each filled up to a multiple of 8 bytes. An answer has the number of its request plus one.
++ */
++#include <config.h>
++
++#include <arpa/inet.h>
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "ModemManager.h"
++#include "mm-bearer-ccci.h"
++#include "mm-errors-types.h"
++#include "mm-log-object.h"
++
++#define MIPC_PORT        "/dev/ttyCMIPC4"
++#define MIPC_MAGIC       0x24541984
++#define MIPC_HEADER      16
++#define MIPC_SIM_1       0x01
++#define MIPC_SIM_NONE    0xff
++
++#define MSG_OPEN         0x0301
++#define MSG_CLOSE        0x0303
++#define MSG_ACT_CALL     0x0201
++#define MSG_DEACT_CALL   0x0203
++#define MSG_DATA_ALLOW   0x020d
++
++#define FIELD_RESULT     0x0000
++/* open */
++#define FIELD_VERSION    0x0100
++#define FIELD_CLIENT     0x0101
++#define FIELD_USAGE      0x0102
++/* call */
++#define FIELD_CALL_ID    0x0100
++#define FIELD_APN        0x0101
++#define FIELD_APN_TYPE   0x0102
++#define FIELD_PDP_TYPE   0x0103
++#define FIELD_ROAMING    0x0104
++#define FIELD_AUTH       0x0105
++#define FIELD_USER       0x0106
++#define FIELD_PASSWORD   0x0107
++/* its answer; one more address of a kind adds 1 to the number */
++#define FIELD_V6_ADDRESS 0x0109
++#define FIELD_INTERFACE  0x0112
++#define FIELD_V6_DNS     0x0113
++
++/* The network's own limit is higher, but larger packets are lost behind some of its translators. */
++#define DATA_MTU         1400
++
++#define TIMEOUT_OPEN     5
++#define TIMEOUT_CALL     60
++
++struct _MMBearerCcci {
++    MMBaseBearer parent;
++    /* call number in the modem, -1 while there is none */
++    gint         call_id;
++};
++
++G_DEFINE_TYPE (MMBearerCcci, mm_bearer_ccci, MM_TYPE_BASE_BEARER)
++
++/*****************************************************************************/
++/* Messages. These block, and only run in threads of their own. */
++
++static void
++message_add (GByteArray *msg, guint16 type, gconstpointer value, guint16 length)
++{
++    static const guint8 zeros[8] = { 0 };
++    guint16             head[2] = { GUINT16_TO_LE (type), GUINT16_TO_LE (length) };
++
++    g_byte_array_append (msg, (const guint8 *) head, sizeof (head));
++    g_byte_array_append (msg, value, length);
++    g_byte_array_append (msg, zeros, (8 - (sizeof (head) + length) % 8) % 8);
++}
++
++static void
++message_add_byte (GByteArray *msg, guint16 type, guint8 value)
++{
++    message_add (msg, type, &value, 1);
++}
++
++static void
++message_add_u32 (GByteArray *msg, guint16 type, guint32 value)
++{
++    value = GUINT32_TO_LE (value);
++    message_add (msg, type, &value, 4);
++}
++
++static void
++message_add_string (GByteArray *msg, guint16 type, const gchar *value)
++{
++    message_add (msg, type, value, strlen (value) + 1);
++}
++
++static GByteArray *
++message_new (guint16 sim, guint16 id)
++{
++    static guint16  transaction;
++    GByteArray     *msg;
++    guint32         magic[2] = { GUINT32_TO_LE (MIPC_MAGIC), 0 };
++    guint16         head[4] = { GUINT16_TO_LE (sim), GUINT16_TO_LE (id), 0, 0 };
++
++    head[2] = GUINT16_TO_LE (++transaction | 0x4000);
++    msg = g_byte_array_new ();
++    g_byte_array_append (msg, (const guint8 *) magic, sizeof (magic));
++    g_byte_array_append (msg, (const guint8 *) head, sizeof (head));
++    return msg;
++}
++
++static guint16
++get_u16 (const guint8 *data)
++{
++    return data[0] | (data[1] << 8);
++}
++
++static const guint8 *
++message_find (const GByteArray *msg, guint16 type, guint16 length)
++{
++    guint i = MIPC_HEADER;
++
++    while (i + 4 <= msg->len) {
++        guint16 size = get_u16 (&msg->data[i + 2]);
++
++        if (i + 4 + size > msg->len)
++            break;
++        /* the top bit marks fields that are part of a list, and is not always set for the same ones */
++        if ((get_u16 (&msg->data[i]) & 0x7fff) == type && size == length)
++            return &msg->data[i + 4];
++        i += (4 + size + 7) & ~7u;
++    }
++    return NULL;
++}
++
++/* Send a message and wait for its answer. Takes the message. */
++static GByteArray *
++message_run (int fd, GByteArray *msg, guint timeout, GError **error)
++{
++    g_autoptr(GByteArray) request = msg;
++    g_autoptr(GByteArray) input = g_byte_array_new ();
++    const guint32         magic = GUINT32_TO_LE (MIPC_MAGIC);
++    guint16               length = GUINT16_TO_LE (msg->len - MIPC_HEADER);
++    guint16               wanted = get_u16 (&msg->data[10]) + 1;
++    gint64                end = g_get_monotonic_time () + timeout * G_USEC_PER_SEC;
++
++    memcpy (&msg->data[14], &length, 2);
++    if (write (fd, msg->data, msg->len) != (gssize) msg->len) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "couldn't write to the modem: %s", g_strerror (errno));
++        return NULL;
++    }
++
++    while (g_get_monotonic_time () < end) {
++        struct pollfd pfd = { .fd = fd, .events = POLLIN };
++        guint8        buffer[4096];
++        gssize        n;
++
++        if (poll (&pfd, 1, 500) <= 0)
++            continue;
++        n = read (fd, buffer, sizeof (buffer));
++        if (n < 0 && errno != EAGAIN && errno != EINTR) {
++            g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "couldn't read from the modem: %s", g_strerror (errno));
++            return NULL;
++        }
++        if (n > 0)
++            g_byte_array_append (input, buffer, n);
++
++        while (input->len >= MIPC_HEADER) {
++            guint size;
++
++            if (memcmp (input->data, &magic, 4)) {
++                g_byte_array_remove_index (input, 0);
++                continue;
++            }
++            size = MIPC_HEADER + get_u16 (&input->data[14]);
++            if (input->len < size)
++                break;
++            if (get_u16 (&input->data[10]) == wanted) {
++                GByteArray   *answer = g_byte_array_append (g_byte_array_new (), input->data, size);
++                const guint8 *result = message_find (answer, FIELD_RESULT, 4);
++
++                if (result && (get_u16 (result) || get_u16 (result + 2))) {
++                    g_set_error (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN,
++                                 "the modem refused message 0x%04x: 0x%x", wanted - 1,
++                                 get_u16 (result) | ((guint) get_u16 (result + 2) << 16));
++                    g_byte_array_unref (answer);
++                    return NULL;
++                }
++                return answer;
++            }
++            g_byte_array_remove_range (input, 0, size);
++        }
++    }
++    g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_TIMEOUT, "the modem didn't answer message 0x%04x", wanted - 1);
++    return NULL;
++}
++
++static int
++mipc_open (GError **error)
++{
++    GByteArray *msg;
++    int         fd;
++
++    fd = open (MIPC_PORT, O_RDWR | O_NOCTTY | O_NONBLOCK | O_CLOEXEC);
++    if (fd < 0) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "couldn't open " MIPC_PORT ": %s", g_strerror (errno));
++        return -1;
++    }
++    msg = message_new (MIPC_SIM_NONE, MSG_OPEN);
++    message_add_u32 (msg, FIELD_VERSION, 2);
++    message_add_string (msg, FIELD_CLIENT, MIPC_PORT);
++    message_add_byte (msg, FIELD_USAGE, 1);
++    msg = message_run (fd, msg, TIMEOUT_OPEN, error);
++    if (!msg) {
++        close (fd);
++        return -1;
++    }
++    g_byte_array_unref (msg);
++    return fd;
++}
++
++static void
++mipc_close (int fd)
++{
++    g_autoptr(GByteArray) msg = message_new (MIPC_SIM_NONE, MSG_CLOSE);
++
++    if (write (fd, msg->data, msg->len) < 0) {
++        /* nothing left to do about it */
++    }
++    close (fd);
++}
++
++/*****************************************************************************/
++/* Connect */
++
++typedef struct {
++    gchar            *apn;
++    gchar            *user;
++    gchar            *password;
++    MMBearerIpFamily  family;
++    gint              call_id;
++    gint              interface;
++    MMBearerIpConfig *ipv6;
++} Call;
++
++static void
++call_free (Call *call)
++{
++    g_free (call->apn);
++    g_free (call->user);
++    g_free (call->password);
++    g_clear_object (&call->ipv6);
++    g_free (call);
++}
++
++static MMBearerIpConfig *
++read_ipv6_config (const GByteArray *answer)
++{
++    const guint8     *value;
++    MMBearerIpConfig *config;
++    gchar             text[INET6_ADDRSTRLEN];
++    gchar             dns[2][INET6_ADDRSTRLEN];
++    const gchar      *servers[3] = { NULL };
++    guint             i;
++    guint             n = 0;
++
++    value = message_find (answer, FIELD_V6_ADDRESS, 16);
++    if (!value || !inet_ntop (AF_INET6, value, text, sizeof (text)))
++        return NULL;
++    config = mm_bearer_ip_config_new ();
++    mm_bearer_ip_config_set_method (config, MM_BEARER_IP_METHOD_STATIC);
++    mm_bearer_ip_config_set_address (config, text);
++    mm_bearer_ip_config_set_prefix (config, 64);
++    mm_bearer_ip_config_set_mtu (config, DATA_MTU);
++    for (i = 0; i < 2; i++) {
++        value = message_find (answer, FIELD_V6_DNS + i, 16);
++        if (value && inet_ntop (AF_INET6, value, dns[n], sizeof (dns[n]))) {
++            servers[n] = dns[n];
++            n++;
++        }
++    }
++    if (n)
++        mm_bearer_ip_config_set_dns (config, servers);
++    return config;
++}
++
++static void
++connect_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
++{
++    Call                  *call = task_data;
++    g_autoptr(GByteArray)  answer = NULL;
++    GByteArray            *msg;
++    GError                *error = NULL;
++    const guint8          *value;
++    int                    fd;
++
++    fd = mipc_open (&error);
++    if (fd < 0) {
++        g_task_return_error (task, error);
++        return;
++    }
++
++    /* not every firmware needs this one, so its answer does not matter */
++    msg = message_run (fd, message_new (MIPC_SIM_1, MSG_DATA_ALLOW), TIMEOUT_OPEN, NULL);
++    g_clear_pointer (&msg, g_byte_array_unref);
++
++    msg = message_new (MIPC_SIM_1, MSG_ACT_CALL);
++    message_add_string (msg, FIELD_APN, call->apn);
++    message_add_u32 (msg, FIELD_APN_TYPE, 1);           /* internet */
++    message_add_byte (msg, FIELD_PDP_TYPE, call->family == MM_BEARER_IP_FAMILY_IPV4 ? 1 :
++                                           call->family == MM_BEARER_IP_FAMILY_IPV6 ? 2 : 3);
++    message_add_byte (msg, FIELD_ROAMING, 3);           /* the same while roaming; ModemManager decides that */
++    message_add_byte (msg, FIELD_AUTH, call->user ? 3 : 0);     /* PAP or CHAP */
++    if (call->user)
++        message_add_string (msg, FIELD_USER, call->user);
++    if (call->password)
++        message_add_string (msg, FIELD_PASSWORD, call->password);
++    answer = message_run (fd, msg, TIMEOUT_CALL, &error);
++    mipc_close (fd);
++    if (!answer) {
++        g_task_return_error (task, error);
++        return;
++    }
++
++    value = message_find (answer, FIELD_CALL_ID, 1);
++    call->call_id = value ? *value : 0;
++    value = message_find (answer, FIELD_INTERFACE, 1);
++    call->interface = value ? *value : -1;
++    call->ipv6 = read_ipv6_config (answer);
++    if (call->interface < 0 || !call->ipv6) {
++        /* IPv4 addresses have fields of their own, which nobody could look at yet: no network here gave one */
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "the modem gave no IPv6 address or no interface");
++        return;
++    }
++    g_task_return_boolean (task, TRUE);
++}
++
++static MMBearerConnectResult *
++connect_bearer_finish (MMBaseBearer *bearer, GAsyncResult *res, GError **error)
++{
++    MMBearerCcci            *self = MM_BEARER_CCCI (bearer);
++    Call                    *call = g_task_get_task_data (G_TASK (res));
++    g_autoptr(MMBaseModem)   modem = NULL;
++    g_autofree gchar        *name = NULL;
++    GList                   *ports;
++    GList                   *l;
++    MMBearerConnectResult   *result = NULL;
++
++    if (!g_task_propagate_boolean (G_TASK (res), error))
++        return NULL;
++
++    g_object_get (self, MM_BASE_BEARER_MODEM, &modem, NULL);
++    name = g_strdup_printf ("ccmni%d", call->interface);
++    ports = mm_base_modem_get_data_ports (modem);
++    for (l = ports; l && !result; l = g_list_next (l)) {
++        if (g_str_equal (mm_port_get_device (MM_PORT (l->data)), name))
++            result = mm_bearer_connect_result_new (MM_PORT (l->data), NULL, call->ipv6);
++    }
++    g_list_free_full (ports, g_object_unref);
++    if (!result) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_NOT_FOUND, "no network interface %s", name);
++        return NULL;
++    }
++    self->call_id = call->call_id;
++    mm_obj_info (self, "call %d is up on %s", call->call_id, name);
++    return result;
++}
++
++static void
++connect_bearer (MMBaseBearer *bearer, GCancellable *cancellable, GAsyncReadyCallback callback, gpointer user_data)
++{
++    MMBearerProperties *config = mm_base_bearer_peek_config (bearer);
++    g_autoptr(GTask)    task = NULL;
++    const gchar        *user;
++    Call               *call;
++
++    task = g_task_new (bearer, cancellable, callback, user_data);
++    if (!mm_bearer_properties_get_apn (config)) {
++        g_task_return_new_error (task, MM_CORE_ERROR, MM_CORE_ERROR_INVALID_ARGS, "an APN is needed");
++        return;
++    }
++    call = g_new0 (Call, 1);
++    call->apn = g_strdup (mm_bearer_properties_get_apn (config));
++    user = mm_bearer_properties_get_user (config);
++    call->user = (user && *user) ? g_strdup (user) : NULL;
++    call->password = g_strdup (mm_bearer_properties_get_password (config));
++    call->family = mm_bearer_properties_get_ip_type (config);
++    g_task_set_task_data (task, call, (GDestroyNotify) call_free);
++    g_task_run_in_thread (task, connect_thread);
++}
++
++/*****************************************************************************/
++/* Disconnect */
++
++static void
++disconnect_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancellable)
++{
++    g_autoptr(GByteArray)  answer = NULL;
++    GByteArray            *msg;
++    GError                *error = NULL;
++    int                    fd;
++
++    fd = mipc_open (&error);
++    if (fd < 0) {
++        g_task_return_error (task, error);
++        return;
++    }
++    msg = message_new (MIPC_SIM_1, MSG_DEACT_CALL);
++    message_add_byte (msg, FIELD_CALL_ID, GPOINTER_TO_INT (task_data));
++    answer = message_run (fd, msg, TIMEOUT_CALL, &error);
++    mipc_close (fd);
++
++    /* a refusal means that the modem has no such call any more */
++    if (!answer && !g_error_matches (error, MM_MOBILE_EQUIPMENT_ERROR, MM_MOBILE_EQUIPMENT_ERROR_UNKNOWN)) {
++        g_task_return_error (task, error);
++        return;
++    }
++    g_clear_error (&error);
++    g_task_return_boolean (task, TRUE);
++}
++
++static gboolean
++disconnect_bearer_finish (MMBaseBearer *bearer, GAsyncResult *res, GError **error)
++{
++    if (!g_task_propagate_boolean (G_TASK (res), error))
++        return FALSE;
++    MM_BEARER_CCCI (bearer)->call_id = -1;
++    return TRUE;
++}
++
++static void
++disconnect_bearer (MMBaseBearer *bearer, GAsyncReadyCallback callback, gpointer user_data)
++{
++    g_autoptr(GTask) task = g_task_new (bearer, NULL, callback, user_data);
++    gint             call_id = MM_BEARER_CCCI (bearer)->call_id;
++
++    if (call_id < 0) {
++        g_task_return_boolean (task, TRUE);
++        return;
++    }
++    g_task_set_task_data (task, GINT_TO_POINTER (call_id), NULL);
++    g_task_run_in_thread (task, disconnect_thread);
++}
++
++/*****************************************************************************/
++
++static void
++report_connection_status (MMBaseBearer *bearer, MMBearerConnectionStatus status, const GError *connection_error)
++{
++    if (status == MM_BEARER_CONNECTION_STATUS_DISCONNECTED)
++        MM_BEARER_CCCI (bearer)->call_id = -1;
++    MM_BASE_BEARER_CLASS (mm_bearer_ccci_parent_class)->report_connection_status (bearer, status, connection_error);
++}
++
++MMBaseBearer *
++mm_bearer_ccci_new (MMBroadbandModem *modem, MMBearerProperties *config)
++{
++    MMBaseBearer *bearer;
++
++    bearer = g_object_new (MM_TYPE_BEARER_CCCI,
++                           MM_BASE_BEARER_MODEM,  modem,
++                           MM_BASE_BEARER_CONFIG, config,
++                           NULL);
++    mm_base_bearer_export (bearer);
++    return bearer;
++}
++
++static void
++mm_bearer_ccci_init (MMBearerCcci *self)
++{
++    self->call_id = -1;
++}
++
++static void
++mm_bearer_ccci_class_init (MMBearerCcciClass *klass)
++{
++    MMBaseBearerClass *bearer_class = MM_BASE_BEARER_CLASS (klass);
++
++    bearer_class->connect = connect_bearer;
++    bearer_class->connect_finish = connect_bearer_finish;
++    bearer_class->disconnect = disconnect_bearer;
++    bearer_class->disconnect_finish = disconnect_bearer_finish;
++    bearer_class->report_connection_status = report_connection_status;
++    /* the modem says so itself when a connection ends */
++    bearer_class->load_connection_status = NULL;
++    bearer_class->load_connection_status_finish = NULL;
++#if defined WITH_SUSPEND_RESUME
++    bearer_class->reload_connection_status = NULL;
++    bearer_class->reload_connection_status_finish = NULL;
++#endif
++}
+diff --git a/src/plugins/ccci/mm-bearer-ccci.h b/src/plugins/ccci/mm-bearer-ccci.h
+new file mode 100644
+index 0000000..2a62f8a
+--- /dev/null
++++ b/src/plugins/ccci/mm-bearer-ccci.h
+@@ -0,0 +1,14 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef MM_BEARER_CCCI_H
++#define MM_BEARER_CCCI_H
++
++#include "mm-base-bearer.h"
++#include "mm-broadband-modem.h"
++
++#define MM_TYPE_BEARER_CCCI (mm_bearer_ccci_get_type ())
++G_DECLARE_FINAL_TYPE (MMBearerCcci, mm_bearer_ccci, MM, BEARER_CCCI, MMBaseBearer)
++
++MMBaseBearer *mm_bearer_ccci_new (MMBroadbandModem *modem, MMBearerProperties *config);
++
++#endif
+diff --git a/src/plugins/ccci/mm-broadband-modem-ccci.c b/src/plugins/ccci/mm-broadband-modem-ccci.c
+new file mode 100644
+index 0000000..9517a15
+--- /dev/null
++++ b/src/plugins/ccci/mm-broadband-modem-ccci.c
+@@ -0,0 +1,218 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * The modem built into MediaTek phone chips (Dimensity). It follows the standard AT commands for nearly
++ * everything; what differs is how the network generation is chosen and how data connections are started.
++ */
++#include <config.h>
++
++#include <stdio.h>
++
++#include "ModemManager.h"
++#include "mm-base-modem-at.h"
++#include "mm-bearer-ccci.h"
++#include "mm-broadband-modem-ccci.h"
++#include "mm-errors-types.h"
++#include "mm-iface-modem.h"
++#include "mm-log-object.h"
++
++struct _MMBroadbandModemCcci {
++    MMBroadbandModem parent;
++};
++
++static void iface_modem_init (MMIfaceModemInterface *iface);
++
++static MMIfaceModemInterface *iface_modem_parent;
++
++G_DEFINE_TYPE_EXTENDED (MMBroadbandModemCcci, mm_broadband_modem_ccci, MM_TYPE_BROADBAND_MODEM, 0,
++                        G_IMPLEMENT_INTERFACE (MM_TYPE_IFACE_MODEM, iface_modem_init))
++
++/*****************************************************************************/
++/* 5G is missing from the standard answers about what the modem can do */
++
++static MMModemCapability
++load_current_capabilities_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
++{
++    MMModemCapability capabilities;
++
++    capabilities = iface_modem_parent->load_current_capabilities_finish (self, res, error);
++    return capabilities ? capabilities | MM_MODEM_CAPABILITY_5GNR : capabilities;
++}
++
++/*****************************************************************************/
++/* The modem calls itself "MTK2" from "MTK1"; the chip's name is only at the start of the firmware version */
++
++static void
++load_manufacturer (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    g_autoptr(GTask) task = g_task_new (self, NULL, callback, user_data);
++
++    g_task_return_boolean (task, TRUE);
++}
++
++static gchar *
++load_manufacturer_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
++{
++    return g_strdup ("MediaTek");
++}
++
++static void
++load_model (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    mm_base_modem_at_command (MM_BASE_MODEM (self), "+CGMR", 5, FALSE, callback, user_data);
++}
++
++static gchar *
++load_model_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
++{
++    const gchar *response;
++    guint        chip;
++
++    response = mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error);
++    if (!response)
++        return NULL;
++    if (sscanf (response, "+CGMR: MT%u", &chip) != 1)
++        return g_strdup ("built-in modem");
++    return g_strdup_printf ("MT%u", chip);
++}
++
++/*****************************************************************************/
++/* Allowed networks: +ERAT=3 is 4G only, +ERAT=22,32 4G and 5G with 5G preferred */
++
++static const MMModemModeCombination modes[] = {
++    { .allowed = MM_MODEM_MODE_4G | MM_MODEM_MODE_5G, .preferred = MM_MODEM_MODE_5G },
++    { .allowed = MM_MODEM_MODE_4G,                    .preferred = MM_MODEM_MODE_NONE },
++};
++
++static GArray *
++load_supported_modes_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
++{
++    GArray *array = g_array_sized_new (FALSE, FALSE, sizeof (MMModemModeCombination), G_N_ELEMENTS (modes));
++
++    return g_array_append_vals (array, modes, G_N_ELEMENTS (modes));
++}
++
++static void
++load_supported_modes (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    g_autoptr(GTask) task = g_task_new (self, NULL, callback, user_data);
++
++    g_task_return_boolean (task, TRUE);
++}
++
++static gboolean
++load_current_modes_finish (MMIfaceModem *self, GAsyncResult *res,
++                           MMModemMode *allowed, MMModemMode *preferred, GError **error)
++{
++    const gchar *response;
++    guint        mode;
++
++    response = mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error);
++    if (!response)
++        return FALSE;
++    if (sscanf (response, "+ERAT: %*u,%*u,%u", &mode) != 1) {
++        g_set_error (error, MM_CORE_ERROR, MM_CORE_ERROR_FAILED, "unexpected +ERAT answer: '%s'", response);
++        return FALSE;
++    }
++    *allowed = (mode == 3) ? modes[1].allowed : modes[0].allowed;
++    *preferred = (mode == 3) ? modes[1].preferred : modes[0].preferred;
++    return TRUE;
++}
++
++static void
++load_current_modes (MMIfaceModem *self, GAsyncReadyCallback callback, gpointer user_data)
++{
++    mm_base_modem_at_command (MM_BASE_MODEM (self), "+ERAT?", 5, FALSE, callback, user_data);
++}
++
++static gboolean
++set_current_modes_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
++{
++    return !!mm_base_modem_at_command_finish (MM_BASE_MODEM (self), res, error);
++}
++
++static void
++set_current_modes (MMIfaceModem *self, MMModemMode allowed, MMModemMode preferred,
++                   GAsyncReadyCallback callback, gpointer user_data)
++{
++    gboolean only_4g = (allowed == MM_MODEM_MODE_4G);
++
++    mm_base_modem_at_command (MM_BASE_MODEM (self), only_4g ? "+ERAT=3" : "+ERAT=22,32", 20, FALSE,
++                              callback, user_data);
++}
++
++/*****************************************************************************/
++
++static MMBaseBearer *
++create_bearer_finish (MMIfaceModem *self, GAsyncResult *res, GError **error)
++{
++    return g_task_propagate_pointer (G_TASK (res), error);
++}
++
++static void
++create_bearer (MMIfaceModem *self, MMBearerProperties *properties, GAsyncReadyCallback callback, gpointer user_data)
++{
++    g_autoptr(GTask) task = g_task_new (self, NULL, callback, user_data);
++
++    g_task_return_pointer (task, mm_bearer_ccci_new (MM_BROADBAND_MODEM (self), properties), g_object_unref);
++}
++
++/* The parent only knows data over the command port, so it allows as many bearers as there are of those. */
++static MMBearerList *
++create_bearer_list (MMIfaceModem *self)
++{
++    return mm_bearer_list_new (1, 0);
++}
++
++/*****************************************************************************/
++
++MMBroadbandModemCcci *
++mm_broadband_modem_ccci_new (const gchar  *device,
++                             const gchar  *physdev,
++                             const gchar **drivers,
++                             const gchar  *plugin,
++                             guint16       vendor_id,
++                             guint16       product_id)
++{
++    return g_object_new (MM_TYPE_BROADBAND_MODEM_CCCI,
++                         MM_BASE_MODEM_DEVICE,             device,
++                         MM_BASE_MODEM_PHYSDEV,            physdev,
++                         MM_BASE_MODEM_DRIVERS,            drivers,
++                         MM_BASE_MODEM_PLUGIN,             plugin,
++                         MM_BASE_MODEM_VENDOR_ID,          vendor_id,
++                         MM_BASE_MODEM_PRODUCT_ID,         product_id,
++                         MM_BASE_MODEM_DATA_NET_SUPPORTED, TRUE,
++                         MM_BASE_MODEM_DATA_TTY_SUPPORTED, FALSE,
++                         NULL);
++}
++
++static void
++mm_broadband_modem_ccci_init (MMBroadbandModemCcci *self)
++{
++}
++
++static void
++iface_modem_init (MMIfaceModemInterface *iface)
++{
++    iface_modem_parent = g_type_interface_peek_parent (iface);
++
++    iface->load_current_capabilities_finish = load_current_capabilities_finish;
++    iface->load_manufacturer = load_manufacturer;
++    iface->load_manufacturer_finish = load_manufacturer_finish;
++    iface->load_model = load_model;
++    iface->load_model_finish = load_model_finish;
++    iface->load_supported_modes = load_supported_modes;
++    iface->load_supported_modes_finish = load_supported_modes_finish;
++    iface->load_current_modes = load_current_modes;
++    iface->load_current_modes_finish = load_current_modes_finish;
++    iface->set_current_modes = set_current_modes;
++    iface->set_current_modes_finish = set_current_modes_finish;
++    iface->create_bearer = create_bearer;
++    iface->create_bearer_finish = create_bearer_finish;
++    iface->create_bearer_list = create_bearer_list;
++}
++
++static void
++mm_broadband_modem_ccci_class_init (MMBroadbandModemCcciClass *klass)
++{
++}
+diff --git a/src/plugins/ccci/mm-broadband-modem-ccci.h b/src/plugins/ccci/mm-broadband-modem-ccci.h
+new file mode 100644
+index 0000000..2b3759c
+--- /dev/null
++++ b/src/plugins/ccci/mm-broadband-modem-ccci.h
+@@ -0,0 +1,18 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#ifndef MM_BROADBAND_MODEM_CCCI_H
++#define MM_BROADBAND_MODEM_CCCI_H
++
++#include "mm-broadband-modem.h"
++
++#define MM_TYPE_BROADBAND_MODEM_CCCI (mm_broadband_modem_ccci_get_type ())
++G_DECLARE_FINAL_TYPE (MMBroadbandModemCcci, mm_broadband_modem_ccci, MM, BROADBAND_MODEM_CCCI, MMBroadbandModem)
++
++MMBroadbandModemCcci *mm_broadband_modem_ccci_new (const gchar  *device,
++                                                   const gchar  *physdev,
++                                                   const gchar **drivers,
++                                                   const gchar  *plugin,
++                                                   guint16       vendor_id,
++                                                   guint16       product_id);
++
++#endif
+diff --git a/src/plugins/ccci/mm-plugin-ccci.c b/src/plugins/ccci/mm-plugin-ccci.c
+new file mode 100644
+index 0000000..e8ae5f4
+--- /dev/null
++++ b/src/plugins/ccci/mm-plugin-ccci.c
+@@ -0,0 +1,49 @@
++/* -*- Mode: C; tab-width: 4; indent-tabs-mode: nil; c-basic-offset: 4 -*- */
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include <config.h>
++
++#include <gmodule.h>
++
++#define _LIBMM_INSIDE_MM
++#include <libmm-glib.h>
++
++#include "mm-broadband-modem-ccci.h"
++#include "mm-log-object.h"
++#include "mm-plugin-common.h"
++
++#define MM_TYPE_PLUGIN_CCCI mm_plugin_ccci_get_type ()
++MM_DEFINE_PLUGIN (CCCI, ccci, Ccci)
++
++static MMBaseModem *
++create_modem (MMPlugin *self, const gchar *uid, const gchar *physdev, const gchar **drivers,
++              guint16 vendor, guint16 product, guint16 subsystem_vendor, guint16 subsystem_device,
++              GList *probes, GError **error)
++{
++    return MM_BASE_MODEM (mm_broadband_modem_ccci_new (uid, physdev, drivers, mm_plugin_get_name (self),
++                                                       vendor, product));
++}
++
++MM_PLUGIN_NAMED_CREATOR_SCOPE MMPlugin *
++mm_plugin_create_ccci (void)
++{
++    static const gchar *subsystems[] = { "net", "wwan", NULL };
++    static const gchar *drivers[] = { "ccci_wwan", NULL };
++
++    return MM_PLUGIN (g_object_new (MM_TYPE_PLUGIN_CCCI,
++                                    MM_PLUGIN_NAME,               "ccci",
++                                    MM_PLUGIN_ALLOWED_SUBSYSTEMS, subsystems,
++                                    MM_PLUGIN_ALLOWED_DRIVERS,    drivers,
++                                    MM_PLUGIN_ALLOWED_AT,         TRUE,
++                                    NULL));
++}
++
++static void
++mm_plugin_ccci_init (MMPluginCcci *self)
++{
++}
++
++static void
++mm_plugin_ccci_class_init (MMPluginCcciClass *klass)
++{
++    MM_PLUGIN_CLASS (klass)->create_modem = create_modem;
++}
+diff --git a/src/plugins/meson.build b/src/plugins/meson.build
+index b21b5e3..af6012d 100644
+--- a/src/plugins/meson.build
++++ b/src/plugins/meson.build
+@@ -580,6 +580,20 @@ if plugins_options['huawei']
+   plugins_udev_rules += files('huawei/77-mm-huawei-net-port-types.rules')
+ endif
+ 
++# plugin: ccci (modem built into MediaTek phone chips)
++if plugins_options['ccci']
++  sources = files(
++    'ccci/mm-bearer-ccci.c',
++    'ccci/mm-broadband-modem-ccci.c',
++    'ccci/mm-plugin-ccci.c',
++  )
++
++  plugins += {'plugin-ccci': {
++    'plugin': true,
++    'module': {'sources': sources, 'include_directories': plugins_incs, 'c_args': '-DMM_MODULE_NAME="ccci"'},
++  }}
++endif
++
+ # plugin: intel
+ if plugins_options['intel']
+   sources = files(

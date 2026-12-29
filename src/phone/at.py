@@ -1,5 +1,7 @@
 import os,sys,time,select,termios,tty
-fd=os.open(sys.argv[1],os.O_RDWR|os.O_NOCTTY)
+import modemat
+# ttyC0 may belong to ModemManager; then the same commands go through a message channel
+fd=modemat.open_at(3) if sys.argv[1]=="/dev/ttyC0" else os.open(sys.argv[1],os.O_RDWR|os.O_NOCTTY)
 try: tty.setraw(fd)
 except Exception: pass
 for c in sys.argv[2:]:
