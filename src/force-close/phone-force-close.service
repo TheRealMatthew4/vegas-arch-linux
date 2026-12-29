@@ -1,0 +1,12 @@
+[Unit]
+Description=Close an app by holding both volume buttons
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/vegas-force-close/phone-force-close.py
+Restart=always
+RestartSec=2
+Nice=-15
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target

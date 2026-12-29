@@ -18,6 +18,10 @@ Plug a USB drive into the USB-C port and it shows up in Files, with an eject but
 
 The sensor in the power button unlocks the lock screen, with the PIN as backup: [`src/fingerprint`](src/fingerprint). You supply FPC's program from the phone's own Android. Tried on one phone: it knew the right finger and refused others in a small test.
 
+## Closing a stuck app
+
+Hold both volume buttons for 2 seconds to close the app in front, or the one that has locked up the phone: [`src/force-close`](src/force-close).
+
 ## FM radio
 
 The Radio app plays FM through headphones, the speaker or Bluetooth, with wired headphones as the antenna: [`src/radio`](src/radio).

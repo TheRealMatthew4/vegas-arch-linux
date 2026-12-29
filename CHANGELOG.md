@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-29 (closing a stuck app)
+- **Hold both volume buttons for 2 seconds to close an app** (`src/force-close`), even when it has locked up the screen. It closes the app that hogs the graphics chip, or else the app in front. Closing with the real buttons works; a real lock-up has not been tried yet.
+
 ## 2026-12-29 (network mode, keypad tones, Bluetooth calls, ModemManager)
 - **Network mode in Settings:** Automatic, 5G preferred or 4G only. Automatic uses 4G where 5G is slow. If 4G alone is refused, 5G is allowed again after 40 seconds; this fallback has only been tried in a simulation.
 - **Keypad tones:** you now hear them when pressing buttons in a call. Not tried in a real call yet.
