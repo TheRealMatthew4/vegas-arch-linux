@@ -1105,6 +1105,8 @@ def remember(**kw):
     os.replace(SETTINGS + ".new", SETTINGS)
 
 NETWORK_LOG = "/var/lib/vegas-phone/network.log"
+# No 5G, 4G preferred: what Android asks for. The strict "4G only" (3) often finds no network after a restart.
+ONLY_4G = "AT+ERAT=6,4"
 WEAK_5G = -101                          # dBm: 5G was fast at -96 and very slow from -105 down
 MODES = ("auto", "5g", "4g")
 
@@ -1158,7 +1160,7 @@ class Data:
             f.writelines(old + [time.strftime("%Y-%m-%d %I:%M:%S %p ") + line + "\n"])
 
     def rat(self):
-        """(network in use: 11 5G, 13 4G, 255 none; allowed: 3 4G only, 22 both)"""
+        """(network in use: 11 5G, 7 or 13 4G, 255 none; allowed: 3 or 6 no 5G, 22 both)"""
         r = re.search(r"\+ERAT: (\d+),\d+,(\d+)", "\n".join(self.phone.at.cmd("AT+ERAT?", 4)))
         return (int(r.group(1)), int(r.group(2))) if r else (255, 0)
 
@@ -1216,7 +1218,7 @@ class Data:
         self.note("to 4G:" if four else "5G allowed:", why)
         self.down()
         self.phone.push(data=self.state())
-        self.phone.at.cmd("AT+ERAT=3" if four else "AT+ERAT=22,32", 15)
+        self.phone.at.cmd(ONLY_4G if four else "AT+ERAT=22,32", 15)
         self.four, self.since = four, time.time()
         self.phone.rsrp5 = None
         self.weak = self.fails = self.lost = 0
@@ -1247,7 +1249,7 @@ class Data:
     def steer(self):
         """Keep to the chosen network mode. Automatic: 5G, unless it is weak and slow here and 4G is better."""
         if self.four is None:
-            self.four = self.rat()[1] == 3
+            self.four = self.rat()[1] in (3, 6)
             self.until = time.time() + self.hold
         if not self.free():
             return

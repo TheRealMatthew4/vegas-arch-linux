@@ -1,5 +1,10 @@
 # Change log
 
+## 2026-12-29 (switching to 4G)
+- **Fixed: the phone often could not switch from 5G to 4G**, so it stayed on slow 5G. It now asks the modem for 4G the way Android does. After a restart, the old request found no network in three out of three tries, and the new one worked in three out of three. This affects both "4G only" and Automatic in Settings, Network.
+- On one weak 5G signal, 57 to 80 % of large packets got no reply; on 4G in the same place 1 to 9 %. Android on the same weak 5G was about as bad (46 to 64 %).
+- Voice service signs in on 4G. Not tried yet: a real call after this change, and Automatic making the switch by itself. The optional ModemManager setup still uses the old request.
+
 ## 2026-12-29 (calls through ModemManager)
 - **Calls now work in both directions through the optional ModemManager setup**, so standard phone apps can be used. Tried with [DroidDialer](https://github.com/TheRealMatthew4/DroidDialer): four outgoing calls and three incoming ones, one of them ringing for 15 seconds.
 - What was wrong: ModemManager did not know this modem's label for 4G calls and ignored them, stumbled over messages of the modem while dialling, ended a ringing call after 10 seconds, and did not notice the other side hanging up.

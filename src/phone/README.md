@@ -31,6 +31,8 @@ and sets everything up. Tested on one phone and one carrier.
 
 Settings > Network > Cellular has **Automatic** (5G, or 4G where 5G is slow), **5G preferred** and **4G only**. If the network refuses 4G alone, 5G is allowed again after 40 seconds and 4G is retried later.
 
+For 4G the service asks the modem for "no 5G, prefer 4G" (`AT+ERAT=6,4`), as Android does on this phone. This also permits 3G and 2G. The strict "4G only" (`AT+ERAT=3`), used until 2026-12-29, found no network in three out of three tries after a restart; the new request worked in three out of three. **Not tried yet:** a real call after the change, and Automatic moving to 4G by itself with it.
+
 ## Where the call is heard
 
 One button on the call screen, and on the lock screen's call screen, shows where the call is heard. Each tap goes to the next place: earpiece, speaker, Bluetooth (with a headset connected) and headphones (when plugged in). Plugging headphones in moves the call to them. Bluetooth needs the `vegas_btstp` driver from 2026-12-29 or later.
