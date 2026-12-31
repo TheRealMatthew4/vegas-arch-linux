@@ -9,6 +9,7 @@ voicemail, read {number}, seen_calls, data {on}, network {mode}, airplane {on},
 hold, swap, merge, answer_end, reject (a waiting call), hangup,
 dial {number, text} (text: a text call once they answer), textcall {on} (answer or switch to text: the other person is transcribed, typed text is spoken to them), say {text}. Also sends {"contacts": [...]}, {"messages": [...]} to all clients. Every state change is sent to all clients.
 """
+import contextlib
 import array, base64, calendar, glob, grp, json, math, mmap, os, queue, re, select, socket, struct, subprocess, sys, threading, time, wave
 sys.path.insert(0, "/usr/local/lib/vegas-phone")
 import cbs
@@ -1089,6 +1090,16 @@ SETTINGS = "/var/lib/vegas-phone/settings.json"
 def run(*args):
     return subprocess.run(list(args), capture_output=True, text=True, timeout=200)
 
+def has_address(ifc):
+    """True with an IPv6 address for the internet (asked every few seconds, so no program is started for it)."""
+    with open("/proc/net/if_inet6") as f:
+        return any(v[5] == ifc and v[3] == "00" for v in map(str.split, f) if len(v) > 5)
+
+def has_way_out(ifc):
+    """True with a default IPv4 route."""
+    with open("/proc/net/route") as f:
+        return any(v[0] == ifc and v[1] == v[7] == "00000000" for v in map(str.split, f) if len(v) > 7)
+
 def settings():
     try:
         with open(SETTINGS) as f:
@@ -1110,6 +1121,9 @@ ONLY_4G = "AT+ERAT=6,4"
 WEAK_5G = -101                          # dBm: 5G was fast at -96 and very slow from -105 down
 MODES = ("auto", "5g", "4g")
 
+LEND = 120        # seconds to wait for a connection for a picture message
+SEAL = "909"      # routing table and rule for a connection that is only for them
+
 class Data:
     """Mobile data. The network gives IPv6 only, with its own DNS64 name servers, so names that only have
     IPv4 addresses work too. Wi-Fi stays preferred: its route has the lower metric, and the mobile name
@@ -1124,6 +1138,9 @@ class Data:
         self.again = self.checked = 0
         self.lost = 0
         self.wake = threading.Event()
+        self.lock = threading.Lock()
+        self.needs = 0                          # picture messages that need the connection now
+        self.sealed = False                     # connected only for them: nothing else may use it
         self.mode = settings().get("network", "auto")
         if self.mode not in MODES:
             self.mode = "auto"
@@ -1190,13 +1207,13 @@ class Data:
         return False
 
     def quiet(self):
-        """True once next to nothing went over mobile data for two minutes and nothing is playing. Videos load
-        in bursts, so one quiet moment means nothing."""
+        """True once next to nothing went over mobile data for two minutes. Videos load in bursts, so one quiet
+        moment means nothing. Look at playing() too before the network is touched: it is slow, so it comes last."""
         n, now = self.count(), time.time()
         (ifc, was, then), self.seen = self.seen, (self.ifc, n, now)
         if ifc != self.ifc or now <= then or (n - was) / (now - then) >= 3000:
             self.calm = now
-        return now - self.calm >= 120 and not self.playing()
+        return now - self.calm >= 120
 
     def check(self):
         """20 large packets, about 50 KB with the replies: True good, False slow, None no answer at all."""
@@ -1265,7 +1282,7 @@ class Data:
             elif self.mode == "4g" and not self.four:
                 if not self.block:
                     self.switch(True, "chosen in Settings")
-                elif time.time() > self.block and (not self.ifc or self.quiet()):
+                elif time.time() > self.block and (not self.ifc or self.quiet() and not self.playing()):
                     if self.switch(True, "trying 4G again"):
                         self.refused = 1800
             return
@@ -1286,6 +1303,9 @@ class Data:
                 self.area = self.area or area
                 if not moved:
                     return
+            if self.playing():
+                return
+            if moved:
                 self.hold = 1800
             if self.switch(False, "moved, trying 5G" if moved else "trying 5G again"):
                 time.sleep(12)                              # time for a fresh signal reading
@@ -1305,7 +1325,7 @@ class Data:
             self.gap = 300
             return
         self.weak += 1
-        if self.weak < 3 or now < self.next or now < self.block or not idle:
+        if self.weak < 3 or now < self.next or now < self.block or not idle or self.playing():
             return
         good = self.check()
         if good is None:
@@ -1330,13 +1350,43 @@ class Data:
         self.phone.push(data=self.state())
         self.wake.set()
 
+    @contextlib.contextmanager
+    def lend(self):
+        """A connection for picture messages, also while mobile data is switched off. Gives True once it is there."""
+        with self.lock:
+            self.needs += 1
+        open(BUSY, "w").close()                 # vegas-sleep waits, and the network is not switched meanwhile
+        if not self.ifc:
+            self.tries = self.again = 0
+            self.wake.set()
+        try:
+            end = time.time() + LEND
+            while not (self.ifc and self.dns) and self.phone.state["radio"] == "on" and time.time() < end:
+                time.sleep(0.5)
+            yield bool(self.ifc and self.dns)
+        finally:
+            with self.lock:
+                self.needs -= 1
+                if not self.needs and os.path.exists(BUSY):
+                    os.unlink(BUSY)
+            self.wake.set()
+
+    def seal(self, ifc, on):
+        """on: only programs that ask for this interface by name get a route over it."""
+        run("ip", "-6", "rule", "del", "priority", SEAL)
+        run("ip", "-6", "route", "flush", "table", SEAL)
+        run("sysctl", "-qw", "net.ipv6.conf.%s.accept_ra_defrtr=%d" % (ifc, not on))
+        if on:
+            run("ip", "-6", "rule", "add", "priority", SEAL, "oif", ifc, "lookup", SEAL)
+            run("ip", "-6", "route", "replace", "default", "dev", ifc, "table", SEAL)
+
     def state(self):
         if not self.want or self.phone.state["radio"] != "on":
             return "off"
         return "on" if self.ifc else "starting"
 
     def alive(self):
-        return bool(self.ifc) and "scope global" in run("ip", "-6", "addr", "show", "dev", self.ifc).stdout
+        return bool(self.ifc) and has_address(self.ifc)
 
     def passing(self):
         """False once two checks a minute apart got nothing back: an address alone does not mean it works."""
@@ -1372,12 +1422,14 @@ class Data:
         if not m:
             log("data: no address from the modem")
             return
+        self.sealed = not self.want
         iid = bytes.fromhex(m.group(1))[8:]
         local = "fe80::" + ":".join("%x" % (iid[i] << 8 | iid[i + 1]) for i in range(0, 8, 2))
         for n in (1, 2, 0, 3):                        # the data connection shows up on one of these
             ifc = "ccmni%d" % n
             run("sysctl", "-qw", "net.ipv6.conf.%s.accept_ra=2" % ifc, "net.ipv6.conf.%s.addr_gen_mode=1" % ifc)
             run("ip", "link", "set", ifc, "up")
+            self.seal(ifc, self.sealed)
             run("ip", "-6", "addr", "replace", local + "/64", "dev", ifc)
             run("ping", "-6", "-c1", "-W1", "ff02::2%" + ifc)
             for _ in range(6):
@@ -1388,7 +1440,7 @@ class Data:
             if " 0 received" not in (run("ping", "-6", "-I", ifc, "-c3", "-W3", "2001:4860:4860::8888").stdout or " 0 received"):
                 run("ip", "link", "set", ifc, "mtu", "1400")
                 self.ifc, self.dns, self.named = ifc, self.servers(), False
-                log("data: up on", ifc)
+                log("data: up on", ifc, "for picture messages only" if self.sealed else "")
                 return
             run("ip", "link", "set", ifc, "down")
         log("data: no interface got a reply")
@@ -1397,10 +1449,13 @@ class Data:
         if self.ifc:
             run("resolvectl", "revert", self.ifc)
             run("ip", "link", "set", self.ifc, "down")
-            self.ifc, self.named = None, False
+            if self.sealed:
+                self.seal(self.ifc, False)
+                log("data: off again")
+            self.ifc, self.named, self.sealed = None, False, False
 
     def names(self):
-        wifi = "default" in run("ip", "route", "show", "default", "dev", "wlan0").stdout
+        wifi = has_way_out("wlan0")
         if self.ifc and self.dns and wifi == self.named or (wifi is False and not self.named and self.dns):
             if wifi:
                 run("resolvectl", "revert", self.ifc)
@@ -1414,7 +1469,7 @@ class Data:
             self.wake.wait(10)
             self.wake.clear()
             try:
-                if self.phone.state["radio"] != "on" or not self.want:
+                if self.phone.state["radio"] != "on" or not (self.want or self.needs):
                     self.down()
                     self.tries = 0
                     if self.phone.state["radio"] != "on":
@@ -1422,6 +1477,8 @@ class Data:
                     elif self.mode != "auto":
                         self.steer()
                 elif self.phone.state["call"] == "idle":
+                    if self.ifc and self.sealed and self.want and not self.needs:
+                        self.down()                           # switched on meanwhile: now for everything
                     if self.ifc and not (self.alive() and self.passing()):
                         log("data: lost, connecting again")
                         self.down()
@@ -1432,8 +1489,10 @@ class Data:
                         self.up()
                     elif self.ifc:
                         self.tries = 0
-                        self.names()
-                    self.steer()
+                        if not self.sealed:
+                            self.names()
+                    if self.want:
+                        self.steer()
                 self.phone.push(data=self.state(), held4g=bool(self.four))
             except (OSError, subprocess.TimeoutExpired) as e:
                 log("data:", e)
@@ -1448,6 +1507,7 @@ class Mail:
         self.lock = threading.RLock()
         self.wake = threading.Event()
         self.server = 0
+        self.rest = self.pause = 0              # no connection for messages: leave it for a while
         try:
             with open(QUEUE) as f:
                 self.q = json.load(f)
@@ -1558,26 +1618,37 @@ class Mail:
         while True:
             self.wake.wait(15)
             self.wake.clear()
-            if not (self.phone.data.ifc and self.phone.state["call"] == "idle"):
+            data, now = self.phone.data, time.time()
+            due = [x for x in self.q["mms"] if x["next"] <= now]
+            if not due or self.phone.state["call"] != "idle" or self.phone.state["radio"] != "on":
                 continue
-            for item in [x for x in self.q["mms"] if x["next"] <= time.time()]:
-                open(BUSY, "w").close()                     # vegas-sleep waits for this
-                try:
-                    self.download(item)
-                    done = True
-                except Exception as e:                      # whatever a server sends must not stop this
-                    log("mms download:", e)
-                    item["tries"] += 1
-                    item["next"] = time.time() + min(3600, 60 * 2 ** item["tries"])
-                    done = item["tries"] >= 12
-                    if done:
-                        self.phone.arrived(item["from"], "A picture message could not be downloaded", item["time"])
-                finally:
-                    os.unlink(BUSY)
-                with self.lock:
-                    if done:
-                        self.q["mms"].remove(item)
-                    self.save()
+            if data.want and not data.ifc or now < self.rest:
+                continue
+            with data.lend() as ready:
+                if ready:
+                    self.pause = 0
+                    self.fetch(due)
+                else:
+                    self.pause = min(3600, self.pause * 2 or 120)
+                    self.rest = time.time() + self.pause
+                    log("mms: no connection, next try in", self.pause, "s")
+
+    def fetch(self, items):
+        for item in items:
+            try:
+                self.download(item)
+                done = True
+            except Exception as e:                      # whatever a server sends must not stop this
+                log("mms download:", e)
+                item["tries"] += 1
+                item["next"] = time.time() + min(3600, 60 * 2 ** item["tries"])
+                done = item["tries"] >= 12
+                if done:
+                    self.phone.arrived(item["from"], "A picture message could not be downloaded", item["time"])
+            with self.lock:
+                if done:
+                    self.q["mms"].remove(item)
+                self.save()
 
     def send(self, numbers, text, parts):
         """A picture or group message."""
@@ -1587,17 +1658,18 @@ class Mail:
             extra["group"] = numbers
         entry = self.phone.sms.add(numbers[0], text, False, "Sending", **extra)
         self.phone.send_messages()
-        try:
-            _, pdu = mms.send_req(numbers, text, parts)
-            r = mms.decode(self.post(pdu))
-            if r.get("status") != 0:                         # 0x80 (short integer 0) is Ok
-                raise OSError("refused: %s %s" % (r.get("status"), r.get("status_text", "")))
-            entry["status"] = ""
-            if prefs()["send_sound"]:
-                chirp()
-        except Exception as e:
-            log("mms send:", e)
-            entry["status"] = "Not sent: needs mobile data" if not self.phone.data.ifc else "Not sent"
+        with self.phone.data.lend():
+            try:
+                _, pdu = mms.send_req(numbers, text, parts)
+                r = mms.decode(self.post(pdu))
+                if r.get("status") != 0:                         # 0x80 (short integer 0) is Ok
+                    raise OSError("refused: %s %s" % (r.get("status"), r.get("status_text", "")))
+                entry["status"] = ""
+                if prefs()["send_sound"]:
+                    chirp()
+            except Exception as e:
+                log("mms send:", e)
+                entry["status"] = "Not sent: no mobile data" if not self.phone.data.ifc else "Not sent"
         with self.phone.sms.lock:
             self.phone.sms.save()
         self.phone.send_messages()

@@ -1,0 +1,10 @@
+[Unit]
+Description=Door for Task Manager's graphics counters
+
+[Socket]
+ListenStream=/run/phone-tasks.sock
+SocketUser=alarm
+SocketMode=0600
+
+[Install]
+WantedBy=sockets.target

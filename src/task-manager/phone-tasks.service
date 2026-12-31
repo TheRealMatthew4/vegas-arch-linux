@@ -1,0 +1,10 @@
+[Unit]
+Description=Counts graphics work per app while Task Manager is open
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/lib/phone-tasks/phone-tasks-gpu.py
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectHome=yes
+ProtectSystem=strict

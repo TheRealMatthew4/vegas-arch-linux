@@ -47,6 +47,9 @@ def called(_bus, sender, _path, _iface, method, args, call):
 
 
 bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+# polkit only starts when somebody needs it
+bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "StartServiceByName",
+              GLib.Variant("(su)", ("org.freedesktop.PolicyKit1", 0)), None, 0, 25000)
 owner = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
                       GLib.Variant("(s)", ("org.freedesktop.PolicyKit1",)), None, 0, 5000).unpack()[0]
 bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], called, None, None)

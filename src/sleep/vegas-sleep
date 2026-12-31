@@ -30,6 +30,7 @@ wifi=
 # left behind if the phone restarts in its sleep: vegas-autosleep then turns Wi-Fi back on
 WIFI_MARK=/var/lib/vegas-sleep.wifi-off
 watchdog=
+remote=0
 
 # true if the last wake was only the modem asking for something (it saves its settings about once a minute)
 modem_wake() {
@@ -56,10 +57,14 @@ restore() {
     # NetworkManager loops in the password handshake unless it is switched off across the sleep
     [ "$wifi" != enabled ] || { nmcli radio wifi on && rm -f $WIFI_MARK; }
     [ $bt = 1 ] && systemctl start --no-block vegas-bt
+    [ $remote = 1 ] && systemctl start --no-block tailscaled
+    return 0
 }
 trap restore EXIT
 trap 'exit 1' INT TERM
 
+# Tailscale moves to mobile data when Wi-Fi goes off, and its servers then wake the phone every few seconds
+systemctl is-active -q tailscaled && remote=1 && timeout 10 systemctl stop tailscaled
 # pd-chk: MediaTek diagnostic that fails the suspend because mm_infra stays on
 [ -e $CHK/pd-chk-mt6835 ] && echo pd-chk-mt6835 > $CHK/unbind
 # the Bluetooth bridge keeps the chip link (btif) busy

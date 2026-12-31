@@ -1,0 +1,19 @@
+#!/bin/sh
+# Takes a picture of the screen into ~/Pictures/Screenshots: power + volume down, and the power menu.
+# vegas-osd takes and shows it; without it, only the picture is saved. "vegas-screenshot 0" does not wait.
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}" WAYLAND_DISPLAY="${WAYLAND_DISPLAY:-wayland-0}"
+export DBUS_SESSION_BUS_ADDRESS="${DBUS_SESSION_BUS_ADDRESS:-unix:path=$XDG_RUNTIME_DIR/bus}"
+sleep "${1:-0.4}"                      # the power menu has to be gone first
+pipe="$XDG_RUNTIME_DIR/vegas-osd"
+if [ -p "$pipe" ] && [ "$(cat "/proc/$(cat "$pipe.pid" 2>/dev/null)/comm" 2>/dev/null)" = vegas-osd ]; then
+  echo shot 1<>"$pipe"
+  exit
+fi
+dir="${VEGAS_SCREENSHOTS:-$HOME/Pictures/Screenshots}"
+file="$dir/Screenshot_$(date +%Y%m%d-%H%M%S).png"
+if mkdir -p "$dir" && grim "$file.part" && mv "$file.part" "$file"; then
+  vegas-vibrate 30 2>/dev/null
+  exec timeout 10 notify-send -a Screenshot -h "string:image-path:$file" "Screenshot saved" "It is in Photos."
+fi
+rm -f "$file.part"
+exec timeout 10 notify-send -a Screenshot -i dialog-error "Screenshot failed" "The picture could not be saved."

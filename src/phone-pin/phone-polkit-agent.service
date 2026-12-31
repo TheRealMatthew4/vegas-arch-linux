@@ -7,6 +7,8 @@ StartLimitIntervalSec=0
 ExecStart=/usr/local/bin/phone-polkit-agent
 Restart=always
 RestartSec=2
+RestartSteps=6
+RestartMaxDelaySec=120
 
 [Install]
 WantedBy=default.target

@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Mainline 6.19 backend for /usr/local/sbin/vegas-camera-ctl."""
+import fcntl
 import os
 import shutil
 import signal
@@ -18,6 +19,49 @@ CLEAN = "format=yuv420p,gblur=sigma=4:planes=6,hqdn3d=2.5:0:0:0,unsharp=5:5:%s:5
 
 def is_streaming():
     return subprocess.run(["pgrep", "-f", "/usr/local/bin/vegas-cam-stream"], stdout=subprocess.DEVNULL).returncode == 0
+
+
+def wanted():
+    """True while some program uses the camera: a preview of the Camera app, or phone-camera for another program."""
+    if os.path.exists("/run/phone-camera.in-use"):
+        return True
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                words = f.read().split(b"\0")
+        except OSError:
+            continue
+        if any(os.path.basename(a) == b"vegas-cam-ctl" and b in (b"run", b"webcam", b"start") for a, b in zip(words[:3], words[1:4])):
+            return True
+    return False
+
+
+def camera_off():
+    """Also while the camera is only just starting: then there is no stream yet, but its starter runs already."""
+    for _ in range(8):
+        a = subprocess.run(["pkill", "-f", "/usr/local/bin/[v]egas-cam-stream"]).returncode
+        b = subprocess.run(["pkill", "-f", "/usr/local/bin/[v]egas-cam-up"]).returncode
+        if a and b:
+            return
+        time.sleep(0.5)
+
+
+def watch():
+    """Switches the camera off once nobody uses it, whatever happened to the app (it may have been killed)."""
+    lock = open("/run/vegas-cam-watch.lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 0                               # one is enough
+    idle = 0
+    while idle < 3:
+        time.sleep(2)
+        idle = 0 if wanted() else idle + 1
+        if idle and not is_streaming() and not active_cam():
+            return 0
+    print("nobody uses the camera: switching it off", flush=True)
+    camera_off()
+    return 0
 
 
 def active_cam():
@@ -39,6 +83,7 @@ def ensure_stream(cam="rear"):
     if not is_streaming():
         log = open("/tmp/cam-stream.log", "ab")
         subprocess.Popen(["/usr/local/bin/vegas-cam-up", want], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+        subprocess.Popen([sys.executable, os.path.realpath(__file__), "watch"], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     for _ in range(120):
         if is_streaming():
             r = subprocess.run(["v4l2-ctl", "-d", "/dev/video10", "--info"], capture_output=True, text=True)
@@ -211,13 +256,15 @@ def main():
         return 0 if ensure_stream(arg) else 1
     if cmd == "run":
         return cmd_run(arg)
+    if cmd == "watch":
+        return watch()
     if cmd == "webcam":
         return cmd_webcam(arg)
     if cmd in ("stop", "stop-later"):
         # "stop-later" comes when the app is in the background or the screen is off. A sensor left
         # powered keeps the phone out of deep sleep, so stop at once unless another program is watching it.
         if not os.path.exists("/run/phone-camera.in-use"):
-            subprocess.run(["pkill", "-f", "/usr/local/bin/[v]egas-cam-stream"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            camera_off()
         return 0
     return 2
 

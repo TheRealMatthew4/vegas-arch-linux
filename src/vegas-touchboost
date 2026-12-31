@@ -54,21 +54,33 @@ def touch_device():
     sys.exit("vegas-touchboost: touchscreen not found")
 
 
+looked = {}                              # programs that were looked at, and how often
+
+
 def game_running():
     try:
         if read("/run/vegas-screen/state") == "off":
             return False
     except OSError:
         pass
-    for path in glob.glob("/proc/[0-9]*/cmdline"):
+    pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    for gone in looked.keys() - set(pids):
+        del looked[gone]
+    found = False
+    for pid in pids:
+        # a program keeps its command line, except right after it starts: a few looks at each are enough
+        if looked.get(pid, 0) >= 4:
+            continue
+        looked[pid] = looked.get(pid, 0) + 1
         try:
-            with open(path, "rb") as f:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
                 args = f.read().split(b"\0")
         except OSError:
             continue
         if any(g in args for g in GAMES):
-            return True
-    return False
+            looked[pid] = 0                  # keep looking at a game
+            found = True
+    return found
 
 
 def main():

@@ -1,0 +1,736 @@
+#!/usr/bin/env python3
+"""Task Manager: what runs on the phone, and live readings of its parts."""
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from collections import deque
+
+SHARE = os.environ.get("VEGAS_TASKS_SHARE", "/usr/local/share/vegas-tasks")
+sys.path.insert(0, SHARE)
+sys.dont_write_bytecode = True
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gdk, Gio, GLib, Graphene, Gsk, Gtk, Pango
+
+import probe
+
+APP_ID = os.environ.get("VEGAS_TASKS_ID", "org.vegas.Tasks")
+SPAN = 60                       # seconds that a graph shows
+COLORS = {"cpu": "#a8c8ff", "mem": "#c6b3ff", "gpu": "#7fe0b0", "battery": "#ffd479", "net": "#7fd6ff", "disk": "#ffb08a", "second": "#ff8fb3"}
+
+CSS = """
+@define-color vs_card #1a202c;
+@define-color vs_accent #a8c8ff;
+.vs { --window-bg-color: #0d1119; --window-fg-color: #eef2f8; --view-bg-color: #0d1119; --headerbar-bg-color: #0d1119;
+  --headerbar-backdrop-color: #0d1119; --dialog-bg-color: #131926; --dialog-fg-color: #eef2f8;
+  --accent-bg-color: #a8c8ff; --accent-fg-color: #0a305f; --accent-color: #a8c8ff; }
+.vs headerbar { min-height: 56px; }
+.vs headerbar button { min-width: 44px; min-height: 44px; border-radius: 99px; padding: 0; margin: 6px 8px; background-color: #1f2632; }
+.vs headerbar button:active { background-color: alpha(#ffffff, 0.12); }
+.vs headerbar button image { -gtk-icon-size: 24px; }
+.vs .small-title { font-size: 19px; font-weight: 500; }
+.vs .big-title { font-size: 34px; font-weight: 400; margin: 24px 12px 8px 12px; }
+.vs .dim { color: #aeb7c7; }
+.vs .card { background-color: @vs_card; border: none; box-shadow: none; border-radius: 24px; padding: 14px 16px; color: #eef2f8; font-weight: 400; }
+.vs button.card:active { background-color: #283246; }
+.vs .name { font-size: 15px; font-weight: 500; }
+.vs .value { font-size: 25px; font-weight: 400; font-feature-settings: "tnum"; }
+.vs .note { font-size: 13px; color: #aeb7c7; font-feature-settings: "tnum"; }
+.vs .huge { font-size: 46px; font-weight: 400; font-feature-settings: "tnum"; }
+.vs .section { font-size: 19px; font-weight: 500; }
+.vs button.chip { min-height: 38px; border-radius: 19px; padding: 0 14px; font-size: 15px; font-weight: 500; background: none; border: 1px solid #47546f;
+  color: #c4ccda; box-shadow: none; }
+.vs button.chip.on { background-color: @vs_accent; color: #0a305f; border-color: @vs_accent; }
+.vs list.boxed-list { background: none; border: none; box-shadow: none; border-radius: 0; }
+.vs list.boxed-list > row { background-color: @vs_card; border: none; border-radius: 5px; margin-bottom: 2px; min-height: 68px; outline-offset: -3px; }
+.vs list.boxed-list > row:first-child { border-top-left-radius: 24px; border-top-right-radius: 24px; }
+.vs list.boxed-list > row:last-child { border-bottom-left-radius: 24px; border-bottom-right-radius: 24px; margin-bottom: 0; }
+.vs list.boxed-list > row.activatable:active { background-color: #283246; }
+.vs row .title { font-size: 17px; font-weight: 500; }
+.vs row .subtitle { font-size: 14px; font-weight: 400; color: #aeb7c7; opacity: 1; font-feature-settings: "tnum"; }
+.vs row > box.header { padding: 6px 8px; border-spacing: 14px; }
+.vs row button.image-button { min-width: 48px; min-height: 48px; border-radius: 24px; padding: 0; color: #c4ccda; }
+.vs row .lead { font-size: 17px; font-feature-settings: "tnum"; }
+.vs button.app-button { min-height: 60px; border-radius: 24px; background-color: @vs_card; font-weight: 500; font-size: 16px; color: @vs_accent; }
+.vs button.app-button:active { background-color: #283246; }
+.vs button.app-button.stop { color: #ff9a8c; }
+"""
+
+
+def icon(name, size=24, *classes):
+    img = Gtk.Image(icon_name=f"md-{name}-symbolic", pixel_size=size, valign=Gtk.Align.CENTER)
+    for c in classes:
+        img.add_css_class(c)
+    return img
+
+
+def text(label="", *classes, **more):
+    return Gtk.Label(label=label, xalign=more.pop("xalign", 0), css_classes=list(classes), **more)
+
+
+def size(n):
+    for unit, step in (("GB", 1e9), ("MB", 1e6), ("KB", 1e3)):
+        if n >= step:
+            v = n / step
+            return f"{v:.1f} {unit}" if v < 10 and unit != "KB" else f"{v:.0f} {unit}"
+    return "0 KB"
+
+
+def percent(v):
+    return "–" if v is None else f"{v:.1f}%" if 0.05 <= v < 9.95 else f"{v:.0f}%"
+
+
+def degrees(c):
+    """In the unit the phone shows elsewhere: °F for the United States."""
+    if c is None:
+        return "–"
+    lang = os.environ.get("LC_MEASUREMENT") or os.environ.get("LC_ALL") or os.environ.get("LANG") or ""
+    return f"{c * 9 / 5 + 32:.0f} °F" if "_US" in lang or lang in ("", "C", "C.UTF-8") else f"{c:.0f} °C"
+
+
+def lasting(s):
+    d, h, m = int(s // 86400), int(s % 86400 // 3600), int(s % 3600 // 60)
+    return f"{d} d {h} h" if d else f"{h} h {m} min" if h else f"{m} min"
+
+
+class Graph(Gtk.Widget):
+    """The last minute as a filled line. top=None: the scale follows the values."""
+    __gtype_name__ = "TasksGraph"
+
+    def __init__(self, series, colors, top=100.0, grid=False, least=1.0, **more):
+        super().__init__(overflow=Gtk.Overflow.HIDDEN, **more)
+        self.series, self.colors, self.top, self.grid, self.least = series, [self.rgba(c) for c in colors], top, grid, least
+
+    @staticmethod
+    def rgba(name, alpha=1.0):
+        c = Gdk.RGBA()
+        c.parse(name)
+        c.alpha = alpha
+        return c
+
+    def scale(self):
+        if self.top:
+            return self.top
+        return max([self.least] + [v for s in self.series for _t, v in s if v is not None]) * 1.15
+
+    def do_snapshot(self, snap):
+        w, h, now, top = self.get_width(), self.get_height(), time.monotonic(), self.scale()
+        if self.grid:
+            line = self.rgba("#2a3344")
+            for k in range(5):
+                snap.append_color(line, Graphene.Rect().init(0, round(k * (h - 1) / 4), w, 1))
+        for data, color in zip(self.series, self.colors):
+            run = []
+            for t, v in [*data, (now + 9e9, None)]:         # a gap (screen off) ends one line and begins another
+                if v is None or run and t - run[-1][0] > 5:
+                    self.line(snap, run, color, w, h, now, top)
+                    run = []
+                if v is not None:
+                    run.append((t, v))
+
+    def line(self, snap, run, color, w, h, now, top):
+        if len(run) < 2:
+            return
+        pts = [(w - (run[-1][0] - t) / SPAN * w, h - 2 - min(1, max(0, v / top)) * (h - 4)) for t, v in run]
+        edge, area = Gsk.PathBuilder.new(), Gsk.PathBuilder.new()
+        edge.move_to(*pts[0])
+        area.move_to(pts[0][0], h)
+        area.line_to(*pts[0])
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            mid = (x0 + x1) / 2
+            edge.cubic_to(mid, y0, mid, y1, x1, y1)
+            area.cubic_to(mid, y0, mid, y1, x1, y1)
+        area.line_to(pts[-1][0], h)
+        area.close()
+        soft = Gdk.RGBA()
+        soft.red, soft.green, soft.blue, soft.alpha = color.red, color.green, color.blue, 0.18
+        snap.append_fill(area.to_path(), Gsk.FillRule.WINDING, soft)
+        snap.append_stroke(edge.to_path(), Gsk.Stroke.new(2), color)
+
+
+class Page(Adw.NavigationPage):
+    """A page with a large title that scrolls away; a small one then shows in the bar."""
+
+    def __init__(self, title, tag, home=False):
+        super().__init__(title=title, tag=tag)
+        view = Adw.ToolbarView()
+        bar = Adw.HeaderBar(show_back_button=False)
+        if "XFCE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():     # the phone's own bar closes apps
+            bar.set_show_start_title_buttons(False)
+            bar.set_show_end_title_buttons(False)
+        if not home:
+            bar.pack_start(Gtk.Button(icon_name="md-arrow_back-symbolic", tooltip_text="Back", action_name="navigation.pop"))
+        self.small = text(title, "small-title", opacity=0, ellipsize=Pango.EllipsizeMode.END)
+        bar.set_title_widget(self.small)
+        view.add_top_bar(bar)
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, margin_start=14, margin_end=14, margin_bottom=36)
+        if title:
+            self.box.append(text(title, "big-title", wrap=True))
+        self.scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, child=Adw.Clamp(maximum_size=640, child=self.box))
+        self.scroll.get_vadjustment().connect("value-changed", lambda a: self.small.set_opacity(max(0.0, min(1.0, (a.get_value() - 40) / 30))))
+        view.set_content(self.scroll)
+        self.set_child(view)
+
+    def add(self, widget):
+        self.box.append(widget)
+        return widget
+
+    def rows(self, *titles):
+        """A card with one line per title; returns {title: value label}."""
+        lst, out = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"]), {}
+        for t in titles:
+            row = Adw.ActionRow(title=t)
+            out[t] = text("–", "note")
+            out[t].add_css_class("lead")
+            row.add_suffix(out[t])
+            lst.append(row)
+        self.add(lst)
+        return out
+
+
+class Tile(Gtk.Button):
+    def __init__(self, title, picture, graph, open_page):
+        super().__init__(css_classes=["card"], hexpand=True)
+        self.connect("clicked", lambda *_: open_page())
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        head = Gtk.Box(spacing=8)
+        head.append(icon(picture, 20, "dim"))
+        head.append(text(title, "name", "dim"))
+        self.value, self.note, self.graph = text("–", "value"), text("", "note", ellipsize=Pango.EllipsizeMode.END), graph
+        graph.set_size_request(-1, 34)
+        graph.set_margin_top(6)
+        for w in (head, self.value, self.note, graph):
+            box.append(w)
+        self.set_child(box)
+
+
+SORTS = [("cpu", "Processor"), ("mem", "Memory"), ("gpu", "Graphics"), ("name", "Name")]
+PARTS = {"cpu": ("Processor", "memory"), "mem": ("Memory", "memory_alt"), "gpu": ("Graphics", "developer_board"),
+         "battery": ("Battery", "battery_full"), "net": ("Network", "swap_vert"), "disk": ("Storage", "hard_drive")}
+
+
+class Window(Adw.ApplicationWindow):
+    def __init__(self, **more):
+        super().__init__(title="Task Manager", default_width=540, default_height=1000, **more)
+        self.add_css_class("vs")                # added, not set: setting would drop "background", which paints the window
+        self.toasts, self.nav = Adw.ToastOverlay(), Adw.NavigationView()
+        self.toasts.set_child(self.nav)
+        self.set_content(self.toasts)
+        self.phone, self.programs, self.launchers = probe.Phone(), probe.Programs(), None
+        self.past = {k: deque(maxlen=SPAN + 3) for k in ("cpu", "mem", "gpu", "battery", "down", "sent", "read", "write")}
+        self.app_past, self.groups, self.rows, self.now, self.titles = {}, {}, {}, {}, {}
+        self.sort, self.sorted_at, self.touched, self.busy, self.beat, self.door = "cpu", 0, 0, False, 0, None
+        self.current = self.group_page = None
+        self.order = []
+        self.system_page, self.stopping = None, set()
+        self.nav.push(self.build_home())
+        self.nav.connect("popped", self.popped)
+        touch = Gtk.EventControllerLegacy(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        touch.connect("event", self.on_event)
+        self.add_controller(touch)
+        self.connect("close-request", lambda *_: self.open_door(False))
+        self.open_door(True)
+        self.tick()
+        GLib.timeout_add(1000, self.tick)
+
+    def on_event(self, _c, event):
+        if event.get_event_type() in (Gdk.EventType.TOUCH_BEGIN, Gdk.EventType.TOUCH_UPDATE, Gdk.EventType.BUTTON_PRESS, Gdk.EventType.SCROLL):
+            self.touched = time.monotonic()
+        return False
+
+    # ---- readings
+
+    def open_door(self, on):
+        """While this connection is open, the phone counts graphics work per app."""
+        if on and not self.door:
+            s = socket.socket(socket.AF_UNIX)
+            s.settimeout(1)
+            try:
+                s.connect("/run/phone-tasks.sock")
+                self.door = s
+            except OSError:
+                s.close()
+        elif not on and self.door:
+            self.door.close()
+            self.door = None
+        return False
+
+    def seen(self):
+        return not self.is_suspended() and probe.read("/run/vegas-screen/state", "on") != "off"
+
+    def tick(self):
+        looked_at = self.seen()
+        self.open_door(looked_at)
+        if looked_at and not self.busy:
+            self.busy = True
+            self.beat += 1
+            threading.Thread(target=self.measure, args=(self.beat % 3 == 1,), daemon=True).start()
+        return True
+
+    def measure(self, everything):
+        try:
+            if self.launchers is None or self.beat % 30 == 0:
+                self.launchers = probe.Launchers(Gio.AppInfo.get_all())
+            now, groups = self.phone.take(), None
+            if everything:
+                groups = self.programs.scan(self.launchers)
+                self.name_services(groups)
+            GLib.idle_add(self.show, now, groups)
+        except Exception as e:                          # one bad reading must not stop the rest
+            print("reading:", repr(e), flush=True)
+            GLib.idle_add(self.show, None, None)
+
+    def name_services(self, groups):
+        """The services' own descriptions are easier to read than their names."""
+        new = [i for k, i in groups if k == "system" and i not in self.titles]
+        for i in new:
+            self.titles[i] = i
+        if new:
+            try:
+                out = subprocess.run(["systemctl", "show", "-p", "Id,Description", "--", *[f"{i}.service" for i in new]],
+                                     capture_output=True, text=True, timeout=5).stdout
+            except (OSError, subprocess.SubprocessError):
+                return
+            for block in out.split("\n\n"):
+                v = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+                name, about = v.get("Id", "")[:-8], v.get("Description", "")
+                if name in new and about and about != v.get("Id") and not about.startswith("["):
+                    self.titles[name] = about.split(" (")[0].split(": ")[0][:60]
+
+    def show(self, now, groups):
+        self.busy = False
+        if now is None:
+            return False
+        t = time.monotonic()
+        self.now = now
+        if groups is not None:
+            now["gpu"] = self.programs.gpu_now
+            self.past["gpu"].append((t, now["gpu"]))
+            self.groups = groups
+            for key, g in groups.items():
+                self.app_past.setdefault(key, deque(maxlen=SPAN)).append((t, g["cpu"]))
+            for key in [k for k in self.app_past if k not in groups]:
+                del self.app_past[key]
+        for key, value in (("cpu", now.get("cpu")), ("mem", 100 * now["mem_used"] / now["mem_total"]), ("battery", None if now["watts"] is None else abs(now["watts"])),
+                           ("down", now["down"]), ("sent", now["sent"]), ("read", now["disk_read"]), ("write", now["disk_write"])):
+            self.past[key].append((t, value))
+        self.show_tiles(groups is not None)
+        self.show_part()
+        if groups is not None:
+            self.show_apps()
+            self.show_system()
+            self.show_group()
+        return False
+
+    # ---- first page
+
+    def build_home(self):
+        page = self.home = Page("Task Manager", "home", True)
+        grid = Gtk.Grid(row_spacing=10, column_spacing=10, column_homogeneous=True)
+        self.tiles = {}
+        for n, (key, (title, picture)) in enumerate(PARTS.items()):
+            tile = self.tiles[key] = Tile(title, picture, self.graph(key), lambda key=key: self.open_part(key))
+            grid.attach(tile, n % 2, n // 2, 1, 1)
+        page.add(grid)
+        self.apps_title = page.add(text("Running apps", "section", margin_start=12, margin_top=10))
+        chips = Gtk.Box(spacing=8)
+        self.chips = {}
+        for key, title in SORTS:
+            b = self.chips[key] = Gtk.Button(label=title, css_classes=["chip", "on"] if key == self.sort else ["chip"])
+            b.connect("clicked", lambda _b, key=key: self.set_sort(key))
+            chips.append(b)
+        page.add(Gtk.ScrolledWindow(vscrollbar_policy=Gtk.PolicyType.NEVER, hscrollbar_policy=Gtk.PolicyType.EXTERNAL, child=chips))
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"])
+        self.list.set_sort_func(self.compare)
+        page.add(self.list)
+        self.empty = page.add(text("Looking…", "dim", margin_start=12))
+        sys_list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"], margin_top=6)
+        self.system_row = Adw.ActionRow(title="Phone system", subtitle="–", activatable=True)
+        self.system_row.add_prefix(icon("smartphone", 24, "dim"))
+        self.system_row.add_suffix(icon("chevron_right", 24, "dim"))
+        self.system_row.connect("activated", lambda *_: self.open_system())
+        sys_list.append(self.system_row)
+        page.add(sys_list)
+        return page
+
+    def graph(self, key, big=False):
+        if key == "net":
+            g = Graph([self.past["down"], self.past["sent"]], [COLORS["net"], COLORS["second"]], None, big, 20e3)
+        elif key == "disk":
+            g = Graph([self.past["read"], self.past["write"]], [COLORS["disk"], COLORS["second"]], None, big, 200e3)
+        elif key == "battery":
+            g = Graph([self.past["battery"]], [COLORS["battery"]], None, big, 3)
+        else:
+            g = Graph([self.past[key]], [COLORS[key]], 100, big)
+        return g
+
+    def show_tiles(self, graphs):
+        if not self.home.get_mapped():
+            return
+        n = self.now
+        gpu = self.past["gpu"][-1][1] if self.past["gpu"] else None
+        watts = n["watts"]
+        says = {
+            "cpu": (percent(n.get("cpu")), degrees(n["heat"])),
+            "mem": (size(n["mem_used"]), f"of {size(n['mem_total'])}"),
+            "gpu": (percent(gpu), degrees(n["gpu_heat"])),
+            "battery": ("–" if watts is None else f"{abs(watts):.1f} W", "" if n["charge"] is None else f"{n['charge']}% · " + self.flow(watts)),
+            "net": (f"{size(n['down'])}/s", f"up {size(n['sent'])}/s"),
+            "disk": (f"{size(n['disk_free'])}", f"free of {size(n['disk_total'])}"),
+        }
+        for key, (value, note) in says.items():
+            tile = self.tiles[key]
+            tile.value.set_label(value)
+            tile.note.set_label(note)
+            if graphs:                          # the small graphs move on every third second
+                tile.graph.queue_draw()
+
+    @staticmethod
+    def flow(watts):
+        return "" if watts is None else "charging" if watts > 0.05 else "in use" if watts < -0.05 else "idle"
+
+    def set_sort(self, key):
+        self.sort = key
+        for k, b in self.chips.items():
+            b.set_css_classes(["chip", "on"] if k == key else ["chip"])
+        self.sort_rows(True)
+        for row in self.rows.values():
+            self.fill_row(row)
+
+    def rank(self, key):
+        g = self.groups.get(key)
+        return -1 if g is None else round(g[self.sort], 1 if self.sort != "mem" else -6) if self.sort != "name" else 0
+
+    def compare(self, a, b):
+        x, y = self.rank(a.key), self.rank(b.key)
+        return (y > x) - (y < x) or (a.title_text.lower() > b.title_text.lower()) - (a.title_text.lower() < b.title_text.lower())
+
+    def sort_rows(self, now=False):
+        """Rows never change places under a finger."""
+        t = time.monotonic()
+        if now or t - self.touched > 2.5 and t - self.sorted_at > 3.5:
+            self.sorted_at = t
+            order = sorted(self.rows, key=lambda k: (-self.rank(k), self.rows[k].title_text.lower()))
+            if now or order != self.order:
+                self.order = order
+                self.list.invalidate_sort()
+
+    def shown_apps(self):
+        """Apps, and programs without a launcher once they are worth looking at."""
+        return [k for k, g in self.groups.items() if k[0] == "app" or k == ("system", "Camera") or k[0] == "own" and (g["cpu"] > 2 or g["mem"] > 60e6 or k in self.rows)]
+
+    def about(self, key):
+        """(name, picture) of an app or service."""
+        info = self.launchers.by_id.get(key[1]) if key[0] == "app" and self.launchers else None
+        if info:
+            return info.get_display_name(), info.get_icon()
+        if key[0] == "own":
+            pid, name = key[1].split(" ", 1)
+            words = [w for w in probe.read(f"/proc/{pid}/cmdline").split("\0")[1:3] if w and w[0] != "-"]
+            if name in probe.STARTERS or name.startswith("python"):        # the script says more than "python3"
+                name = os.path.basename(words[0])[:40] if words else name
+            return name, None
+        return self.titles.get(key[1], key[1]), None
+
+    def make_row(self, key, closable):
+        name, picture = self.about(key)
+        row = Adw.ActionRow(title=GLib.markup_escape_text(name), activatable=True, title_lines=1, subtitle_lines=1)
+        row.key, row.title_text = key, name
+        if picture:
+            row.add_prefix(Gtk.Image(gicon=picture, pixel_size=40, valign=Gtk.Align.CENTER))
+        elif key == ("system", "Camera"):
+            row.set_title("Camera is on")
+            row.add_prefix(icon("photo_camera", 40, "dim"))
+        elif closable:
+            row.add_prefix(icon("apps", 40, "dim"))
+        row.lead = text("", "lead", xalign=1)
+        row.add_suffix(row.lead)
+        if closable and not self.is_me(key):
+            b = Gtk.Button(icon_name="md-close-symbolic", css_classes=["flat", "image-button"], valign=Gtk.Align.CENTER, tooltip_text=f"Close {name}")
+            b.connect("clicked", lambda *_: self.ask_stop(key))
+            row.add_suffix(b)
+        row.connect("activated", lambda *_: self.open_group(key))
+        return row
+
+    def is_me(self, key):
+        return any(part[1] == os.getpid() for part in self.groups.get(key, {}).get("parts", ()))
+
+    def fill_row(self, row, by=None):
+        g, by = self.groups.get(row.key), by or self.sort
+        if g is None:
+            return
+        cpu, mem, gpu = f"Processor {percent(g['cpu'])}", size(g["mem"]), f"Graphics {percent(g['gpu'])}"
+        lead, rest = {"mem": (mem, [cpu, gpu]), "gpu": (percent(g["gpu"]), [cpu, mem])}.get(by, (percent(g["cpu"]), [mem, gpu]))
+        if g["gpu"] < 0.05 and by != "gpu":
+            rest = rest[:1]
+        row.lead.set_label(lead)
+        row.set_subtitle("Closing…" if row.key in self.stopping else " · ".join(rest))
+
+    def show_apps(self):
+        want = self.shown_apps()
+        for key in [k for k in self.rows if k not in want]:
+            self.list.remove(self.rows.pop(key))
+        for key in want:
+            if key not in self.rows:
+                self.rows[key] = self.make_row(key, key[0] != "system")
+                self.fill_row(self.rows[key])
+                self.list.append(self.rows[key])
+            self.fill_row(self.rows[key])
+        self.sort_rows()
+        self.list.set_visible(bool(want))
+        self.empty.set_visible(not want)
+        self.empty.set_label("No apps are running")
+        self.apps_title.set_label(f"Running apps ({len(want)})" if want else "Running apps")
+        rest = [g for k, g in self.groups.items() if k not in self.rows]
+        self.system_row.set_subtitle(f"Processor {percent(sum(g['cpu'] for g in rest))} · {size(sum(g['mem'] for g in rest))} · {sum(len(g['parts']) for g in rest)} programs")
+
+    # ---- the system's own programs
+
+    def open_system(self):
+        page = self.system_page = Page("Phone system", "system")
+        page.add(text("These keep the phone itself running, so they can't be closed here.", "dim", wrap=True, margin_start=12, margin_end=12))
+        page.list = page.add(Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE, css_classes=["boxed-list"]))
+        page.rows = {}
+        keys = sorted((k for k in self.groups if k not in self.rows), key=lambda k: -self.groups[k]["mem"])
+        for key in keys:
+            self.system_add(page, key)
+        self.nav.push(page)
+
+    def system_add(self, page, key):
+        row = page.rows[key] = self.make_row(key, False)
+        self.fill_row(row, "mem")
+        page.list.append(row)
+
+    def show_system(self):
+        page = self.system_page
+        if not page or self.nav.get_visible_page() is not page:
+            return
+        for key in [k for k in page.rows if k not in self.groups]:
+            page.list.remove(page.rows.pop(key))
+        for key in self.groups:
+            if key not in page.rows and key not in self.rows:
+                self.system_add(page, key)
+        for row in page.rows.values():
+            self.fill_row(row, "mem")
+
+    # ---- one app
+
+    def open_group(self, key):
+        if key not in self.groups or self.group_page and self.nav.get_visible_page() is self.group_page:
+            return
+        name, picture = self.about(key)
+        page = self.group_page = Page("", "app")
+        page.set_title(name)
+        page.key = key
+        page.small.set_label(name)
+        head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, margin_top=4)
+        if picture:
+            head.append(Gtk.Image(gicon=picture, pixel_size=72))
+        head.append(text(name, "value", xalign=0.5, wrap=True, justify=Gtk.Justification.CENTER))
+        page.state = text("", "dim", xalign=0.5)
+        head.append(page.state)
+        page.add(head)
+        closable = key[0] != "system" and not self.is_me(key) and key in self.rows
+        page.stop = None
+        if closable:
+            line = Gtk.Box(spacing=10, homogeneous=True)
+            page.stop = Gtk.Button(label="Force stop", css_classes=["app-button", "stop"])
+            page.stop.connect("clicked", lambda *_: self.ask_stop(key))
+            line.append(page.stop)
+            if key[0] == "app" and self.launchers.by_id[key[1]].should_show() and GLib.find_program_in_path("vegas-settings"):
+                b = Gtk.Button(label="App info", css_classes=["app-button"])
+                b.connect("clicked", lambda *_: subprocess.Popen(["vegas-settings", "app:" + key[1]], start_new_session=True,
+                                                                 env={k: v for k, v in os.environ.items() if k not in ("VEGAS_GPU", "GSK_RENDERER", "GIO_LAUNCHED_DESKTOP_FILE", "GIO_LAUNCHED_DESKTOP_FILE_PID")}))
+                line.append(b)
+            page.add(line)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8, css_classes=["card"])
+        card.append(text("Processor, last minute", "name", "dim"))
+        page.graph = Graph([self.app_past.get(key, deque())], [COLORS["cpu"]], None, True, 5)
+        page.graph.set_size_request(-1, 130)
+        card.append(page.graph)
+        page.add(card)
+        page.values = page.rows("Processor", "Share of one core", "Memory", "Graphics", "Graphics memory")
+        page.parts_title = page.add(text("Programs", "section", margin_start=12, margin_top=8))
+        page.parts = page.add(text("", "note", wrap=True, margin_start=12, margin_end=12, selectable=False))
+        self.nav.push(page)
+        self.show_group()
+
+    def show_group(self):
+        page = self.group_page
+        if not page or self.nav.get_visible_page() is not page:
+            return
+        g = self.groups.get(page.key)
+        if page.stop:
+            page.stop.set_sensitive(g is not None and page.key not in self.stopping)
+        if g is None:
+            page.state.set_label("Not running any more")
+            for v in page.values.values():
+                v.set_label("–")
+            page.parts_title.set_visible(False)
+            page.parts.set_visible(False)
+            return
+        page.state.set_label("Closing…" if page.key in self.stopping else "Running")
+        page.graph.series = [self.app_past.get(page.key, deque())]
+        page.graph.queue_draw()
+        v = page.values
+        v["Processor"].set_label(percent(g["cpu"]))
+        v["Share of one core"].set_label(percent(g["cpu"] * probe.CORES))
+        v["Memory"].set_label(size(g["mem"]))
+        v["Graphics"].set_label(percent(g["gpu"]))
+        v["Graphics memory"].set_label(size(g["gpu_mem"]))
+        parts = {}
+        for name, _pid, cpu, mem, _start in g["parts"]:
+            p = parts.setdefault(name, [0, 0.0, 0])
+            p[0], p[1], p[2] = p[0] + 1, p[1] + cpu, p[2] + mem
+        lines = sorted(parts.items(), key=lambda x: -x[1][2])
+        page.parts.set_label("\n".join(f"{name}{f' × {n}' if n > 1 else ''}  ·  {percent(cpu)}  ·  {size(mem)}" for name, (n, cpu, mem) in lines[:12])
+                             + (f"\nand {len(lines) - 12} more" if len(lines) > 12 else ""))
+
+    def ask_stop(self, key):
+        if key in self.stopping or key not in self.groups:
+            return
+        name = self.about(key)[0]
+        dlg = Adw.AlertDialog(heading=f"Close {name}?", body="Anything not saved in it is lost.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", "Close")
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.connect("response", lambda _d, r: self.stop(key, name) if r == "ok" else None)
+        dlg.present(self)
+
+    def stop(self, key, name):
+        self.stopping.add(key)
+        self.show_apps()
+        self.show_group()
+
+        def members():
+            groups = probe.Programs().scan(self.launchers)
+            return [(pid, start) for _n, pid, _c, _m, start in groups.get(key, {}).get("parts", ())]
+
+        def work():
+            try:
+                ok = probe.stop(members)
+            except Exception as e:
+                print("closing:", repr(e), flush=True)
+                ok = False
+            GLib.idle_add(done, ok)
+
+        def done(ok):
+            self.stopping.discard(key)
+            self.toasts.add_toast(Adw.Toast(title=f"{name} closed" if ok else f"{name} is still running", timeout=2))
+            if ok:
+                self.groups.pop(key, None)
+            self.show_apps()
+            self.show_group()
+            return False
+        threading.Thread(target=work, daemon=True).start()
+
+    # ---- one part of the phone
+
+    def open_part(self, key):
+        if self.current and self.nav.get_visible_page() is self.current:
+            return
+        page = self.current = Page(PARTS[key][0], "part")
+        page.key = key
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=["card"])
+        page.value, page.note = text("–", "huge"), text("", "note", wrap=True)
+        page.graph = self.graph(key, True)
+        page.graph.set_size_request(-1, 190)
+        page.graph.set_margin_top(8)
+        foot = Gtk.Box()
+        foot.append(text("60 seconds ago", "note", hexpand=True))
+        foot.append(text("now", "note"))
+        for w in (page.value, page.note, page.graph, foot):
+            card.append(w)
+        page.add(card)
+        page.cores = []
+        if key == "cpu":
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10, css_classes=["card"])
+            for n, top in enumerate(self.phone.top):
+                line = Gtk.Box(spacing=12)
+                line.append(text(f"Core {n + 1}", "note", width_chars=6))
+                bar, note = Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER), text("", "note", xalign=1, width_chars=14)
+                line.append(bar)
+                line.append(note)
+                card.append(line)
+                page.cores.append((bar, note))
+            page.add(card)
+        page.values = page.rows(*{
+            "cpu": ["Temperature", "Load, 1 / 5 / 15 min", "Running programs", "Phone on for"],
+            "mem": ["In use", "Kept for faster opening", "Free", "Swap in use", "Swap size"],
+            "gpu": ["Speed", "Temperature", "Memory used by apps"],
+            "battery": ["Level", "State", "Current", "Voltage", "Temperature"],
+            "net": ["Download", "Upload", "Wi-Fi since last on", "Mobile data since start"],
+            "disk": ["Reading", "Writing", "In use", "Free"]}[key])
+        self.nav.push(page)
+        self.show_part()
+
+    def show_part(self):
+        page, n = self.current, self.now
+        if not page or self.nav.get_visible_page() is not page or not n:
+            return
+        v, key = page.values, page.key
+        page.graph.queue_draw()
+        if key == "cpu":
+            page.value.set_label(percent(n.get("cpu")))
+            page.note.set_label(f"of all {len(n['cores'])} cores")
+            for (bar, note), use, clock in zip(page.cores, n["cores"], n["clock"]):
+                bar.set_fraction(max(0, min(1, use / 100)))
+                note.set_label(f"{use:.0f}%" + (f" · {clock / 1e6:.1f} GHz" if clock else ""))
+            said = [degrees(n["heat"]), " / ".join(n["load"]), str(len(self.programs.all)), lasting(n["up"])]
+        elif key == "mem":
+            page.value.set_label(percent(100 * n["mem_used"] / n["mem_total"]))
+            page.note.set_label(f"{size(n['mem_used'])} of {size(n['mem_total'])}")
+            said = [size(n["mem_used"]), size(n["mem_cache"]), size(n["mem_free"]), size(n["swap_used"]), size(n["swap_total"])]
+        elif key == "gpu":
+            page.value.set_label(percent(self.past["gpu"][-1][1] if self.past["gpu"] else None))
+            page.note.set_label("of the graphics chip")
+            clock = "–" if not n["gpu_clock"] else f"{n['gpu_clock'] / 1e6:.0f} of {(n['gpu_top'] or 0) / 1e6:.0f} MHz"
+            said = [clock, degrees(n["gpu_heat"]), size(sum(g["gpu_mem"] for g in self.groups.values()))]
+        elif key == "battery":
+            w = n["watts"]
+            page.value.set_label("–" if w is None else f"{abs(w):.1f} W")
+            page.note.set_label("" if w is None else "going into the battery" if w > 0.05 else "used by the phone" if w < -0.05 else "battery not in use")
+            said = ["–" if n["charge"] is None else f"{n['charge']}%", n["charging"] or "–", "–" if n["amps"] is None else f"{abs(n['amps']):.2f} A",
+                    "–" if n["volts"] is None else f"{n['volts']:.2f} V", degrees(n["bat_heat"])]
+        elif key == "net":
+            page.value.set_label(f"{size(n['down'])}/s")
+            page.note.set_markup(f"<span color='{COLORS['net']}'>● download</span>   <span color='{COLORS['second']}'>● upload</span>")
+            said = [f"{size(n['down'])}/s", f"{size(n['sent'])}/s"] + [f"{size(a)} down · {size(b)} up" for a, b in (n["net"]["wifi"], n["net"]["mobile"])]
+        else:
+            page.value.set_label(f"{size(n['disk_read'] + n['disk_write'])}/s")
+            page.note.set_markup(f"<span color='{COLORS['disk']}'>● reading</span>   <span color='{COLORS['second']}'>● writing</span>")
+            said = [f"{size(n['disk_read'])}/s", f"{size(n['disk_write'])}/s", size(n["disk_total"] - n["disk_free"]), size(n["disk_free"])]
+        for label, value in zip(v.values(), said):
+            label.set_label(value)
+
+    def popped(self, _nav, page):
+        for name in ("current", "group_page", "system_page"):
+            if getattr(self, name) is page:
+                setattr(self, name, None)
+
+
+class App(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        display = Gdk.Display.get_default()
+        Gtk.IconTheme.get_for_display(display).add_search_path(SHARE + "/icons")
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        # above the user's gtk.css, which styles buttons and bars of all programs
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+    def do_activate(self):
+        (self.props.active_window or Window(application=self)).present()
+
+
+if __name__ == "__main__":
+    sys.exit(App().run(sys.argv[:1]))

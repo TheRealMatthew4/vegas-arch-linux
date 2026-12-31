@@ -100,10 +100,6 @@
           "active": false,
           "command": "/usr/local/bin/vegas-hdos-camera-qs",
           "update-command": "/usr/local/bin/vegas-hdos-camera-qs is-on"
-        },
-        {
-          "label": "󰌾  Sleep",
-          "command": "swaync-client -cp; /usr/local/bin/vegas-screen off"
         }
       ]
     },

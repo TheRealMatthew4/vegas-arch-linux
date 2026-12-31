@@ -1,6 +1,10 @@
 [Unit]
 Description=Start the fingerprint sensor when its viewer is open
+# The folder below is a mount of its own, made when the user signs in. A watch that starts before that
+# keeps looking at the empty folder underneath and never sees the viewer.
+BindsTo=user-runtime-dir@1000.service
+After=user-runtime-dir@1000.service
 [Path]
 PathExists=/run/user/1000/fp-live/alive
 [Install]
-WantedBy=multi-user.target
+WantedBy=user-runtime-dir@1000.service

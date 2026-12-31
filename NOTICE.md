@@ -7,5 +7,5 @@
 - **GPL-2.0-or-later**: `src/modemmanager/ccci-plugin.patch`, a patch for ModemManager.
 - Files with their own `SPDX-License-Identifier` header use that licence.
 
-- **Apache-2.0** ([`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt)): the icons in `src/phone/icons/` and `src/settings/icons/`, Google's Material Symbols.
+- **Apache-2.0** ([`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt)): the icons in `src/phone/icons/`, `src/settings/icons/`, `src/screenshot/icons/` and `src/task-manager/icons/`, Google's Material Symbols.
 - **Adapted from [moto-pad-2026-arch-linux](https://github.com/Mattcabrices/moto-pad-2026-arch-linux)** by Matt Cabrices (MIT, [`LICENSES/MIT-moto-pad.txt`](LICENSES/MIT-moto-pad.txt)): `phone/usr/local/bin/fake-logd.py`, `firefox-gpu`, `hybris-run` and `phone/etc/xdg/labwc/`, plus the parts of `src/` that build on that project.

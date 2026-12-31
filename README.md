@@ -10,6 +10,14 @@ kept [further down](#earlier-bring-up-on-linux-515-history) as history.
 [`src/phone/`](src/phone/) has the Phone and Messages apps and the cellular service (calls, texts, mobile data).
 [`phone/`](phone/) has the system scripts, services and desktop settings.
 
+## Task Manager
+
+What is running, what it uses, and live graphs: [`src/task-manager`](src/task-manager).
+
+## Screenshots
+
+Power and volume down, then share, edit, copy or delete: [`src/screenshot`](src/screenshot).
+
 ## USB drives
 
 Plug a USB drive into the USB-C port and it shows up in Files, with an eject button. Set up with [`src/usb-host`](src/usb-host); it needs the 7.4 kernel from 2026-12-28 or later, because the one from the day before could crash. Tried with one drive on one phone.

@@ -1,5 +1,23 @@
 # Change log
 
+## 2026-12-31 (battery, Task Manager, screenshots)
+- **Less battery use in the background.** With the screen on and Task Manager open, the processor went from about 5.3 % busy to 1.3 % on one phone; some of the first number was probably touch use during the measurement.
+  - **The camera could stay on after its app was killed** (about 0.6 W, once for 3 hours). It now switches itself off when nothing uses it. Take `vegas/camera/vegas-cam-up` from `mt6835-linux-7.4` too.
+  - Auto-rotate reads the motion sensor 3 times a second instead of 30, and not at all with the screen off or rotation locked.
+  - The top bar runs its small scripts only when something has changed. After changing its settings, restart the bar: a signal does not reload them.
+  - The HDOS camera helper sleeps until the game opens. Not tried in the game since this change.
+  - The calls service, touch boost and heat warning do less. The heat warning looks every 10 seconds, and every 3 above 65 degrees.
+- **Sleep starts after 1 minute with the screen off**, not 2. `VEGAS_SLEEP_DELAY` changes it.
+- **Tailscale is paused while the phone sleeps.** Over mobile data its servers woke the phone every few seconds. In a test of 160 seconds it woke once instead of five times. **You cannot reach a sleeping phone through Tailscale any more**; delete the two lines in `vegas-sleep` if you need that.
+- **The refresh rate chosen in Settings now works on Linux 7.4** and is set again at each start. It needs the kernel of the same date.
+- **Fixed: the PIN pad for apps did not start** after a restart and tried again every 2 seconds for ever.
+- **New: Task Manager** (`src/task-manager`), with live graphs and what each app uses.
+- **New: screenshots like on Android** (`src/screenshot`): power and volume down, or the hold-power menu, with an editor. Volume down now reacts 0.16 seconds later. Not tried much with real buttons yet.
+- **Messages: move a finger to the right to go back.** The page follows the finger.
+- **Picture messages with mobile data switched off:** the phone connects briefly for the message, and nothing else may use that connection. The connection to the carrier's server works; no real picture message has been sent this way yet.
+- Fixed: the Fingerprint sensor app showed no picture after a restart of the phone.
+- Quick Settings no longer has a Sleep button.
+
 ## 2026-12-31 (Apps in Settings)
 - **New Apps page in Settings:** all installed apps, which ones are running, and a page for each with Open, Uninstall and Force stop. Flatpak apps also show their storage, a button to clear the cache, a switch for internet access and which files they can reach.
 - **Default apps:** choose what opens links, photos, videos, music, folders, PDFs, calendar files and maps.

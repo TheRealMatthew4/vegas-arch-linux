@@ -57,4 +57,4 @@ while True:
                    "to protect itself. Close heavy apps and let it cool down.")
         elif warned and t < REARM:
             warned = False
-    time.sleep(3)
+    time.sleep(3 if z and max(z)[0] > 65_000 else 10)      # often only when it is getting warm

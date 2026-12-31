@@ -1,8 +1,10 @@
 [Unit]
-Description=Volume pop-up
+Description=Volume pop-up and screenshots
 
 [Service]
-Environment=WAYLAND_DISPLAY=wayland-0 GSK_RENDERER=cairo LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
-ExecStart=/usr/local/bin/vegas-osd
+Environment=WAYLAND_DISPLAY=wayland-0 LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+ExecStart=/usr/local/bin/vegas-gpu osd /usr/local/bin/vegas-osd
+# After a crash it draws without the GPU until the next restart
+ExecStopPost=/bin/sh -c '[ "$$SERVICE_RESULT" = success ] || touch "$$XDG_RUNTIME_DIR/osd.software"'
 Restart=on-failure
 RestartSec=2

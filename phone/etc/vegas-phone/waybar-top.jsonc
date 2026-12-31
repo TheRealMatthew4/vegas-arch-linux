@@ -18,13 +18,14 @@
   "custom/phonebadge": {
     "exec": "/usr/local/bin/vegas-phone-bar",
     "return-type": "json",
-    "interval": 3,
+    "interval": 3600,
     "on-click": "/usr/local/bin/vegas-phone-bar open"
   },
   "custom/cell": {
     "exec": "/usr/local/bin/vegas-cell-bar",
     "return-type": "json",
-    "interval": 4,
+    "interval": 300,
+    "signal": 10,
     "on-click": "/usr/local/bin/vegas-settings"
   },
   "network": {
@@ -53,14 +54,16 @@
   "custom/battery": {
     "exec": "/usr/local/bin/vegas-battery",
     "return-type": "json",
-    "interval": 15,
+    "interval": 300,
+    "signal": 12,
     "on-click": "swaync-client -t -sw"
   },
   // performance mode dot: bar colour Normal, green Saver, yellow Turbo, red Ultra Turbo
   "custom/perf": {
     "exec": "/usr/local/bin/vegas-perf-dot",
     "return-type": "json",
-    "interval": 2,
+    "interval": 300,
+    "signal": 11,
     "on-click": "swaync-client -t -sw"
   },
   "custom/quicksettings": {

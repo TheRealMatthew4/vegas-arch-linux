@@ -138,6 +138,15 @@ class Touchscreen:
             buf = bytearray(24)
             fcntl.ioctl(self.fd, ioc(2, "E", 0x40 + code, 24), buf)
             self.axes[code] = (0,) + struct.unpack("6i", buf)[1:]
+        self.start()
+
+    def start(self):
+        """Forget what came before: read from what the screen reports now."""
+        try:
+            while os.read(self.fd, 24 * 256):
+                pass
+        except BlockingIOError:
+            pass
         self.slot = struct.unpack("6i", fcntl.ioctl(self.fd, ioc(2, "E", 0x40 + MT_SLOT, 24), bytes(24)))[0]
         # the kernel only reports values that changed, so start from what each slot holds now
         self.x, self.y = self._slot_values(MT_X), self._slot_values(MT_Y)
@@ -331,6 +340,11 @@ class Focus:
         except (OSError, ConnectionError):
             self.watcher = None
 
+    def open(self):
+        """Is the game running at all, in front or not?"""
+        return bool(self.watcher) and any(h.get("app_id", "").lower().startswith("hdos") or h.get("title", "").startswith("HDOS")
+                                          for h in self.watcher.handles.values())
+
     def hdos(self):
         if not self.watcher:
             return False
@@ -473,14 +487,28 @@ def main():
         return top < y < watched["height"] - bottom
 
     gestures = Gestures(Forwarder(virtual), keys, wheel, to_visual, may_start, point_at)
-    active = False
+    active, idle = False, False
     running = [True]
+    bell, ring = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+    signal.set_wakeup_fd(ring)              # a signal must end the long wait as well
     signal.signal(signal.SIGTERM, lambda *_: running.clear())
     signal.signal(signal.SIGINT, lambda *_: running.clear())
     log("ready")
     try:
         while running:
             focus.connect()
+            if not active and not focus.open():
+                # no game: sleep until the compositor reports a window, without looking at touches
+                idle = True
+                try:
+                    if select.select([bell] + ([focus.fileno()] if focus.watcher else []), [], [], None if focus.watcher else 3)[0] and focus.watcher and running:
+                        focus.process()
+                except InterruptedError:
+                    pass
+                continue
+            if idle:
+                idle = False
+                screen.start()
             now = time.monotonic()
             fds = [screen.fd] + ([focus.fileno()] if focus.watcher else [])
             wait = gestures.deadline(now) if active else None

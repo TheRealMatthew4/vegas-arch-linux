@@ -1,0 +1,624 @@
+#!/usr/bin/python3
+"""vegas-shot-edit FILE: crop a screenshot and write or draw on it. Saving makes a new picture beside the old one."""
+import math
+import os
+import sys
+from collections import namedtuple
+
+import cairo
+import gi
+
+sys.path.append(os.environ.get("VEGAS_SHOT_LIB", "/usr/local/lib/vegas-shot"))
+gi.require_version("Gtk", "4.0")
+gi.require_version("PangoCairo", "1.0")
+import shot  # noqa: E402  (also asks for the right versions)
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Graphene, Gtk, Pango, PangoCairo  # noqa: E402
+
+COLOURS = ("#ffffff", "#000000", "#f44336", "#ffc107", "#4caf50", "#03a9f4", "#9c5cff")
+SIZES = (0.5, 1.0, 2.0)
+TOOLS = (("crop", "Crop"), ("text_fields", "Text"), ("ink_pen", "Pen"), ("ink_highlighter", "Highlighter"),
+         ("ink_eraser", "Eraser"))
+HANDLE, NEAR, SMALLEST = "#c3cbea", 34, 60
+CSS = """
+window.shotedit { background: #10141d; color: #eef2f8; }
+.shotedit button { box-shadow: none; border: none; background: none; color: #eef2f8; padding: 0; outline: none; }
+.shotedit button.round { min-width: 48px; min-height: 48px; border-radius: 24px; }
+.shotedit button.round:active { background: #313a50; }
+.shotedit button.round:disabled { color: #5b6478; }
+.shotedit button.save { background: #c3cbea; color: #1b2233; border-radius: 24px; min-height: 46px; padding: 0 28px;
+    font-size: 16px; }
+.shotedit button.save:disabled { background: #313a50; color: #8b94a8; }
+.shotedit .tools { background: #1c2333; padding: 8px; }
+.shotedit button.tool { min-height: 50px; border-radius: 14px; }
+.shotedit button.tool.on { background: #c3cbea; color: #1b2233; }
+.shotedit button.pick { min-width: 40px; min-height: 40px; border-radius: 20px; }
+.shotedit button.pick.on { background: #3c4865; }
+.shotedit .scrim, .shotedit .scrim:hover, .shotedit .scrim:active { background: rgba(0,0,0,0.6); border-radius: 0; }
+.shotedit .card { background: #1c2333; border-radius: 28px; padding: 22px; }
+.shotedit .card .title { font-size: 20px; font-weight: bold; }
+.shotedit .card entry { min-height: 48px; font-size: 17px; background: #10141d; color: #eef2f8; border-radius: 14px; }
+.shotedit .card button { min-height: 46px; border-radius: 23px; padding: 0 20px; font-size: 16px; }
+.shotedit .card button.yes { background: #c3cbea; color: #1b2233; }
+.shotedit .toast { background: #313a50; border-radius: 22px; padding: 10px 22px; font-size: 16px; }
+"""
+
+# pen, highlighter: points is ((x, y), ...); text: the upper left corner is points[0]. All in picture dots.
+Item = namedtuple("Item", "kind colour size points text", defaults=("",))
+State = namedtuple("State", "items crop")
+
+
+def rgb(text):
+    c = shot.colour(text)
+    return c.red, c.green, c.blue
+
+
+def text_layout(cr, item):
+    layout = PangoCairo.create_layout(cr)
+    font = Pango.FontDescription("Sans Bold")
+    font.set_absolute_size(item.size * Pango.SCALE)
+    layout.set_font_description(font)
+    layout.set_text(item.text, -1)
+    return layout
+
+
+SCRATCH = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 1, 1))
+
+
+def bounds(item):
+    if item.kind == "text":
+        w, h = text_layout(SCRATCH, item).get_pixel_size()
+        x, y = item.points[0]
+        return x - 4, y - 4, w + 8, h + 8
+    r = item.size / 2 + 2
+    xs, ys = [p[0] for p in item.points], [p[1] for p in item.points]
+    return min(xs) - r, min(ys) - r, max(xs) - min(xs) + 2 * r, max(ys) - min(ys) + 2 * r
+
+
+def paint(cr, item):
+    """The same drawing on the screen and in the saved picture."""
+    p = item.points
+    if item.kind == "text":
+        cr.move_to(*p[0])
+        cr.set_source_rgb(*rgb(item.colour))
+        PangoCairo.show_layout(cr, text_layout(cr, item))
+        return
+    cr.set_source_rgba(*rgb(item.colour), 0.42 if item.kind == "ink_highlighter" else 1)
+    cr.set_line_width(item.size)
+    cr.set_line_join(cairo.LINE_JOIN_ROUND)
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    cr.move_to(*p[0])
+    if len(p) < 3:
+        cr.line_to(*p[-1])
+    else:                               # a curve through the middles between the points
+        x0, y0 = p[0]
+        for (x1, y1), (x2, y2) in zip(p[1:], p[2:]):
+            mx, my = (x1 + x2) / 2, (y1 + y2) / 2
+            cr.curve_to(x0 + (x1 - x0) * 2 / 3, y0 + (y1 - y0) * 2 / 3, mx + (x1 - mx) * 2 / 3, my + (y1 - my) * 2 / 3,
+                        mx, my)
+            x0, y0 = mx, my
+        cr.line_to(*p[-1])
+    cr.stroke()
+
+
+def render(pixbuf, state, path):
+    x, y, w, h = state.crop
+    surface = cairo.ImageSurface(cairo.FORMAT_RGB24, w, h)
+    cr = cairo.Context(surface)
+    cr.translate(-x, -y)
+    Gdk.cairo_set_source_pixbuf(cr, pixbuf, 0, 0)
+    cr.paint()
+    for item in state.items:
+        paint(cr, item)
+    surface.flush()
+    surface.write_to_png(path + ".part")
+    os.replace(path + ".part", path)
+
+
+def distance(p, a, b):
+    """From the point p to the line between a and b."""
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    n = dx * dx + dy * dy
+    t = 0 if not n else max(0, min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / n))
+    return math.hypot(p[0] - a[0] - t * dx, p[1] - a[1] - t * dy)
+
+
+class Canvas(Gtk.Widget):
+    def __init__(self, win, pixbuf):
+        super().__init__(hexpand=True, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
+        self.win = win
+        self.texture = Gdk.Texture.new_for_pixbuf(pixbuf)
+        self.size = (pixbuf.get_width(), pixbuf.get_height())
+        self.zoom, self.pan = 1.0, (0.0, 0.0)
+        self.nodes = {}                 # finished items, already drawn
+        self.live = None                # what the finger is drawing or moving now
+        self.hidden = None              # the text being moved
+        self.grip = None
+        self.pinching = False
+        drag = Gtk.GestureDrag()
+        drag.connect("drag-begin", self.down)
+        drag.connect("drag-update", self.moved)
+        drag.connect("drag-end", self.up)
+        self.add_controller(drag)
+        pinch = Gtk.GestureZoom()
+        pinch.connect("begin", self.pinch_begin)
+        pinch.connect("scale-changed", self.pinched)
+        pinch.connect("end", self.pinch_end)
+        pinch.connect("cancel", self.pinch_end)
+        self.add_controller(pinch)
+
+    # ---- picture dots <-> screen points
+    def view(self):
+        """scale, left, top of the picture's corner on the screen."""
+        x, y, w, h = (0, 0, *self.size) if self.win.tool == "crop" else self.win.state.crop
+        aw, ah = self.get_width(), self.get_height()
+        fit = min((aw - 56) / w, (ah - 40) / h)
+        k = fit * self.zoom
+        return k, aw / 2 - (x + w / 2) * k + self.pan[0], ah / 2 - (y + h / 2) * k + self.pan[1]
+
+    def dot(self, x, y):
+        k, left, top = self.view()
+        return (x - left) / k, (y - top) / k
+
+    def reset_view(self):
+        self.zoom, self.pan = 1.0, (0.0, 0.0)
+        self.queue_draw()
+
+    # ---- fingers
+    def pinch_begin(self, g, _seq):
+        self.pinching, self.live, self.hidden, self.grip = True, None, None, None
+        ok, cx, cy = g.get_bounding_box_center()
+        self.z0, self.c0, self.under = self.zoom, (cx, cy), self.dot(cx, cy)
+        self.queue_draw()
+
+    def pinched(self, g, factor):
+        self.zoom = max(1.0, min(8.0, self.z0 * factor))
+        ok, cx, cy = g.get_bounding_box_center()
+        if self.zoom == 1.0:
+            self.pan = (0.0, 0.0)
+        elif ok:
+            self.pan = (0.0, 0.0)
+            k, left, top = self.view()
+            self.pan = (cx - left - self.under[0] * k, cy - top - self.under[1] * k)
+        self.queue_draw()
+
+    def pinch_end(self, *_):
+        GLib.timeout_add(80, lambda: setattr(self, "pinching", False))
+
+    def down(self, _g, x, y):
+        if self.pinching:
+            return
+        self.start, self.travel = (x, y), 0
+        tool, p, win = self.win.tool, self.dot(x, y), self.win
+        if tool == "crop":
+            self.grip = self.find_grip(x, y)
+            self.crop0 = win.state.crop
+            self.live = win.state.crop
+        elif tool in ("ink_pen", "ink_highlighter"):
+            self.live = Item(tool, win.colour(), win.width(), (p,))
+        elif tool == "ink_eraser":
+            self.live = win.state.items
+            self.erase(p)
+        elif tool == "text_fields":
+            self.hidden = next((i for i in reversed(win.state.items) if i.kind == "text" and self.inside(i, p)), None)
+            self.live = self.hidden
+        self.queue_draw()
+
+    @staticmethod
+    def inside(item, p):
+        x, y, w, h = bounds(item)
+        return x - 20 <= p[0] <= x + w + 20 and y - 20 <= p[1] <= y + h + 20
+
+    def find_grip(self, x, y):
+        k, left, top = self.view()
+        cx, cy, cw, ch = self.win.state.crop
+        l, t, r, b = left + cx * k, top + cy * k, left + (cx + cw) * k, top + (cy + ch) * k
+        if not (l - NEAR < x < r + NEAR and t - NEAR < y < b + NEAR):
+            return None
+        side = ""
+        if min(abs(x - l), abs(x - r)) < NEAR:
+            side += "l" if abs(x - l) < abs(x - r) else "r"
+        if min(abs(y - t), abs(y - b)) < NEAR:
+            side += "t" if abs(y - t) < abs(y - b) else "b"
+        return side or "move"
+
+    def moved(self, _g, dx, dy):
+        if self.pinching or self.live is None:
+            return
+        self.travel = max(self.travel, math.hypot(dx, dy))
+        k = self.view()[0]
+        x, y = self.start[0] + dx, self.start[1] + dy
+        tool = self.win.tool
+        if tool == "crop":
+            if self.grip:
+                self.live = self.new_crop(dx / k, dy / k)
+        elif tool in ("ink_pen", "ink_highlighter"):
+            p, last = self.dot(x, y), self.live.points[-1]
+            if math.hypot(p[0] - last[0], p[1] - last[1]) * k > 1.5:
+                self.live = self.live._replace(points=(*self.live.points, p))
+        elif tool == "ink_eraser":
+            self.erase(self.dot(x, y))
+        elif self.hidden:
+            px, py = self.hidden.points[0]
+            self.live = self.hidden._replace(points=((px + dx / k, py + dy / k),))
+        self.queue_draw()
+
+    def new_crop(self, dx, dy):
+        x, y, w, h = self.crop0
+        W, H = self.size
+        if self.grip == "move":
+            return round(max(0, min(W - w, x + dx))), round(max(0, min(H - h, y + dy))), w, h
+        l, t, r, b = x, y, x + w, y + h
+        if "l" in self.grip:
+            l = max(0, min(r - SMALLEST, l + dx))
+        if "r" in self.grip:
+            r = min(W, max(l + SMALLEST, r + dx))
+        if "t" in self.grip:
+            t = max(0, min(b - SMALLEST, t + dy))
+        if "b" in self.grip:
+            b = min(H, max(t + SMALLEST, b + dy))
+        l, t = round(l), round(t)
+        return l, t, round(r) - l, round(b) - t
+
+    def erase(self, p):
+        reach = 16 / self.view()[0]
+
+        def touched(i):
+            if i.kind == "text":
+                return self.inside(i, p)
+            pts = i.points if len(i.points) > 1 else i.points * 2
+            return any(distance(p, a, b) < reach + i.size / 2 for a, b in zip(pts, pts[1:]))
+        self.live = tuple(i for i in self.live if not touched(i))
+
+    def up(self, *_):
+        live, hidden, self.live, self.hidden = self.live, self.hidden, None, None
+        win, tool = self.win, self.win.tool
+        self.queue_draw()
+        if self.pinching:
+            return
+        if tool == "text_fields":
+            if hidden and self.travel < 8:
+                win.ask_text(hidden)
+            elif hidden and live:
+                win.change(items=tuple(live if i is hidden else i for i in win.state.items))
+            elif self.travel < 8:
+                win.ask_text(None, self.dot(*self.start))
+            return
+        if live is None:
+            return
+        if tool == "crop":
+            if live != win.state.crop:
+                win.change(crop=live)
+        elif tool == "ink_eraser":
+            if live != win.state.items:
+                win.change(items=live)
+        else:
+            win.change(items=(*win.state.items, live))
+
+    # ---- drawing
+    def item(self, s, item, keep):
+        node = self.nodes.get(item) if keep else None
+        if node is None:
+            one = Gtk.Snapshot()
+            paint(one.append_cairo(shot.rect(*bounds(item))), item)
+            node = one.to_node()
+            if keep:
+                self.nodes[item] = node
+        if node:
+            s.append_node(node)
+
+    def do_snapshot(self, s):
+        k, left, top = self.view()
+        tool, state, live = self.win.tool, self.win.state, self.live
+        W, H = self.size
+        s.save()
+        s.translate(Graphene.Point().init(left, top))
+        s.scale(k, k)
+        s.push_clip(shot.rect(*((0, 0, W, H) if tool == "crop" else state.crop)))
+        s.append_texture(self.texture, shot.rect(0, 0, W, H))
+        items = live if tool == "ink_eraser" and live is not None else state.items
+        for i in items:
+            if i is not self.hidden:
+                self.item(s, i, True)
+        if isinstance(live, Item):
+            self.item(s, live, False)
+        s.pop()
+        s.restore()
+        if tool == "crop":
+            x, y, w, h = live if live is not None else state.crop
+            l, t, r, b = left + x * k, top + y * k, left + (x + w) * k, top + (y + h) * k
+            dim = shot.colour("#10141d", 0.72)
+            L, T, R, B = left, top, left + W * k, top + H * k
+            for box in ((L, T, R - L, t - T), (L, b, R - L, B - b), (L, t, l - L, b - t), (r, t, R - r, b - t)):
+                if box[2] > 0 and box[3] > 0:
+                    s.append_color(dim, shot.rect(*box))
+            c = shot.colour(HANDLE)
+            for box in ((l - 3, t - 3, r - l + 6, 3), (l - 3, b, r - l + 6, 3), (l - 3, t, 3, b - t), (r, t, 3, b - t)):
+                s.append_color(c, shot.rect(*box))
+            cr = s.append_cairo(shot.rect(l - 12, t - 12, r - l + 24, b - t + 24))
+            cr.set_source_rgb(*rgb(HANDLE))
+            for x, y in (((l + r) / 2, t - 2), ((l + r) / 2, b + 2), (l - 2, (t + b) / 2), (r + 2, (t + b) / 2)):
+                cr.arc(x, y, 9, 0, 2 * math.pi)
+                cr.fill()
+
+
+class Editor(Gtk.ApplicationWindow):
+    def __init__(self, app, path):
+        super().__init__(application=app, title="Edit screenshot", default_width=540, default_height=1076)
+        self.add_css_class("shotedit")
+        self.set_decorated(False)
+        self.path = path
+        self.pixbuf = GdkPixbuf.Pixbuf.new_from_file(path)
+        self.states = [State((), (0, 0, self.pixbuf.get_width(), self.pixbuf.get_height()))]
+        self.at = self.saved_at = 0
+        self.saved_path = path
+        self.tool = "crop"
+        self.colours = {"ink_pen": "#f44336", "ink_highlighter": "#ffc107", "text_fields": "#f44336"}
+        self.sizes = {"ink_pen": 1.0, "ink_highlighter": 1.0, "text_fields": 1.0}
+        self.busy = self.layer = None
+
+        head = Gtk.Box(spacing=2, margin_start=10, margin_end=10, margin_top=8, margin_bottom=4)
+        self.save_b = Gtk.Button(label="Save", focusable=False)
+        self.save_b.add_css_class("save")
+        self.save_b.connect("clicked", lambda _b: self.save(self.finish))
+        head.append(self.save_b)
+        head.append(Gtk.Box(hexpand=True))
+        self.undo_b = self.round("undo", "Undo", lambda: self.step(-1))
+        self.redo_b = self.round("redo", "Redo", lambda: self.step(1))
+        for b in (self.undo_b, self.redo_b, self.round("delete", "Delete", self.ask_delete),
+                  self.round("share", "Share", self.share)):
+            head.append(b)
+
+        self.canvas = Canvas(self, self.pixbuf)
+        self.options = Gtk.Box(halign=Gtk.Align.CENTER, margin_top=4, margin_bottom=6, height_request=42)
+        bar = Gtk.Box(homogeneous=True, spacing=4)
+        bar.add_css_class("tools")
+        self.tool_b = {}
+        for name, tip in TOOLS:
+            b = Gtk.Button(icon_name=f"md-{name}-symbolic", tooltip_text=tip, focusable=False)
+            b.get_child().set_pixel_size(26)
+            b.add_css_class("tool")
+            b.connect("clicked", lambda _b, name=name: self.pick(name))
+            bar.append(b)
+            self.tool_b[name] = b
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        for part in (head, self.canvas, self.options, bar):
+            col.append(part)
+        self.over = Gtk.Overlay(child=col)
+        self.set_child(self.over)
+        self.connect("close-request", self.closing)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.key)
+        self.add_controller(keys)
+        self.pick("crop")
+        self.refresh()
+
+    @staticmethod
+    def round(icon, tip, action):
+        b = Gtk.Button(icon_name=f"md-{icon}-symbolic", tooltip_text=tip, focusable=False)
+        b.get_child().set_pixel_size(26)
+        b.add_css_class("round")
+        b.connect("clicked", lambda _b: action())
+        return b
+
+    # ---- what was done
+    @property
+    def state(self):
+        return self.states[self.at]
+
+    def change(self, **what):
+        self.states = self.states[:self.at + 1] + [self.state._replace(**what)]
+        if self.saved_at > self.at:
+            self.saved_at = -1
+        self.at += 1
+        self.refresh()
+
+    def step(self, by):
+        self.at = max(0, min(len(self.states) - 1, self.at + by))
+        self.refresh()
+
+    def refresh(self):
+        self.undo_b.set_sensitive(self.at > 0)
+        self.redo_b.set_sensitive(self.at < len(self.states) - 1)
+        self.save_b.set_sensitive(self.changed() and not self.busy)
+        self.canvas.queue_draw()
+
+    def changed(self):
+        return self.at != self.saved_at and (self.saved_at < 0 or self.state != self.states[self.saved_at])
+
+    # ---- tools
+    def pick(self, name):
+        self.tool = name
+        for n, b in self.tool_b.items():
+            (b.add_css_class if n == name else b.remove_css_class)("on")
+        while (c := self.options.get_first_child()):
+            self.options.remove(c)
+        if name in self.colours:
+            for c in COLOURS:
+                self.dot_button(c, 11, self.colours[name] == c, lambda c=c: self.colours.__setitem__(name, c))
+            self.options.append(Gtk.Box(width_request=16))
+            for n, size in enumerate(SIZES):
+                self.dot_button("#eef2f8", 4 + 3 * n, self.sizes[name] == size,
+                                lambda size=size: self.sizes.__setitem__(name, size))
+        self.canvas.reset_view()
+
+    def dot_button(self, colour, radius, on, action):
+        area = Gtk.DrawingArea(content_width=24, content_height=24, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+
+        def draw(_a, cr, w, h):
+            cr.arc(w / 2, h / 2, radius, 0, 2 * math.pi)
+            cr.set_source_rgb(*rgb(colour))
+            cr.fill_preserve()
+            cr.set_source_rgb(0.55, 0.6, 0.7)
+            cr.set_line_width(1)
+            cr.stroke()
+        area.set_draw_func(draw)
+        b = Gtk.Button(child=area, focusable=False)
+        b.add_css_class("pick")
+        if on:
+            b.add_css_class("on")
+        b.connect("clicked", lambda _b: (action(), self.pick(self.tool)))
+        self.options.append(b)
+
+    def colour(self):
+        return self.colours[self.tool]
+
+    def width(self):
+        """Pen width in picture dots, the same on every picture size."""
+        short = min(self.pixbuf.get_width(), self.pixbuf.get_height())
+        return self.sizes[self.tool] * short * {"ink_pen": 0.011, "ink_highlighter": 0.04, "text_fields": 0.06}[self.tool]
+
+    # ---- layers above the picture
+    def put(self, child, on_scrim, **place):
+        self.lift()
+        self.layer = Gtk.Overlay()
+        scrim = Gtk.Button(focusable=False)
+        scrim.add_css_class("scrim")
+        scrim.connect("clicked", lambda _b: on_scrim())
+        self.layer.set_child(scrim)
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18, halign=Gtk.Align.CENTER, width_request=400,
+                       **place)
+        card.add_css_class("card")
+        for c in child:
+            card.append(c)
+        self.layer.add_overlay(card)
+        self.over.add_overlay(self.layer)
+
+    def lift(self):
+        if self.layer:
+            self.over.remove_overlay(self.layer)
+            self.layer = None
+
+    def buttons(self, *pairs):
+        row = Gtk.Box(spacing=10, halign=Gtk.Align.END)
+        for n, (text, action) in enumerate(pairs):
+            b = Gtk.Button(label=text, focusable=False)
+            if n == len(pairs) - 1:
+                b.add_css_class("yes")
+            b.connect("clicked", lambda _b, action=action: action())
+            row.append(b)
+        return row
+
+    @staticmethod
+    def title(text):
+        label = Gtk.Label(label=text, xalign=0, wrap=True)
+        label.add_css_class("title")
+        return label
+
+    def ask_text(self, old, where=None):
+        entry = Gtk.Entry(text=old.text if old else "", placeholder_text="Text")
+
+        def done(*_):
+            text = entry.get_text().strip()
+            self.lift()
+            items = self.state.items
+            if old:
+                new = old._replace(text=text, colour=self.colour(), size=self.width())
+                if new != old:
+                    self.change(items=tuple(new if i is old else i for i in items if text or i is not old))
+            elif text:
+                item = Item("text", self.colour(), self.width(), (where,), text)
+                x, y, w, h = bounds(item)
+                cx, cy, cw, ch = self.state.crop        # around the finger, but inside the picture
+                x = max(cx + 10, min(cx + cw - w - 10, where[0] - w / 2))
+                y = max(cy + 10, min(cy + ch - h - 10, where[1] - h / 2))
+                self.change(items=(*items, item._replace(points=((x, y),))))
+        entry.connect("activate", done)
+        self.put([self.title("Edit text" if old else "Add text"), entry,
+                  self.buttons(("Cancel", self.lift), ("Done", done))], self.lift, valign=Gtk.Align.START, margin_top=90)
+        entry.grab_focus()
+
+    def toast(self, text):
+        label = Gtk.Label(label=text, halign=Gtk.Align.CENTER, valign=Gtk.Align.END, margin_bottom=150)
+        label.add_css_class("toast")
+        self.over.add_overlay(label)
+        GLib.timeout_add(1800, lambda: self.over.remove_overlay(label) and False)
+
+    # ---- saving and leaving
+    def save(self, then):
+        """Write a new picture, then call then(path)."""
+        if self.busy:
+            return
+        if not self.changed():
+            return then(self.saved_path)
+        self.busy, at, state = True, self.at, self.state
+        self.refresh()
+        stem = os.path.splitext(self.path)[0].removesuffix("-edited")
+        path, n = stem + "-edited.png", 2
+        while os.path.exists(path):
+            path, n = f"{stem}-edited-{n}.png", n + 1
+
+        def done(_r, error):
+            self.busy = None
+            if error:
+                print("not saved:", error, flush=True)
+                self.toast("Could not save")
+            else:
+                self.saved_at, self.saved_path = at, path
+            self.refresh()
+            if not error:
+                then(path)
+        shot.background(lambda: render(self.pixbuf, state, path), done)
+
+    def finish(self, _path):
+        self.toast("Saved to Photos")
+        GLib.timeout_add(900, lambda: self.leave() and False)
+
+    def leave(self):
+        self.destroy()
+
+    def closing(self, _w):
+        if self.layer:
+            self.lift()
+        elif self.busy:
+            pass
+        elif self.changed():
+            self.put([self.title("Discard your changes?"), self.buttons(("Discard", self.leave), ("Keep editing", self.lift))],
+                     self.lift, valign=Gtk.Align.CENTER)
+        else:
+            self.leave()
+        return True
+
+    def key(self, _c, keyval, _code, mods):
+        if keyval == Gdk.KEY_Escape:
+            self.close()
+        elif mods & Gdk.ModifierType.CONTROL_MASK and keyval == Gdk.KEY_z:
+            self.step(-1)
+        else:
+            return False
+        return True
+
+    def ask_delete(self):
+        def go():
+            for p in {self.path, self.saved_path}:
+                if os.path.exists(p):
+                    os.unlink(p)
+            self.leave()
+        self.put([self.title("Delete this screenshot?"), self.buttons(("Cancel", self.lift), ("Delete", go))],
+                 self.lift, valign=Gtk.Align.CENTER)
+
+    def share(self):
+        self.lift()
+        self.layer = shot.ShareSheet(self.save, lambda _used: self.lift())
+        self.over.add_overlay(self.layer)
+
+
+class App(Gtk.Application):
+    def __init__(self, path):
+        super().__init__(application_id="org.vegas.ScreenshotEditor", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        self.path = path
+
+    def do_activate(self):
+        display = Gdk.Display.get_default()
+        shot.setup(display)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        win = Editor(self, self.path)
+        win.maximize()
+        win.present()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2 or not os.path.isfile(sys.argv[1]):
+        sys.exit("usage: vegas-shot-edit PICTURE")
+    App(os.path.abspath(sys.argv[1])).run(None)

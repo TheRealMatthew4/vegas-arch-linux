@@ -5,7 +5,8 @@ import base64, json, os, re, socket, subprocess, sys, tempfile, time
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
-from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk, Pango
+gi.require_version("Graphene", "1.0")
+from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Graphene, Gtk, Pango
 
 APP_ID = "org.vegas.Messages"
 ICONS = "/usr/local/share/vegas-messages/icons"
@@ -229,6 +230,117 @@ def avatar(name="", small=False, ticked=False, group=False):
     return box(inner, cls="avatar" + (" small" if small else "") + (" tick" if ticked else ""),
                valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER, hexpand=False)
 
+class Slide(Gtk.Widget):
+    """Holds the pages. A finger moving to the right pushes the page aside, with the page to go back to below it."""
+    BACK, SHADE = "#0e0f13", 0.45           # the window's colour, and how dark the page below starts
+
+    def __init__(self, child, target, done, where):
+        super().__init__(hexpand=True, vexpand=True, overflow=Gtk.Overflow.HIDDEN)
+        self.set_layout_manager(Gtk.BinLayout())
+        child.set_parent(self)
+        self.child, self.target, self.done, self.where = child, target, done, where
+        self.seen = {}                      # page -> how it looked last
+        self.x, self.tick, self.start = 0.0, 0, None
+        self.moving = False
+        g = Gtk.GestureDrag(propagation_phase=Gtk.PropagationPhase.CAPTURE, touch_only=True)
+        g.connect("drag-begin", self.begin)
+        g.connect("drag-update", self.update)
+        g.connect("drag-end", self.end)
+        g.connect("cancel", lambda *_: self.moving and self.settle(False))
+        self.add_controller(g)
+
+    def begin(self, g, x, y):
+        self.start = None if self.tick or not self.target(x) or self.taken(x, y) else []
+
+    def taken(self, x, y):
+        """Something under the finger needs sideways movement itself."""
+        w = self.pick(x, y, Gtk.PickFlags.DEFAULT)
+        while w and w is not self:
+            if isinstance(w, (Gtk.Editable, Gtk.Range)):
+                return True
+            if isinstance(w, Gtk.ScrolledWindow) and w.get_policy()[0] != Gtk.PolicyType.NEVER \
+                    and w.get_hadjustment().get_value() > 0:
+                return True
+            w = w.get_parent()
+        return False
+
+    def update(self, g, dx, dy):
+        if self.start is None:
+            return
+        if not self.moving:
+            if abs(dy) > 14 and abs(dy) > abs(dx) or dx < -14:
+                self.start = None
+            elif dx > 18 and dx > 1.5 * abs(dy):
+                self.moving = True
+                self.offset = dx
+                g.set_state(Gtk.EventSequenceState.CLAIMED)
+            return
+        self.x = min(max(0.0, dx - self.offset), self.get_width())
+        self.start = self.start[-5:] + [(GLib.get_monotonic_time(), self.x)]
+        self.queue_draw()
+
+    def end(self, _g, _dx, _dy):
+        if not self.moving:
+            return
+        speed = 0
+        if self.start and len(self.start) > 1:
+            (t0, x0), (t1, x1) = self.start[0], self.start[-1]
+            if GLib.get_monotonic_time() - t1 < 80000:              # not after resting
+                speed = (x1 - x0) / max(1, t1 - t0) * 1e6
+        self.settle(speed > 350 or speed > -350 and self.x > 0.45 * self.get_width())
+
+    def settle(self, back):
+        """Let go: the page moves on and out, or back into place."""
+        self.moving, self.start = False, None
+        first, goal, begun = self.x, self.get_width() if back else 0, [None]
+
+        def step(_w, clock):
+            now = clock.get_frame_time()
+            begun[0] = begun[0] or now
+            k = min(1, (now - begun[0]) / 200000)
+            self.x = first + (goal - first) * (1 - (1 - k) ** 3)
+            self.queue_draw()
+            if k < 1:
+                return GLib.SOURCE_CONTINUE
+            self.x, self.tick = 0.0, 0
+            if back:
+                self.done()
+            return GLib.SOURCE_REMOVE
+        if self.tick:
+            self.remove_tick_callback(self.tick)
+        self.tick = self.add_tick_callback(step)
+
+    def do_snapshot(self, s):
+        w, h = self.get_width(), self.get_height()
+        one = Gtk.Snapshot()
+        self.snapshot_child(self.child, one)
+        node = one.to_node()
+        if self.x <= 0:
+            self.seen[self.where()] = (node, w)
+            if node:
+                s.append_node(node)
+            return
+        below, width = self.seen.get(self.target(), (None, 0))
+        k = self.x / max(1, w)
+        full = Graphene.Rect().init(0, 0, w, h)
+        colour = Gdk.RGBA()
+        colour.parse(self.BACK)
+        s.append_color(colour, full)
+        if below and width == w:                    # not after the phone was turned
+            s.save()
+            s.translate(Graphene.Point().init(-(1 - k) * w * 0.25, 0))
+            s.append_node(below)
+            s.restore()
+        dark = Gdk.RGBA()
+        dark.parse("#000000")
+        dark.alpha = self.SHADE * (1 - k)
+        s.append_color(dark, full)
+        s.translate(Graphene.Point().init(self.x, 0))
+        s.append_color(colour, full)
+        if node:
+            s.append_node(node)
+
+
 # ---------------------------------------------------------------- the window
 class Window(Gtk.ApplicationWindow):
     def __init__(self, app):
@@ -239,6 +351,7 @@ class Window(Gtk.ApplicationWindow):
         self.messages, self.contacts, self.threads, self.prefs, self.own = [], [], {}, {}, ""
         self.radio, self.sock, self.buf = "off", None, b""
         self.page, self.open, self.back_stack = "list", None, []
+        self.stay = None
         self.picked = set()                 # conversation keys, or message ids in a chat
         self.pending = []                   # attachments waiting to be sent
         self.tray, self.cam, self.proc, self.recorder, self.player = None, "0", None, None, None
@@ -250,7 +363,8 @@ class Window(Gtk.ApplicationWindow):
             self.drafts = {}
 
         self.stack = Gtk.Stack(vexpand=True)
-        self.root = Gtk.Overlay(child=self.stack)
+        self.slide = Slide(self.stack, self.back_target, self.slid, lambda: (self.page, self.open))
+        self.root = Gtk.Overlay(child=self.slide)
         self.set_child(self.root)
         self.dialog_layer = None
         self.pages = {}
@@ -332,6 +446,7 @@ class Window(Gtk.ApplicationWindow):
             self.back_stack.append((self.page, self.open))
         if page == "list":
             self.back_stack = []
+            self.slide.seen.clear()
         if self.page == "chat" and (page, arg) != ("chat", self.open):
             self.save_draft()
             self.set_tray(None)
@@ -355,6 +470,20 @@ class Window(Gtk.ApplicationWindow):
             return self.refresh()
         page, arg = self.back_stack.pop() if self.back_stack else ("list", None)
         self.show(page, arg, push=False)
+
+    def back_target(self, x=None):
+        """Where moving the page to the right leads, or None. x: where the finger went down."""
+        if self.page == "list" or self.dialog_layer:
+            return None
+        if self.page == "archived" and x is not None and x > 40 and self.prefs.get("swipe_delete"):
+            return None                             # there the same movement deletes a conversation
+        return self.back_stack[-1] if self.back_stack else ("list", None)
+
+    def slid(self):
+        page, arg = self.back_stack.pop() if self.back_stack else ("list", None)
+        self.stay = self.scroll.get_vadjustment().get_value() if page == "chat" else None     # where it was left
+        self.show(page, arg, push=False)
+        self.stay = None
 
     def closing(self, *_):
         self.save_draft()
@@ -641,7 +770,12 @@ class Window(Gtk.ApplicationWindow):
         self.composer()
         if not picked:
             adj = self.scroll.get_vadjustment()
-            GLib.timeout_add(80, lambda: adj.set_value(adj.get_upper()) or False)
+            stay, self.stay = self.stay, None
+            if stay is None:
+                GLib.timeout_add(80, lambda: adj.set_value(adj.get_upper()) or False)
+            else:
+                adj.set_value(stay)
+                GLib.timeout_add(80, lambda: adj.set_value(stay) or False)
 
     def bubble(self, m, group):
         out = not m["in"]
@@ -671,10 +805,13 @@ class Window(Gtk.ApplicationWindow):
         failed = status.lower().startswith(("not ", "failed"))
         state = {"sending": "Sending…", "Sending": "Sending…", "delivered": "Delivered", "": clock(m["time"])}.get(status, status)
         if failed:
-            state = "Not sent. Tap to try again." if status.lower().startswith("not sent") else "Not delivered"
+            if status.startswith("Not sent: "):
+                state = "Not sent: no mobile data connection. Tap to try again."
+            else:
+                state = "Not sent. Tap to try again." if status.lower().startswith("not sent") else "Not delivered"
         elif status == "delivered":
             state = clock(m["time"]) + " · Delivered"
-        inside.append(label(state, "time" + (" failed" if failed else "")))
+        inside.append(label(state, "time" + (" failed" if failed else ""), wrap=True, max_width_chars=30))
         def tapped(m=m):
             if m.get("download"):
                 self.send(cmd="download", id=m["id"])
@@ -1330,7 +1467,7 @@ class App(Gtk.Application):
         css = Gtk.CssProvider()
         css.load_from_string(CSS)
         Gtk.StyleContext.add_provider_for_display(display, css, 800)
-        for name, cb in (("open", self.open_thread), ("copy", self.copy_code), ("demo", self.demo)):
+        for name, cb in (("open", self.open_thread), ("copy", self.copy_code), ("share", self.share), ("demo", self.demo)):
             act = Gio.SimpleAction.new(name, GLib.VariantType("s"))
             act.connect("activate", lambda _a, v, cb=cb: cb(v.get_string()))
             self.add_action(act)
@@ -1343,6 +1480,25 @@ class App(Gtk.Application):
         w.back_stack, w.page = [], "list"
         w.show("chat", k)
         w.present()
+
+    def share(self, path):
+        """A picture from another app: choose the conversation; nothing is sent before the send button."""
+        w = self.window()
+        w.back_stack, w.page = [], "list"
+        w.show("list")
+        w.present()
+        tries = 0
+
+        def choose():
+            nonlocal tries
+            tries += 1
+            if not w.messages and tries < 20:           # just started: the conversations are still on their way
+                return True
+            if os.path.exists(path):
+                w.forward_message({"text": "", "images": [path]})
+            return False
+        if choose():
+            GLib.timeout_add(100, choose)
 
     def copy_code(self, code):
         w = self.window()

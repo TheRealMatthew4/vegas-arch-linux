@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""vegas-autosleep: suspend the phone once the screen has been off for two minutes.
+"""vegas-autosleep: suspend the phone once the screen has been off for a minute.
 
 It stays awake around alarms of the Clocks app (vegas-sleep wakes the phone for them), while charging, while audio is playing or being recorded, while the torch is on, when the Auto Sleep
 switch in Quick Settings is off, or while /run/vegas-nosleep exists (for work over SSH).
@@ -9,12 +9,12 @@ import os
 import subprocess
 import time
 
-DELAY = int(os.environ.get("VEGAS_SLEEP_DELAY", "120"))
+DELAY = int(os.environ.get("VEGAS_SLEEP_DELAY", "60"))
 ALARM = os.environ.get("VEGAS_SLEEP_ALARM", "")
 POLL = 5
 OFF_FLAG = "/home/alarm/.config/vegas-autosleep-off"
 WIFI_MARK = "/var/lib/vegas-sleep.wifi-off"    # see vegas-sleep
-AS_USER = ["runuser", "-u", "alarm", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000", "LC_ALL=C"]
+AS_USER = ["setpriv", "--reuid=alarm", "--regid=alarm", "--init-groups", "env", "HOME=/home/alarm", "XDG_RUNTIME_DIR=/run/user/1000", "LC_ALL=C"]
 
 
 def read(path):
@@ -109,7 +109,7 @@ def main():
     opened, polls = None, 0
     while True:
         time.sleep(POLL)
-        if polls % 3 == 0:
+        if polls % 6 == 0:                  # every half minute: Clocks has to open within the last one
             opened = open_clocks(opened)
         polls += 1
         if reason_to_stay_awake():

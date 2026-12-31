@@ -6,6 +6,7 @@
 - Power button (mtk-pmic-keys): short press toggles the screen; holding it shows the power menu; holding it 8 s
   powers off cleanly, in case the desktop cannot show the menu. The device is
   grabbed so the desktop and logind never see the power key; its other key (volume down) is passed on through uinput.
+- Power and volume down together take a screenshot. Volume down is held back for a moment to see if power follows.
 - While the screen is off, the touchscreen and the pen are grabbed, so taps go nowhere. A double tap turns the screen
   on (not while the phone is suspended: the touch controller is off then).
 - Cover (hall sensor): closing it turns the screen off, opening it turns it on (codes in HALL_CLOSE/HALL_OPEN).
@@ -37,6 +38,7 @@ TAP_GAP = 0.4      # longest pause between the two taps
 TAP_SLIP = 60      # furthest a finger may move during a tap
 TAP_APART = 150    # furthest the second tap may land from the first
 MENU_PRESS = 0.6
+CHORD = 0.16        # power and volume down pressed within this time take a screenshot
 FORCE_PRESS = 8.0
 USER = "alarm"
 # Hall sensor key codes (vendor-specific; see HANDOFF). Filled in from /etc/vegas/screen.conf if present.
@@ -233,6 +235,55 @@ def show_power_menu():
         log("no power menu: %s" % e)
 
 
+def take_screenshot():
+    try:
+        subprocess.Popen(["runuser", "-u", USER, "--", "/usr/local/bin/vegas-screenshot", "0"])
+    except OSError as e:
+        log("no screenshot: %s" % e)
+
+
+class Chord:
+    """Power and volume down together: holds volume down back until it is clear which of the two it is."""
+
+    def __init__(self):
+        self.waiting = None              # when volume down was pressed, while it is held back
+        self.eaten = False               # volume down belongs to a screenshot until it is let go
+
+    def volume(self, t, val, power_at):
+        """volume down changed; power_at: when power was pressed, or None. Returns (values to pass on, screenshot?)."""
+        if val == 1:
+            if power_at is not None and t - power_at <= CHORD:
+                self.eaten = True
+                return [], True
+            self.waiting = t
+            return [], False
+        if self.eaten:
+            if val == 0:
+                self.eaten = False
+            return [], False
+        if self.waiting is not None:
+            self.waiting = None
+            return [1, val], False
+        return [val], False
+
+    def power(self, t):
+        """power was pressed: True when volume down was pressed just before."""
+        if self.waiting is not None and t - self.waiting <= CHORD:
+            self.waiting, self.eaten = None, True
+            return True
+        return False
+
+    def due(self):
+        return None if self.waiting is None else self.waiting + CHORD
+
+    def late(self, t):
+        """Power did not follow: pass volume down on after all."""
+        if self.waiting is not None and t >= self.waiting + CHORD:
+            self.waiting = None
+            return [1]
+        return []
+
+
 def main():
     read_conf()
     scr = Screen()
@@ -265,13 +316,25 @@ def main():
     log("ready (power: %s, cover: %s)" % (pwr_path, hall_path if (HALL_CLOSE or HALL_OPEN) else "not configured"))
 
     pressed_at = None
-    menu_shown = False
+    menu_shown = False                   # or a screenshot taken: letting go of power then does nothing more
+    chord = Chord()
+
+    def screenshot():
+        log("screenshot")
+        take_screenshot()
+
     while True:
         timeout = None
         if pressed_at is not None:
             timeout = max(0.0, pressed_at + (FORCE_PRESS if menu_shown else MENU_PRESS) - time.monotonic())
+        if chord.due() is not None:
+            left = max(0.0, chord.due() - time.monotonic())
+            timeout = left if timeout is None else min(timeout, left)
         touch = scr.touch
         r, _, _ = select.select(list(fds) + ([touch] if touch is not None else []), [], [], timeout)
+        if ui and pwr not in r:
+            for v in chord.late(time.monotonic()):
+                ui.key(KEY_VOLUMEDOWN, v)
         if pressed_at is not None:
             held = time.monotonic() - pressed_at
             if held >= FORCE_PRESS:
@@ -312,11 +375,21 @@ def main():
                 if kind == "power":
                     if code == KEY_POWER and val == 1:
                         pressed_at = time.monotonic()
-                        menu_shown = False
+                        menu_shown = scr.on and chord.power(pressed_at)
+                        if menu_shown:
+                            screenshot()
                     elif code == KEY_POWER and val == 0 and pressed_at is not None:
                         pressed_at = None
                         if not menu_shown:
                             scr.set(not scr.on, "power button")
+                    elif code == KEY_VOLUMEDOWN and ui:
+                        values, both = chord.volume(time.monotonic(), val,
+                                                    pressed_at if scr.on and not menu_shown else None)
+                        for v in values:
+                            ui.key(code, v)
+                        if both:
+                            menu_shown = True
+                            screenshot()
                     elif code != KEY_POWER and ui:
                         ui.key(code, val)
                 elif kind == "hall" and val == 1:

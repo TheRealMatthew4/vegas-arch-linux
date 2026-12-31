@@ -108,8 +108,9 @@ def catches(pid, sig):
     return False
 
 
-def signal_waybars(show: bool):
-    sig = signal.SIGUSR2 if show else signal.SIGUSR1
+def signal_waybars(what):
+    """True: show the bars, False: hide them, a number: that signal."""
+    sig = what if type(what) is not bool else signal.SIGUSR2 if what else signal.SIGUSR1
     try:
         out = subprocess.check_output(
             ["pgrep", "-u", str(UID), "-x", "waybar"],
@@ -127,6 +128,37 @@ def signal_waybars(show: bool):
         pass
     except Exception:
         pass
+
+
+class BarNews:
+    """Tells the top bar when signal, performance mode or battery have changed, so that its small scripts
+    run only then and not on a timer."""
+
+    BATTERY = "/sys/class/power_supply/battery/"
+    FILES = {10: ("/run/vegas-cell/state",), 11: ("/etc/vegas-gpu-turbo", "/run/vegas-cpu-boost"),
+             12: (BATTERY + "capacity", BATTERY + "status", "/run/vegas-charge-hold")}
+
+    def __init__(self):
+        self.known, self.at = {}, {10: 0.0, 11: 0.0, 12: 0.0}
+
+    @staticmethod
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read(4096)
+        except OSError:
+            return None
+
+    def look(self, now):
+        for number, files in self.FILES.items():
+            if now < self.at[number]:
+                continue
+            self.at[number] = now + (15 if number == 12 else 2)
+            new = [self.read(p) for p in files]
+            if new != self.known.get(number):
+                if number in self.known:
+                    signal_waybars(signal.SIGRTMIN + number)
+                self.known[number] = new
 
 
 class WaylandWatcher:
@@ -586,6 +618,7 @@ def main():
     touch = TouchWatcher()
     swaync = SwayncWatcher()
     qs = QuickSettingsDrag()
+    news = BarNews()
 
     if os.path.exists(CTL_SOCK_PATH):
         try:
@@ -642,6 +675,8 @@ def main():
                 continue
 
             now = time.monotonic()
+            if not touch.slots:                 # never while a finger is moving
+                news.look(now)
 
             if wl.fileno() in readable:
                 try:

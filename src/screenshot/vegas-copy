@@ -1,0 +1,100 @@
+#!/usr/bin/python3
+"""vegas-copy PICTURE.png: put a picture on the clipboard and keep it there until something else is copied.
+
+Speaks the data-control protocol directly, because a window without the keyboard focus (the screenshot panel) may not
+set the clipboard the usual way, and a normal program's clipboard is gone when it closes.
+"""
+import array
+import os
+import socket
+import struct
+import sys
+import threading
+
+MANAGERS = (b"ext_data_control_manager_v1", b"zwlr_data_control_manager_v1")
+TYPE = b"image/png"
+
+
+def text(b):
+    b += b"\0"
+    return struct.pack("=I", len(b)) + b + b"\0" * (-len(b) % 4)
+
+
+def string(data, at):
+    n = struct.unpack_from("=I", data, at)[0]
+    return data[at + 4:at + 3 + n], at + 4 + (n + 3 & ~3)
+
+
+class Wayland:
+    def __init__(self):
+        name = os.environ.get("WAYLAND_DISPLAY", "wayland-0")
+        self.sock = socket.socket(socket.AF_UNIX)
+        self.sock.connect(name if name.startswith("/") else os.path.join(os.environ["XDG_RUNTIME_DIR"], name))
+        self.data, self.fds = b"", []
+
+    def send(self, obj, op, args=b""):
+        self.sock.sendall(struct.pack("=II", obj, 8 + len(args) << 16 | op) + args)
+
+    def event(self):
+        while len(self.data) < 8 or len(self.data) < struct.unpack_from("=I", self.data, 4)[0] >> 16:
+            more, extra, _f, _a = self.sock.recvmsg(65536, socket.CMSG_SPACE(28 * 4))
+            if not more:
+                sys.exit(0)                     # the desktop has ended
+            self.data += more
+            for level, kind, raw in extra:
+                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    got = array.array("i")
+                    got.frombytes(raw[:len(raw) // 4 * 4])
+                    self.fds += got
+        obj, head = struct.unpack_from("=II", self.data)
+        size = head >> 16
+        body, self.data = self.data[8:size], self.data[size:]
+        if (obj, head & 0xffff) == (1, 0):
+            sys.exit("vegas-copy: the desktop refused: " + string(body, 8)[0].decode("utf-8", "replace"))
+        return obj, head & 0xffff, body
+
+
+def give(fd, picture):
+    try:
+        with open(fd, "wb") as f:
+            f.write(picture)
+    except OSError:
+        pass                                    # the other program stopped reading
+
+
+def main():
+    with open(sys.argv[1], "rb") as f:
+        picture = f.read()
+    w = Wayland()
+    registry, sync, seat, manager, source, device = 2, 3, 4, 5, 6, 7
+    w.send(1, 1, struct.pack("=I", registry))
+    w.send(1, 0, struct.pack("=I", sync))
+    found = {}
+    while True:
+        obj, op, body = w.event()
+        if obj == registry and op == 0:
+            name = string(body, 4)[0]
+            found.setdefault(name, struct.unpack_from("=I", body)[0])
+        elif obj == sync:
+            break
+    kind = next((m for m in MANAGERS if m in found), None)
+    if not kind or b"wl_seat" not in found:
+        sys.exit("vegas-copy: this desktop has no clipboard control")
+    for name, new in ((b"wl_seat", seat), (kind, manager)):
+        w.send(registry, 0, struct.pack("=I", found[name]) + text(name) + struct.pack("=II", 1, new))
+    w.send(manager, 0, struct.pack("=I", source))
+    w.send(source, 0, text(TYPE))
+    w.send(manager, 1, struct.pack("=II", device, seat))
+    w.send(device, 0, struct.pack("=I", source))
+    while True:
+        obj, op, body = w.event()
+        if obj == source and op == 0 and w.fds:
+            threading.Thread(target=give, args=(w.fds.pop(0), picture), daemon=True).start()
+        elif (obj, op) in ((source, 1), (device, 2)):       # something else was copied, or the desktop let us go
+            return
+
+
+if __name__ == "__main__":
+    if len(sys.argv) != 2:
+        sys.exit("usage: vegas-copy PICTURE.png")
+    main()

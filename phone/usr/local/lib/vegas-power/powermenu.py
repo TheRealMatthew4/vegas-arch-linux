@@ -108,11 +108,26 @@ def phone_icon(cr):
     cr.stroke()
 
 
+def screenshot_icon(cr):
+    """The four corners of a picture, and a lens."""
+    cr.set_source_rgb(1.0, 0.8, 0.36)
+    cr.set_line_width(3.8)
+    cr.set_line_join(cairo.LineJoin.ROUND)
+    cr.set_line_cap(cairo.LineCap.ROUND)
+    for x, y, dx, dy in ((8, 8, 1, 1), (40, 8, -1, 1), (40, 40, -1, -1), (8, 40, 1, -1)):
+        cr.move_to(x + 9 * dx, y)
+        cr.line_to(x, y)
+        cr.line_to(x, y + 9 * dy)
+        cr.stroke()
+    cr.arc(24, 24, 6.5, 0, 2 * math.pi)
+    cr.fill()
+
+
 MODE_FILE = Path.home() / ".vegas-ui-mode"    # written by vegas-ui-mode
 
 
 def mode_choice():
-    """The bottom-right button offers the mode you are not in."""
+    """The bottom-left button offers the mode you are not in."""
     try:
         desktop = MODE_FILE.read_text().strip() == "desktop"
     except OSError:
@@ -127,6 +142,9 @@ CHOICES = (
     ("Power off", power_icon, ["sudo", "-n", "systemctl", "poweroff"]),
     ("Restart", restart_icon, ["sudo", "-n", "systemctl", "reboot"]),
 )
+
+
+SCREENSHOT = ("Screenshot", screenshot_icon, ["/usr/local/bin/vegas-screenshot"])      # bottom right
 
 
 def session_env():
@@ -163,7 +181,7 @@ class PowerMenu(Gtk.Overlay):
         self.grid = Gtk.Grid(row_spacing=22, column_spacing=38)
         self.tiles = []
         self.choices = {}
-        for n, choice in enumerate((*CHOICES, mode_choice())):
+        for n, choice in enumerate((*CHOICES, mode_choice(), SCREENSHOT)):
             box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
             area = Gtk.DrawingArea(content_width=48, content_height=48,
                                    halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
@@ -295,7 +313,7 @@ class PowerMenu(Gtk.Overlay):
         except OSError as e:
             self.say(f"{name} did not start: {e.strerror}")
             return
-        if name in ("Desktop", "Phone"):
+        if name in ("Desktop", "Phone", "Screenshot"):
             self.dismiss()
             return
 

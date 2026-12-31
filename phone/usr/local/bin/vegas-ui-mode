@@ -49,3 +49,6 @@ else
   (sleep 0.6 && nohup /usr/local/bin/vegas-bard </dev/null >/tmp/vegas-bard.log 2>&1 &) &
 fi
 systemctl --user restart vegas-osd.service 2>/dev/null || true
+# the refresh rate chosen in Settings (the screen always starts at 120 Hz)
+rate=$(cat "$HOME/.vegas-refresh" 2>/dev/null)
+case "$rate" in 60|90) (sleep 3; wlr-randr | grep -q "$rate\.0* Hz.*current" || /usr/local/bin/vegas-refresh "$rate") </dev/null >/dev/null 2>&1 & ;; esac

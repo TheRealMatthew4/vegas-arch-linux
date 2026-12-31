@@ -104,9 +104,13 @@ def next_sample():
         if stype != 1:
             return None
         return struct.unpack("<3i", ev[12:24])
-    time.sleep(0.06)
+    # Every value read wakes the chip and the processor: look three times a second, and closely only once it turns.
+    time.sleep(0.06 if pending else 0.3)
     try:
-        return (read_axis("x"), read_axis("y"), read_axis("z"))
+        y = read_axis("y")
+        if current == "normal" and y > 7500:       # upright: no other direction can win
+            return (0, y, 0)
+        return (read_axis("x"), y, read_axis("z"))
     except (OSError, ValueError):
         return None
 
@@ -116,15 +120,19 @@ pending_cnt = 0
 
 try:
     while running:
+        if os.path.exists(LOCK_FILE) or not screen_on():
+            pending = None
+            pending_cnt = 0
+            if kind == "iio":                      # nothing to decide: leave the sensor asleep
+                time.sleep(1)
+            else:
+                next_sample()
+            continue
+
         smp = next_sample()
         if smp is None:
             continue
         x, y, z = smp
-
-        if os.path.exists(LOCK_FILE) or not screen_on():
-            pending = None
-            pending_cnt = 0
-            continue
 
         # Ignore nearly-flat orientations so phone stays stable on a table
         if abs(z) > 8400:
