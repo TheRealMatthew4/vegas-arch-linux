@@ -1,5 +1,7 @@
 [Unit]
 Description=Show the lens button while a program uses the camera
+# an SSH login as root has no screen to draw on
+ConditionUser=!root
 
 [Path]
 PathExists=/run/phone-camera.in-use

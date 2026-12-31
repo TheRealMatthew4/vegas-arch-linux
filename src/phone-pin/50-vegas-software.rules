@@ -1,0 +1,15 @@
+// Installing, removing or changing where software comes from asks on the PIN pad (then not again for a few minutes).
+// Looking for updates and installing updates from the sources already set up does not ask.
+polkit.addRule(function(action, subject) {
+  var id = action.id;
+  if ((id.indexOf("org.freedesktop.packagekit.") != 0 && id.indexOf("org.freedesktop.Flatpak.") != 0) ||
+      !subject.isInGroup("wheel"))
+    return;
+  var free = ["org.freedesktop.packagekit.system-sources-refresh", "org.freedesktop.packagekit.system-update",
+              "org.freedesktop.packagekit.trigger-offline-update", "org.freedesktop.packagekit.clear-offline-update",
+              "org.freedesktop.packagekit.cancel-foreign", "org.freedesktop.packagekit.package-eula-accept",
+              "org.freedesktop.Flatpak.app-update", "org.freedesktop.Flatpak.runtime-update",
+              "org.freedesktop.Flatpak.appstream-update", "org.freedesktop.Flatpak.metadata-update",
+              "org.freedesktop.Flatpak.update-remote"];
+  return free.indexOf(id) >= 0 ? polkit.Result.YES : polkit.Result.AUTH_SELF_KEEP;
+});

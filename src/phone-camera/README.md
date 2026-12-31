@@ -9,7 +9,8 @@ listed, and the sensor is powered only while a program is watching.
   button while the camera is in use. Tap for the next lens (Front, Main, Wide), drag to move it. Needs GTK 4,
   gtk4-layer-shell and PyGObject.
 - `v4l2loopback-idle-camera.patch`: needed. Without it v4l2loopback 0.15.4 lists the camera while it is idle but will
-  not describe its picture format, and Chromium and Firefox fail to open it.
+  not describe its picture format, and Chromium and Firefox fail to open it. It also makes a program start with a new
+  picture instead of the last one from the previous use.
 
 The camera drivers, `vegas-cam-up` and the capture program are in
 [`mt6835-linux-7.4`](https://github.com/TheRealMatthew4/mt6835-linux-7.4), under `vegas/camera`.

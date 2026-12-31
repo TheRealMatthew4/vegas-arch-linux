@@ -1,0 +1,10 @@
+[Trigger]
+Operation = Install
+Operation = Upgrade
+Type = Package
+Target = pam
+
+[Action]
+Description = Keeping programs from guessing the PIN through unix_chkpwd...
+When = PostTransaction
+Exec = /usr/bin/chmod 0755 /usr/bin/unix_chkpwd

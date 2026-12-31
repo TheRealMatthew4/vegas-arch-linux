@@ -38,7 +38,7 @@ TICKS = os.sysconf("SC_CLK_TCK")
 # never closed, and an app's parents are followed only up to these (names as in /proc/PID/comm, 15 letters)
 KEEP = {"systemd", "(sd-pam)", "vegas-wayland-session", "labwc", "Xwayland", "Xwayland.real", "tuxosk", "agent",
         "swaync", "swaync-client", "waybar", "swaybg", "wob", "vegas-drawer", "vegas-drawer-start",
-        "vegas-switcher", "vegas-switcher-start", "vegas-lock", "vegas-ui-mode", "vegas-bard", "vegas-longpress",
+        "vegas-switcher", "vegas-switcher-start", "vegas-lock", "vegas-ui-mode", "vegas-bard", "vegas-osd", "vegas-longpress",
         "vegas-dialer", "pipewire", "pipewire-pulse", "wireplumber", "dbus-broker", "dbus-broker-launch",
         "dbus-daemon", "feedbackd", "callaudiod", "wayvnc", "xdg-desktop-portal", "xdg-desktop-portal-gtk",
         "xdg-desktop-portal-wlr", "xdg-document-portal", "xdg-permission-store", "flatpak-session-helper",

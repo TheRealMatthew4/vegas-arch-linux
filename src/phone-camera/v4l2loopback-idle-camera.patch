@@ -13,3 +13,16 @@
  			return -EINVAL;
  		break;
  	case V4L2_BUF_TYPE_VIDEO_OUTPUT:
+@@ -2088,6 +2091,12 @@
+ 		if (has_output_token(dev->stream_tokens) && !dev->keep_format)
+ 			return -EIO;
+ 		if (dev->stream_tokens & token) {
++			/* start with the next frame: what is stored may be
++			 * from long ago, when another program was reading */
++			spin_lock_bh(&dev->lock);
++			opener->read_position = dev->write_position;
++			opener->reread_count = dev->reread_count;
++			spin_unlock_bh(&dev->lock);
+ 			acquire_token(dev, opener, stream, token);
+ 			client_usage_queue_event(dev->vdev);
+ 		}

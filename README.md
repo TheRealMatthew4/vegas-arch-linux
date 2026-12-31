@@ -16,6 +16,14 @@ Plug a USB drive into the USB-C port and it shows up in Files, with an eject but
 
 With a USB-C hub that has a power delivery input, the phone charges while a drive and a keyboard are in use (tried with one hub, normal charging speed). Once, after swapping a drive for the charger, the phone did not charge; the likely cause is fixed in the kernel from 2026-12-29, and [`src/port-check`](src/port-check) restarts the port if it still happens. If you use `src/fast-charge`, take the version from 2026-12-29 or later: the older one made drives disconnect every few seconds.
 
+## Settings
+
+An app in the style of Android's, with search: [`src/settings`](src/settings).
+
+## PIN
+
+One PIN for the lock screen and `sudo`, and a PIN pad with a fingerprint button when a program wants to change the system: [`src/phone-pin`](src/phone-pin). The lock screen needs it.
+
 ## Fingerprint reader
 
 The sensor in the power button unlocks the lock screen, with the PIN as backup: [`src/fingerprint`](src/fingerprint). You supply FPC's program from the phone's own Android. Tried on one phone: it knew the right finger and refused others in a small test.

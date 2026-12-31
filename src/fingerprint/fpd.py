@@ -10,8 +10,6 @@ Templates stay in /var/lib/vegas-fingerprint (root only). Pictures are never wri
 Like Android: the PIN is needed to add or remove a finger, after a restart, and after MAX_FAILS wrong touches.
 """
 import grp
-import hashlib
-import hmac
 import json
 import os
 import pwd
@@ -25,14 +23,13 @@ import fpcore
 SOCK = "/run/vegas-fingerprint.sock"
 STORE = "/var/lib/vegas-fingerprint"
 USER = pwd.getpwnam("alarm")
-PIN_FILE = USER.pw_dir + "/.config/vegas-lock.json"          # written by vegas-lock
+PIN_SOCK = "/run/phone-pin.sock"
 LOCKED = f"/run/user/{USER.pw_uid}/vegas-locked"
 MIN_SCORE = 220          # FPC's own limit is about 190. In tests wrong prints reached 162, the right one 192-365
 LEARN_SCORE = 300        # keep what FPC learned from a touch only if the match was this good
 MAX_PARTS = 3            # templates per finger ("Teach more")
 MAX_FAILS = 5
 MAX_FINGERS = 5
-FREE_TRIES, WAIT_SECONDS = 5, 30                             # same as vegas-lock
 
 HINTS = {1: "Lift and touch again", 2: "Press a little more firmly", 1002: "Cover the whole button",
          1005: "Hold still a moment longer"}
@@ -82,55 +79,34 @@ class Client:
 
 
 class Pin:
-    """The lock screen's PIN file, including its count of wrong guesses."""
+    """The phone's PIN, checked by the phone-pin service, which also counts the wrong tries."""
 
     @staticmethod
-    def load():
-        try:
-            fd = os.open(PIN_FILE, os.O_RDONLY | os.O_NOFOLLOW)
-            with open(fd) as f:
-                d = json.load(f)
-            return d if "hash" in d else {}
-        except (OSError, ValueError, TypeError):
-            return {}
-
-    @staticmethod
-    def save(d):
-        tmp = PIN_FILE + ".fp"
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as f:
-            json.dump(d, f)
-            os.fchown(f.fileno(), USER.pw_uid, USER.pw_gid)
-        os.replace(tmp, PIN_FILE)
+    def ask(**msg):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect(PIN_SOCK)
+            s.sendall(json.dumps(msg).encode() + b"\n")
+            return json.loads(s.makefile().readline())
 
     @classmethod
-    def right(cls, d, pin):
-        h = hashlib.scrypt(str(pin).encode(), salt=bytes.fromhex(d["salt"]), n=2**14, r=8, p=1).hex()
-        return hmac.compare_digest(h, d["hash"])
+    def load(cls):
+        """True if the lock screen asks for the PIN."""
+        try:
+            return bool(cls.ask(cmd="state")["asks"])
+        except (OSError, ValueError, KeyError):
+            return True
 
     @classmethod
     def check(cls, pin):
         """Returns "" if the PIN is right, else what to tell the user."""
-        d = cls.load()
-        if not d:
+        if not cls.load():
             return "Set a PIN first"
-        if d.get("until", 0) > time.time():
-            return f"Try again in {int(d['until'] - time.time()) + 1} s"
-        if cls.right(d, pin):
-            if d.get("fails"):
-                d.update(fails=0, until=0)
-                cls.save(d)
-            return ""
-        d["fails"] = d.get("fails", 0) + 1
-        text = "Wrong PIN"
-        if d["fails"] >= FREE_TRIES:
-            d["until"] = time.time() + WAIT_SECONDS
-            text = f"Wrong PIN. Try again in {WAIT_SECONDS} s"
-        cls.save(d)
-        return text
+        try:
+            got = cls.ask(cmd="check", pin=str(pin))
+            return "" if got.get("ok") is True else got.get("message") or "Wrong PIN"
+        except (OSError, ValueError):
+            return "The PIN cannot be checked right now"
 
 
 class Store:
@@ -382,8 +358,7 @@ class Service:
             elif cmd == "verify":
                 self.verify(client, bool(msg.get("test")))
             elif cmd == "pinok":
-                d = Pin.load()
-                if d and Pin.right(d, msg.get("pin", "")):
+                if not Pin.check(msg.get("pin", "")):
                     self.pin_first, self.fails = False, 0
                 client.send(**self.status())
             elif cmd == "rename":

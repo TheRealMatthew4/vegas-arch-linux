@@ -48,3 +48,4 @@ else
   systemctl --user start swaync.service 2>/dev/null || GSK_RENDERER=cairo nohup swaync </dev/null >/tmp/swaync.log 2>&1 &
   (sleep 0.6 && nohup /usr/local/bin/vegas-bard </dev/null >/tmp/vegas-bard.log 2>&1 &) &
 fi
+systemctl --user restart vegas-osd.service 2>/dev/null || true

@@ -1,0 +1,19 @@
+[Unit]
+Description=PIN pad with fingerprint button for sudo and installing software
+After=phone-pin.service phone-fingerprint.service
+
+[Service]
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/phone-approve serve
+Restart=always
+RestartSec=2
+RuntimeDirectory=phone-approve
+RuntimeDirectoryMode=0700
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+BindReadOnlyPaths=/run/user/1000
+
+[Install]
+WantedBy=multi-user.target

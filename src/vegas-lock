@@ -4,14 +4,12 @@
   vegas-lock            resident service: locks at start and whenever the screen turns off
   vegas-lock --lock     lock now
   vegas-lock --unlock   unlock without the PIN (for recovery over SSH)
-  vegas-lock --setup    set, change or remove the PIN
+  vegas-lock --setup    change the PIN, or stop asking for it here
 
 The service needs LD_PRELOAD=libgtk4-layer-shell.so (see vegas-lock.service).
 """
 import functools
 import glob
-import hashlib
-import hmac
 import json
 import os
 import signal
@@ -32,13 +30,12 @@ gi.require_version("GdkPixbuf", "2.0")
 from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, Gtk, Gtk4SessionLock
 
 HOME = Path.home()
-PIN_FILE = HOME / ".config/vegas-lock.json"
+PIN_SOCK = "/run/phone-pin.sock"
 RUNTIME = Path(os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"))
 LOCKED_FLAG = RUNTIME / "vegas-locked"    # read by vegas-bard; survives a crash
 STARTED_FLAG = RUNTIME / "vegas-lock.started"
 SCREEN_STATE = "/run/vegas-screen/state"
 MIN_PIN, MAX_PIN = 4, 12
-FREE_TRIES, WAIT_SECONDS = 5, 30
 IDLE_SECONDS = 30                         # screen off again if the lock screen is left alone
 PANEL = (1080, 2388)                      # native pixels
 DIM = 0.55
@@ -58,51 +55,30 @@ window.lock { background: #0b1020; color: #f2f5fb; }
 """
 
 
-def load_pin():
+def pin_service(**msg):
+    """The phone-pin service checks the PIN (the one sudo asks for) and counts wrong tries, out of reach of programs."""
     try:
-        return json.loads(PIN_FILE.read_text())
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(5)
+            s.connect(PIN_SOCK)
+            s.sendall(json.dumps(msg).encode() + b"\n")
+            got = json.loads(s.makefile().readline())
+            return got if isinstance(got, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def save_pin_data(data):
-    PIN_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = PIN_FILE.with_suffix(".tmp")
-    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        json.dump(data, f)
-    os.replace(tmp, PIN_FILE)
-
-
-def digest(pin, salt):
-    return hashlib.scrypt(pin.encode(), salt=bytes.fromhex(salt), n=2**14, r=8, p=1).hex()
-
-
 def has_pin():
-    return "hash" in load_pin()
+    return pin_service(cmd="state").get("asks", True) is not False      # no answer: stay locked
 
 
-def set_pin(pin):
-    salt = os.urandom(16).hex()
-    save_pin_data({"salt": salt, "hash": digest(pin, salt), "fails": 0, "until": 0})
+def result(got):
+    return got.get("ok") is True, got.get("message", "The PIN cannot be checked right now")
 
 
 def check_pin(pin):
-    """Returns (ok, message). Wrong guesses are counted on disk, so a restart keeps the delay."""
-    data = load_pin()
-    wait = int(data.get("until", 0) - time.time()) + 1
-    if data.get("until", 0) > time.time():
-        return False, f"Try again in {wait} s"
-    if hmac.compare_digest(digest(pin, data["salt"]), data["hash"]):
-        data.update(fails=0, until=0)
-        save_pin_data(data)
-        return True, ""
-    data["fails"] = data.get("fails", 0) + 1
-    message = "Wrong PIN"
-    if data["fails"] >= FREE_TRIES:
-        data["until"] = time.time() + WAIT_SECONDS
-        message = f"Wrong PIN. Try again in {WAIT_SECONDS} s"
-    save_pin_data(data)
-    return False, message
+    """Returns (ok, message)."""
+    return result(pin_service(cmd="check", pin=pin))
 
 
 def label(text="", css=None):
@@ -360,6 +336,16 @@ class LockScreen:
                 self.window.get_child().add_overlay(self.call)
             except Exception as e:
                 print(f"vegas-lock: no call screen: {e}", flush=True)
+        self.alert = None
+        if service.calls is not None:
+            try:
+                import alertview
+                alertview.load_css()
+                self.alert = alertview.AlertView(lambda i: (service.touch(), service.calls.send(cmd="alert_ok", id=i)))
+                self.window.get_child().add_overlay(self.alert)
+                self.alert.update(service.calls.state.get("alert"))
+            except Exception as e:
+                print(f"vegas-lock: no emergency alerts: {e}", flush=True)
         self.power = power_menu(service.touch)
         if self.power is not None:
             self.window.get_child().add_overlay(self.power)
@@ -419,7 +405,7 @@ class Service:
         self.last_touch = time.monotonic()
         self.screen_on = self.read_screen()
         load_css()
-        self.calls, self.lockcall = None, call_screen()
+        self.calls, self.lockcall, self.alerted = None, call_screen(), None
         if self.lockcall is not None:
             try:
                 self.calls = self.lockcall.Feed(self.call_changed)
@@ -451,7 +437,13 @@ class Service:
     def call_changed(self):
         if self.calls is not None and self.calls.state.get("call") == "ringing":
             self.touch()
+        alert = self.calls.state.get("alert") if self.calls is not None else None
+        if alert and alert["id"] != self.alerted:
+            self.touch()                                         # light for the usual time, from now
+        self.alerted = alert["id"] if alert else None
         for s in self.screens:
+            if s.alert is not None:
+                s.alert.update(alert)
             if s.call is not None:
                 s.call.update()
 
@@ -547,7 +539,7 @@ def setup():
 
     def activate(_app):
         load_css()
-        state = {"step": "current" if has_pin() else "new", "first": None}
+        state = {"step": "current", "old": None, "first": None}
         prompts = {"current": "Current PIN", "new": f"New PIN ({MIN_PIN} to {MAX_PIN} digits)",
                    "again": "Enter it again", "choose": "Current PIN accepted.\nEnter a new PIN"}
 
@@ -557,8 +549,8 @@ def setup():
                 ok, message = check_pin(pin)
                 if not ok:
                     return pad.reset(message)
-                state["step"] = "new"
-                remove.set_visible(True)
+                state.update(step="new", old=pin)
+                remove.set_visible(has_pin())
                 return pad.reset(prompts["choose"])
             if step == "new":
                 if len(pin) < MIN_PIN:
@@ -569,8 +561,8 @@ def setup():
             if pin != state["first"]:
                 state["step"] = "new"
                 return pad.reset("PINs did not match.\nEnter a new PIN")
-            set_pin(pin)
-            done("PIN saved")
+            ok, message = result(pin_service(cmd="change", pin=state["old"], new=pin))
+            done("PIN saved" if ok else message)
 
         def done(message):
             pad.reset(message)
@@ -578,10 +570,11 @@ def setup():
             GLib.timeout_add(1200, app.quit)
 
         pad = PinPad(prompts[state["step"]], submit, on_cancel=app.quit)
-        remove = Gtk.Button(label="Remove PIN", visible=False, focusable=False)
+        remove = Gtk.Button(label="Do not ask on the lock screen", visible=False, focusable=False)
         remove.add_css_class("textkey")
-        remove.connect("clicked", lambda b: (PIN_FILE.unlink(missing_ok=True), b.set_visible(False),
-                                             done("PIN removed")))
+        remove.connect("clicked", lambda b: (b.set_visible(False), done(
+            "The lock screen no longer asks" if result(pin_service(cmd="stop-asking", pin=state["old"]))[0]
+            else "That did not work")))
         pad.append(remove)
         scroller = Gtk.ScrolledWindow(child=pad, hexpand=True, vexpand=True)
         win = framed(scroller)

@@ -4,13 +4,13 @@ import os as _os, sys as _sys
 if _os.environ.get("VEGAS_GPU") != "vegas-settings" and _os.path.exists("/usr/local/bin/vegas-gpu"):
     _os.execv("/usr/local/bin/vegas-gpu", ["vegas-gpu", "vegas-settings", "/usr/bin/python3", __file__, *_sys.argv[1:]])
 
-import json, os, shutil, socket, subprocess, threading, time
+import json, os, re, shutil, socket, subprocess, threading, time
 os.environ.setdefault("GSK_RENDERER", "cairo")
 
 import gi
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
-from gi.repository import Adw, Gio, GLib, Gtk
+from gi.repository import Adw, Gdk, Gio, GLib, GObject, Gtk, Pango
 
 BL_PATH = "/sys/class/backlight/aw99703-bl"
 ROT_LOCK = "/tmp/vegas-rotate-lock"
@@ -47,21 +47,382 @@ def run_bg(fn, cb=None):
 
 NET_MODES = ["auto", "5g", "4g"]
 
+def nm_fields(line):
+    """One line of nmcli -t: fields split at colons, where a colon inside a name is written as \\:"""
+    return [re.sub(r"\\(.)", r"\1", f) for f in re.split(r"(?<!\\):", line)]
+
+
+BT_ICONS = {"audio-headset": "headphones", "audio-headphones": "headphones", "audio-card": "speaker", "phone": "smartphone",
+            "computer": "computer", "input-keyboard": "keyboard", "input-mouse": "mouse", "input-gaming": "videogame_asset",
+            "input-tablet": "mouse", "printer": "print"}
+
+
+ICON_DIR = os.environ.get("VEGAS_SETTINGS_ICONS", "/usr/local/share/vegas-settings/icons")
+
+CSS = """
+@define-color vs_card #1a202c;
+@define-color vs_accent #a8c8ff;
+@define-color vs_on_accent #0a305f;
+.vs { --window-bg-color: #0d1119; --window-fg-color: #eef2f8; --view-bg-color: #0d1119; --headerbar-bg-color: #0d1119;
+  --headerbar-backdrop-color: #0d1119; --dialog-bg-color: #131926; --dialog-fg-color: #eef2f8; --popover-bg-color: #1a2130;
+  --accent-bg-color: #a8c8ff; --accent-fg-color: #0a305f; --accent-color: #a8c8ff; }
+.vs headerbar { min-height: 56px; }
+.vs headerbar button, .vs headerbar button:checked { min-width: 44px; min-height: 44px; border-radius: 99px; padding: 0; margin: 6px 8px;
+  background-color: #1f2632; }
+.vs headerbar button:active { background-color: alpha(#ffffff, 0.12); }
+.vs .small-title { font-size: 19px; font-weight: 500; }
+.vs .big-title { font-size: 34px; font-weight: 400; margin: 52px 12px 26px 12px; }
+.vs .home .big-title { margin-top: 24px; margin-bottom: 18px; }
+.vs .dim { color: #aeb7c7; }
+.vs button.search-pill { min-height: 54px; border-radius: 27px; padding: 0 20px; background-color: @vs_card; font-weight: 400;
+  font-size: 17px; color: #aeb7c7; }
+.vs button.search-pill:active { background-color: #263043; }
+.vs entry.search-field { min-height: 48px; border-radius: 24px; background-color: @vs_card; font-size: 17px; padding: 0 14px;
+  outline: none; }
+
+/* every row its own card, the outer corners round */
+.vs list.boxed-list, .vs dialog list.boxed-list { background: none; border: none; box-shadow: none; border-radius: 0; }
+.vs list.boxed-list > row { background-color: @vs_card; border: none; border-radius: 5px; margin-bottom: 2px; min-height: 68px;
+  outline-offset: -3px; }
+.vs list.boxed-list > row:first-child { border-top-left-radius: 24px; border-top-right-radius: 24px; }
+.vs list.boxed-list > row:last-child { border-bottom-left-radius: 24px; border-bottom-right-radius: 24px; margin-bottom: 0; }
+.vs list.boxed-list > row.activatable:active { background-color: #283246; }
+.vs row .title { font-size: 17px; font-weight: 500; }
+.vs row button.image-button { color: #c4ccda; }
+.vs row .subtitle { font-size: 14px; font-weight: 400; color: #aeb7c7; opacity: 1; }
+.vs row > box.header { padding: 6px 8px; border-spacing: 14px; }
+.vs preferencesgroup .heading { font-size: 14px; font-weight: 500; color: @vs_accent; }
+.vs preferencesgroup .description { font-size: 14px; }
+.vs headerbar button image { -gtk-icon-size: 24px; }
+.vs row button.image-button image { -gtk-icon-size: 22px; }
+
+.vs switch { border-radius: 18px; padding: 3px; border: 2px solid #8b95a7; background-color: transparent; outline: none; }
+.vs switch > slider { min-width: 24px; min-height: 24px; margin: 0; border-radius: 12px; background-color: #8b95a7;
+  background-image: url("file://@ICONS@/thumb-off.svg"); background-size: 16px 16px; background-position: center;
+  background-repeat: no-repeat; }
+.vs switch:checked { background-color: @vs_accent; border-color: @vs_accent; }
+.vs switch:checked > slider { background-color: @vs_on_accent; background-image: url("file://@ICONS@/thumb-on.svg"); }
+
+.vs scale.wide { padding: 0; min-height: 48px; }
+.vs scale.wide > trough { min-height: 18px; border-radius: 9px; background-color: #364056; }
+.vs scale.wide > trough > highlight { min-height: 18px; border-radius: 9px; background-color: @vs_accent; }
+.vs scale.wide > trough > slider { min-width: 5px; min-height: 44px; margin: -13px -8px; border-radius: 9px; padding: 0;
+  border: solid @vs_card; border-width: 0 6px; background-color: @vs_accent; background-clip: padding-box; outline: none; }
+
+.vs row button { min-height: 40px; border-radius: 20px; padding: 0 16px; font-weight: 500; }
+.vs row button:not(.flat):not(.image-button) { background-color: #364056; }
+.vs row button:not(.flat):not(.image-button):active { background-color: #47546f; }
+.vs row button.image-button { min-width: 44px; min-height: 44px; border-radius: 22px; padding: 0; }
+.vs row button.image-button:checked { background: none; color: #ff8a7a; }
+.vs radio { min-width: 18px; min-height: 18px; border: 2px solid #8b95a7; background: none; }
+.vs radio:checked { border-color: @vs_accent; }
+.vs radio:checked { background-color: @vs_accent; color: @vs_on_accent; }
+.vs .round { min-width: 44px; min-height: 44px; border-radius: 22px; }
+.vs .blue { background-color: #0b6cff; color: #ffffff; }
+.vs .green { background-color: #12a06a; color: #ffffff; }
+.vs .pink { background-color: #00bfa5; color: #ffffff; }
+.vs .orange { background-color: #ff7a00; color: #ffffff; }
+.vs .lime { background-color: #3fae10; color: #ffffff; }
+.vs .violet { background-color: #7a4dff; color: #ffffff; }
+.vs .red { background-color: #ff3b1f; color: #ffffff; }
+.vs .grey { background-color: #5b6b86; color: #ffffff; }
+.vs .teal { background-color: #ff0f5b; color: #ffffff; }
+
+.vs .hero { padding: 0 12px; }
+.vs .hero .number { font-size: 38px; }
+.vs .hero .unit { font-size: 16px; margin-bottom: 8px; }
+.vs .hero progress, .vs .hero trough { min-height: 54px; border-radius: 16px; }
+.vs .hero trough { background-color: @vs_card; }
+.vs .hero progress { background-color: @vs_accent; }
+.vs .hero.low progress { background-color: #ff6a55; }
+.vs .hero.good progress { background-color: #2fc850; }
+.vs .about { background-color: @vs_card; border-radius: 28px; padding: 22px; }
+.vs .phone-name { font-size: 24px; }
+"""
+
+
+def icon(name, *classes, size=24):
+    img = Gtk.Image(icon_name=f"md-{name}-symbolic", pixel_size=size, valign=Gtk.Align.CENTER)
+    for c in classes:
+        img.add_css_class(c)
+    return img
+
+
+def lead(row, name):
+    """Puts an icon in front of a row; returns the row."""
+    row.add_prefix(icon(name, "dim"))
+    return row
+
+
+def link(title, subtitle, name, fn):
+    """A row that opens something."""
+    row = Adw.ActionRow(title=title, subtitle=subtitle, activatable=True)
+    row.connect("activated", lambda *_: fn())
+    return lead(row, name) if name else row
+
+
+class SettingsPage(Adw.NavigationPage):
+    """A page with a large title that scrolls away; a small one then shows in the bar."""
+
+    def __init__(self, title, tag, home=False):
+        super().__init__(title=title, tag=tag)
+        view = Adw.ToolbarView(css_classes=["home"] if home else [])
+        self.set_child(view)
+        self.bar = Adw.HeaderBar(show_back_button=False)
+        if "XFCE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():   # the phone's own bar closes apps
+            self.bar.set_show_start_title_buttons(False)
+            self.bar.set_show_end_title_buttons(False)
+        if not home:
+            back = Gtk.Button(icon_name="md-arrow_back-symbolic", tooltip_text="Back", action_name="navigation.pop")
+            self.bar.pack_start(back)
+        self.small = Gtk.Label(label=title, opacity=0, css_classes=["small-title"])
+        self.bar.set_title_widget(self.small)
+        view.add_top_bar(self.bar)
+        self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=20, margin_start=14, margin_end=14, margin_bottom=36)
+        self.big = Gtk.Label(label=title, xalign=0, wrap=True, css_classes=["big-title"])
+        self.box.append(self.big)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER,
+                                    child=Adw.Clamp(maximum_size=640, child=self.box))
+        scroll.get_vadjustment().connect("value-changed", lambda a: self.small.set_opacity(
+            max(0.0, min(1.0, (a.get_value() - 40) / 30))))
+        view.set_content(scroll)
+
+    def add(self, widget):
+        self.box.append(widget)
+
+    def group(self, title="", description=""):
+        grp = Adw.PreferencesGroup(title=title, description=description)
+        self.add(grp)
+        return grp
+
+
+class ChoiceRow(Adw.ActionRow):
+    """Shows the current choice under its title; a tap opens the list of choices."""
+    __gtype_name__ = "VegasChoiceRow"
+    selected = GObject.Property(type=int, default=-1)
+
+    def __init__(self, title, choices=(), note="", about=""):
+        super().__init__(title=title, activatable=True)
+        self.choices, self.note, self.about = list(choices), note, about
+        self.connect("activated", self.ask)
+
+    def set_choices(self, choices):
+        self.choices = list(choices)
+        self.render()
+
+    def set_note(self, note):
+        self.note = note
+        self.render()
+
+    def get_selected(self):
+        return self.selected
+
+    def set_selected(self, i):
+        if i != self.selected:
+            self.selected = i
+        self.render()
+
+    def render(self):
+        now = self.choices[self.selected] if 0 <= self.selected < len(self.choices) else ""
+        text = GLib.markup_escape_text("\n".join(x for x in (now, self.note) if x))
+        if text != self.get_subtitle():
+            self.set_subtitle(text)
+
+    def ask(self, *_):
+        dialog = Adw.Dialog(title=self.get_title(), presentation_mode=Adw.DialogPresentationMode.BOTTOM_SHEET)
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar(show_start_title_buttons=False, show_end_title_buttons=False))
+        grp = Adw.PreferencesGroup(description=self.about, margin_start=14, margin_end=14, margin_top=6, margin_bottom=20)
+        first = None
+        for i, text in enumerate(self.choices):
+            dot = Gtk.CheckButton(active=i == self.selected, valign=Gtk.Align.CENTER, can_target=False, group=first)
+            first = first or dot
+            row = Adw.ActionRow(title=GLib.markup_escape_text(text), activatable=True)
+            row.add_prefix(dot)
+            row.connect("activated", lambda _r, i=i: (dialog.close(), self.set_selected(i)))
+            grp.add(row)
+        view.set_content(Gtk.ScrolledWindow(child=grp, hscrollbar_policy=Gtk.PolicyType.NEVER, propagate_natural_height=True))
+        view.set_size_request(min(560, self.get_root().get_width() - 62), -1)
+        dialog.set_child(view)
+        dialog.present(self)
+
+
+class SliderRow(Adw.PreferencesRow):
+    """A title with its value, and a slider over the whole width below. The value is its "subtitle"."""
+    __gtype_name__ = "VegasSliderRow"
+
+    def __init__(self, title, scale=None, title_lines=1):
+        super().__init__(title=title, activatable=False)
+        self.value = Gtk.Label(css_classes=["subtitle"], xalign=1)
+        name = Gtk.Label(label=title, use_markup=True, xalign=0, hexpand=True, ellipsize=Pango.EllipsizeMode.END,
+                         css_classes=["title"])
+        self.top = Gtk.Box(spacing=12)
+        self.top.append(name)
+        self.top.append(self.value)
+        self.under = Gtk.Box(spacing=8)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin_start=20, margin_end=20, margin_top=14, margin_bottom=8)
+        box.append(self.top)
+        box.append(self.under)
+        self.set_child(box)
+        if scale:
+            self.set_scale(scale)
+
+    def set_subtitle(self, text):
+        self.value.set_label(text)
+
+    def add_suffix(self, widget):
+        self.under.append(widget)
+
+    def set_scale(self, scale):
+        """Only a sideways drag or a tap moves the slider, so that it doesn't jump when the page is scrolled over it."""
+        scale.add_css_class("wide")
+        scale.set_hexpand(True)
+        scale.set_can_target(False)
+        holder = Gtk.Box(hexpand=True)
+        holder.append(scale)
+        self.under.append(holder)
+        drag = Gtk.GestureDrag()
+        state = {"on": False}
+
+        def move(x):
+            adj = scale.get_adjustment()
+            lo, hi, step = adj.get_lower(), adj.get_upper(), adj.get_step_increment() or 1
+            part = max(0.0, min(1.0, (x - 6) / max(1, holder.get_width() - 12)))
+            scale.set_value(lo + round(part * (hi - lo) / step) * step)
+
+        def update(g, dx, dy):
+            if not state["on"]:
+                if abs(dy) > 10 and abs(dy) >= abs(dx):
+                    g.set_state(Gtk.EventSequenceState.DENIED)
+                    return
+                if abs(dx) < 8:
+                    return
+                state["on"] = True
+                g.set_state(Gtk.EventSequenceState.CLAIMED)
+            move(g.get_start_point()[1] + dx)
+
+        def end(g, dx, dy):
+            if not state["on"] and abs(dx) < 8 and abs(dy) < 8:
+                move(g.get_start_point()[1])
+            state["on"] = False
+
+        drag.connect("drag-begin", lambda *_: state.update(on=False))
+        drag.connect("drag-update", update)
+        drag.connect("drag-end", end)
+        holder.add_controller(drag)
+
+
+class Hero(Gtk.Box):
+    """A big number with a bar, at the top of a page."""
+
+    def __init__(self):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12, css_classes=["hero"])
+        line = Gtk.Box(spacing=8)
+        self.number = Gtk.Label(css_classes=["number"])
+        self.unit = Gtk.Label(css_classes=["unit"], valign=Gtk.Align.END)
+        line.append(self.number)
+        line.append(self.unit)
+        self.bar = Gtk.ProgressBar()
+        self.text = Gtk.Label(xalign=0, wrap=True, visible=False)
+        for w in (line, self.bar, self.text):
+            self.append(w)
+
+    def show_value(self, percent, unit, text, mood=""):
+        self.number.set_label(f"{percent}%")
+        self.unit.set_label(unit)
+        self.bar.set_fraction(max(0, min(100, percent)) / 100)
+        self.text.set_label(text)
+        self.text.set_visible(bool(text))
+        self.set_css_classes(["hero", mood] if mood else ["hero"])
+
+
+def main_switch(title, handler):
+    """The switch at the top of a page."""
+    row = Adw.SwitchRow(title=title)
+    row.connect("notify::active", handler)
+    return row
+
+
+# where each page is reached from
+PARENT = {"network": "", "wifi": "network", "mobile": "network", "bluetooth": "", "sound": "", "mic": "sound",
+          "speakers": "sound", "display": "", "battery": "", "storage": "", "security": "", "alerts": "", "system": "", "about": ""}
+
+# what the search finds: title, other words, page
+INDEX = [
+    ("Wi-Fi", "internet wireless network password scan connect", "wifi"),
+    ("Mobile data", "cellular internet 4g 5g sim", "mobile"),
+    ("Network mode", "4g 5g lte cellular preferred", "mobile"),
+    ("eSIMs", "sim carrier add", "mobile"),
+    ("Airplane mode", "flight radio off", "network"),
+    ("Bluetooth", "connected devices", "bluetooth"),
+    ("Pair new device", "bluetooth headphones earbuds speaker keyboard watch", "bluetooth"),
+    ("Volume", "sound media loud mute quiet", "sound"),
+    ("Sound output", "device speaker headphones", "sound"),
+    ("App volume", "sound music", "sound"),
+    ("Headphone mode", "bluetooth codec call music", "sound"),
+    ("Microphone", "mic record sensitivity gain mute input", "mic"),
+    ("Maximum loudness", "speaker volume limit", "speakers"),
+    ("Speaker test", "left right tone", "speakers"),
+    ("Earpiece", "call speaker top extra", "speakers"),
+    ("Brightness", "screen light dim", "display"),
+    ("Adaptive brightness", "auto light sensor", "display"),
+    ("Auto-rotate screen", "turn landscape portrait orientation", "display"),
+    ("Orientation", "rotate landscape portrait", "display"),
+    ("Display size", "scale text font icons bigger smaller zoom", "display"),
+    ("Refresh rate", "hz smooth 120 60", "display"),
+    ("Turn screen off", "sleep display lock", "display"),
+    ("Battery", "charge percent power", "battery"),
+    ("Stop charging at 80%", "charge limit battery health", "battery"),
+    ("Charge to 100% this time", "full charge", "battery"),
+    ("Auto sleep", "suspend battery screen", "battery"),
+    ("Storage", "memory card microsd space free used", "storage"),
+    ("PIN", "password screen lock security unlock", "security"),
+    ("Fingerprint", "unlock finger security", "security"),
+    ("Emergency alerts", "amber weather severe extreme test safety", "alerts"),
+    ("Show keyboard automatically", "on-screen typing input", "system"),
+    ("Phone or desktop mode", "shell xfce interface", "system"),
+    ("Move windows", "drag resize snap experimental", "system"),
+    ("GPU speed", "performance turbo game saver fast", "system"),
+    ("Restart", "reboot", "system"),
+    ("Restart to fastboot", "bootloader reboot", "system"),
+    ("Power off", "shut down turn off", "system"),
+    ("About phone", "model processor version linux kernel", "about"),
+    ("IMEI", "identity number carrier", "about"),
+]
+TITLES = {"network": "Network & internet", "wifi": "Wi-Fi", "mobile": "Mobile network", "bluetooth": "Connected devices",
+          "sound": "Sound", "mic": "Microphone", "speakers": "Speakers & earpiece", "display": "Display", "battery": "Battery",
+          "storage": "Storage", "security": "Security", "alerts": "Emergency alerts", "system": "System", "about": "About phone"}
+# names other programs use to open a page
+ALIAS = {"blueman-manager": "bluetooth", "cellular": "mobile"}
+
+
 class VegasSettingsApp(Adw.Application):
     def __init__(self):
         super().__init__(
-            application_id="org.archvegas.Settings",
-            flags=Gio.ApplicationFlags.FLAGS_NONE,
+            application_id=os.environ.get("VEGAS_SETTINGS_ID", "org.archvegas.Settings"),
+            flags=Gio.ApplicationFlags.HANDLES_COMMAND_LINE,
         )
 
-    def do_activate(self):
-        sm = Adw.StyleManager.get_default()
-        sm.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+    def do_startup(self):
+        Adw.Application.do_startup(self)
+        Adw.StyleManager.get_default().set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+        display = Gdk.Display.get_default()
+        Gtk.IconTheme.get_for_display(display).add_search_path(ICON_DIR)
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS.replace("@ICONS@", ICON_DIR))
+        # above the user's gtk.css, which styles buttons and bars of all programs
+        Gtk.StyleContext.add_provider_for_display(display, css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
 
-        win = self.props.active_window
-        if not win:
-            win = VegasSettingsWindow(application=self)
+    def do_command_line(self, line):
+        """vegas-settings [page]: also opens that page in a window that is already there."""
+        args = line.get_arguments()[1:]
+        page = args[0] if args else line.getenv("VEGAS_SETTINGS_PAGE") or ""
+        win = self.props.active_window or VegasSettingsWindow(application=self)
+        page = ALIAS.get(page, page)
+        if page in PARENT:
+            win.open_page(page, False)
         win.present()
+        return 0
 
 
 class VegasSettingsWindow(Adw.ApplicationWindow):
@@ -69,129 +430,201 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         super().__init__(**kwargs)
         self.set_title("Settings")
         self.set_default_size(540, 1000)
-
+        self.add_css_class("vs")
         self.toast_overlay = Adw.ToastOverlay()
         self.set_content(self.toast_overlay)
-
-        toolbar_view = Adw.ToolbarView()
-        self.toast_overlay.set_child(toolbar_view)
-
-        header = Adw.HeaderBar()
-        self.stack = Adw.ViewStack()
-
-        title_lbl = Gtk.Label(label="Settings")
-        title_lbl.add_css_class("title-3")
-        header.set_title_widget(title_lbl)
-        toolbar_view.add_top_bar(header)
-
-        self.stack.add_titled_with_icon(
-            self.build_network_page(), "network", "Network", "network-wireless-symbolic"
-        )
-        self.stack.add_titled_with_icon(
-            self.build_display_page(), "display", "Display", "preferences-desktop-display-symbolic"
-        )
-        self.stack.add_titled_with_icon(
-            self.build_sound_page(), "sound", "Sound", "audio-volume-high-symbolic"
-        )
-        self.stack.add_titled_with_icon(
-            self.build_system_page(), "system", "System", "phone-symbolic"
-        )
-
-        toolbar_view.set_content(self.stack)
-        if os.environ.get("VEGAS_SETTINGS_PAGE"):  # open on a page, e.g. for screenshots
-            self.stack.set_visible_child_name(os.environ["VEGAS_SETTINGS_PAGE"])
-
-        switcher = Adw.ViewSwitcherBar()
-        switcher.set_stack(self.stack)
-        switcher.set_reveal(True)
-        toolbar_view.add_bottom_bar(switcher)
-
-        self.refresh_wifi_status()
-        GLib.timeout_add_seconds(5, lambda: self.refresh_wifi_status() or True)
-        self.refresh_bt_status()
+        self.nav = Adw.NavigationView()
+        self.toast_overlay.set_child(self.nav)
+        self.pages, self.battery, self.space = {}, None, None
+        self.nav.push(self.build_home())
         self.refresh_system_info()
         GLib.timeout_add_seconds(5, self.refresh_system_info)
 
     def toast(self, msg):
         self.toast_overlay.add_toast(Adw.Toast(title=msg, timeout=2))
 
-    # ---------------- NETWORK PAGE ----------------
+    # ---------------- HOME, SEARCH, MOVING BETWEEN PAGES ----------------
+    def visible(self, *tags):
+        page = self.nav.get_visible_page()
+        return page is not None and page.get_tag() in tags
+
+    def get_page(self, tag):
+        """Pages are made when first needed, so that the app starts fast."""
+        if tag == "alerts":
+            return self.build_alerts_page()     # always with the newest alerts
+        if tag not in self.pages:
+            if PARENT[tag]:
+                self.get_page(PARENT[tag])
+            if tag not in self.pages:           # the Sound page makes its own sub-pages
+                self.pages[tag] = getattr(self, f"build_{tag}_page")()
+        return self.pages[tag]
+
+    def new_page(self, tag):
+        return SettingsPage(TITLES[tag], tag)
+
+    def open_page(self, tag, animate=True):
+        page = self.get_page(tag)
+        if page is None or self.visible(tag):
+            return
+        way = [self.home]
+        if PARENT[tag]:
+            way.append(self.get_page(PARENT[tag]))
+        if animate and self.nav.get_visible_page() is way[-1]:
+            self.nav.push(page)
+        else:
+            self.nav.replace(way + [page])
+
+    def build_home(self):
+        self.home = page = SettingsPage("Settings", "home", home=True)
+        pill = Gtk.Button(css_classes=["search-pill"])
+        inside = Gtk.Box(spacing=14)
+        inside.append(icon("search"))
+        inside.append(Gtk.Label(label="Search settings"))
+        pill.set_child(inside)
+        pill.connect("clicked", lambda *_: self.nav.push(self.build_search()))
+        page.add(pill)
+        self.home_rows = {}
+        for items in (
+            (("network", "wifi", "teal", "Wi-Fi, mobile, airplane mode"),
+             ("bluetooth", "devices", "green", "Bluetooth, pairing")),
+            (("sound", "volume_up", "pink", "Volume, microphone, speakers"),
+             ("display", "brightness_6", "orange", "Brightness, rotation, refresh rate")),
+            (("battery", "battery_full", "lime", ""),
+             ("storage", "storage", "green", "")),
+            (("security", "lock", "violet", "PIN, fingerprint"),
+             ("alerts", "warning", "red", "Severe weather, AMBER alerts and more")),
+            (("system", "info", "grey", "Keyboard, performance, restart"),
+             ("about", "smartphone", "blue", "Moto G Power 2026")),
+        ):
+            grp = page.group()
+            for tag, name, colour, text in items:
+                row = Adw.ActionRow(title=GLib.markup_escape_text(TITLES[tag]), subtitle=text, activatable=True)
+                row.add_prefix(icon(name, "round", colour))
+                row.connect("activated", lambda _r, t=tag: self.open_page(t))
+                grp.add(row)
+                self.home_rows[tag] = row
+        return page
+
+    def build_search(self):
+        page = SettingsPage("Search", "search")
+        page.big.set_visible(False)
+        field = Gtk.SearchEntry(placeholder_text="Search settings", hexpand=True, css_classes=["search-field"])
+        page.bar.set_title_widget(field)
+        grp = Adw.PreferencesGroup(margin_top=10)
+        page.add(grp)
+        none = Gtk.Label(label="Nothing found", css_classes=["dim"], margin_top=40, visible=False)
+        page.add(none)
+        rows, typing, state = [], [""], {"wait": 0, "hits": None}
+
+        def find():
+            state["wait"] = 0
+            words = (field.get_text() + typing[0]).lower().replace("wifi", "wi-fi").split()
+            hits = [(t, tag) for t, more, tag in INDEX
+                    if words and all(w in f"{t} {more} {TITLES[tag]}".lower() for w in words)]
+            hits.sort(key=lambda h: not h[0].lower().startswith(words[0]))
+            if hits == state["hits"] and words:
+                return False
+            state["hits"] = hits
+            for r in rows:
+                grp.remove(r)
+            rows.clear()
+            for title, tag in hits[:12]:
+                row = Adw.ActionRow(title=title, subtitle=GLib.markup_escape_text(TITLES[tag]), activatable=True)
+                row.connect("activated", lambda _r, t=tag: self.open_page(t))
+                grp.add(row)
+                rows.append(row)
+            none.set_visible(bool(words) and not hits)
+            return False
+
+        def later(*_):
+            """Never in the middle of a tap on a result: that takes the focus and ends the word being typed."""
+            if not state["wait"] and field.get_delegate().has_focus():
+                state["wait"] = GLib.timeout_add(50, find)
+
+        def composing(_text, word):          # the on-screen keyboard holds a word back until it is finished
+            if word or field.get_delegate().has_focus():
+                typing[0] = word
+            later()
+
+        field.get_delegate().connect("preedit-changed", composing)
+        field.set_search_delay(60)
+        field.connect("search-changed", later)
+        page.connect("shown", lambda *_: field.grab_focus())
+        return page
+
+    # ---------------- NETWORK ----------------
     def build_network_page(self):
-        page = Adw.PreferencesPage()
-
-        wifi_grp = Adw.PreferencesGroup(title="Wi-Fi")
-        page.add(wifi_grp)
-
-        self.wifi_sw = Adw.SwitchRow(title="Wi-Fi", subtitle="Checking...")
-        self.wifi_sw_block = False
-        self.wifi_sw.connect("notify::active", self.on_wifi_toggle)
-        wifi_grp.add(self.wifi_sw)
-
-        scan_row = Adw.ActionRow(
-            title="Nearby Networks", subtitle="Tap Scan to find Wi-Fi networks"
-        )
-        scan_btn = Gtk.Button(label="Scan")
-        scan_btn.add_css_class("suggested-action")
-        scan_btn.set_valign(Gtk.Align.CENTER)
-        scan_btn.connect("clicked", lambda *_: self.scan_wifi())
-        scan_row.add_suffix(scan_btn)
-        wifi_grp.add(scan_row)
-
-        cell_grp = Adw.PreferencesGroup(title="Cellular")
-        page.add(cell_grp)
+        page = self.new_page("network")
+        grp = page.group()
+        self.net_wifi = link("Wi-Fi", "Checking...", "wifi", lambda: self.open_page("wifi"))
+        grp.add(self.net_wifi)
+        self.net_mobile = link("Mobile network", "Checking...", "signal_cellular_alt", lambda: self.open_page("mobile"))
+        grp.add(self.net_mobile)
         self.cell_sw_block = False
         self.cell_wait = 0
-        self.cell_sw = Adw.SwitchRow(title="Mobile data", subtitle="Off")
-        self.cell_sw.connect("notify::active", self.on_cell_toggle)
-        cell_grp.add(self.cell_sw)
-        self.net_row = Adw.ComboRow(title="Network mode")
-        self.net_row.set_model(Gtk.StringList.new(["Automatic", "5G preferred", "4G only"]))
-        self.net_row.connect("notify::selected", self.on_net_mode)
-        cell_grp.add(self.net_row)
-        self.air_sw = Adw.SwitchRow(title="Airplane mode", subtitle="Turns off cellular, Wi-Fi, Bluetooth and NFC")
+        self.cell_state = {}
+        self.cell_sw = self.net_row = None
+        self.air_sw = lead(Adw.SwitchRow(title="Airplane mode", subtitle="Turns off mobile, Wi-Fi, Bluetooth and NFC"),
+                           "airplanemode_active")
         self.air_sw.connect("notify::active", self.on_air_toggle)
-        cell_grp.add(self.air_sw)
-        esim_row = Adw.ActionRow(title="eSIMs", subtitle="Add and manage built-in eSIMs", activatable=True)
-        esim_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-        esim_row.connect("activated", lambda *_: self.open_esim())
-        cell_grp.add(esim_row)
-        alert_row = Adw.ActionRow(title="Emergency alerts", subtitle="Severe weather, AMBER alerts and more", activatable=True)
-        alert_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-        alert_row.connect("activated", lambda *_: self.open_alerts())
-        cell_grp.add(alert_row)
+        grp.add(self.air_sw)
+        self.wifi_sw = self.wifi_last = None
+        self.refresh_wifi_status()
+        GLib.timeout_add_seconds(5, lambda: (self.visible("network", "wifi") and self.refresh_wifi_status()) or True)
         self.refresh_cell_status()
-        GLib.timeout_add_seconds(2, self.refresh_cell_status)
+        GLib.timeout_add_seconds(2, lambda: (self.visible("network", "mobile") and self.refresh_cell_status()) or True)
+        page.connect("showing", lambda *_: (self.refresh_wifi_status(), self.refresh_cell_status()))
+        return page
 
-        self.wifi_list_grp = Adw.PreferencesGroup(title="Available Wi-Fi")
-        page.add(self.wifi_list_grp)
+    def build_mobile_page(self):
+        page = self.new_page("mobile")
+        self.cell_sw_block = True
+        self.cell_sw = main_switch("Mobile data", self.on_cell_toggle)
+        page.group().add(self.cell_sw)
+        grp = page.group()
+        self.net_row = ChoiceRow("Network mode", ["Automatic", "5G preferred", "4G only"])
+        self.net_row.connect("notify::selected", self.on_net_mode)
+        grp.add(lead(self.net_row, "swap_vert"))
+        grp.add(link("eSIMs", "Add and manage built-in eSIMs", "sim_card", self.open_esim))
+        self.cell_sw_block = False
+        self.refresh_cell_status()
+        return page
+
+    def build_wifi_page(self):
+        page = self.new_page("wifi")
+        self.wifi_sw_block = False
+        self.wifi_sw = main_switch("Use Wi-Fi", self.on_wifi_toggle)
+        self.wifi_sw_block = True
+        if self.wifi_last:
+            self.wifi_sw.set_active(self.wifi_last[0])
+        self.wifi_sw.set_sensitive(bool(self.wifi_last))     # not known yet: neither on nor off
+        self.wifi_top = page.group()
+        self.wifi_top.add(self.wifi_sw)
+        self.wifi_sw_block = False
+        self.wifi_list_grp = page.group("Networks")
         self.wifi_rows = []
+        again = Gtk.Button(icon_name="md-restart_alt-symbolic", tooltip_text="Scan again")
+        again.connect("clicked", lambda *_: self.scan_wifi())
+        page.bar.pack_end(again)
+        page.connect("showing", lambda *_: self.scan_wifi(True))
+        self.refresh_wifi_status()
+        return page
 
-        bt_grp = Adw.PreferencesGroup(title="Bluetooth")
-        page.add(bt_grp)
-
-        self.bt_sw = Adw.SwitchRow(title="Bluetooth", subtitle="Checking...")
+    def build_bluetooth_page(self):
+        page = self.new_page("bluetooth")
         self.bt_sw_block = False
-        self.bt_sw.connect("notify::active", self.on_bt_toggle)
-        bt_grp.add(self.bt_sw)
-
-        scan_row = Adw.ActionRow(
-            title="Pair New Device", subtitle="Put the device in pairing mode, then tap Scan"
-        )
-        self.bt_scan_btn = Gtk.Button(label="Scan")
-        self.bt_scan_btn.add_css_class("suggested-action")
-        self.bt_scan_btn.set_valign(Gtk.Align.CENTER)
-        self.bt_scan_btn.connect("clicked", lambda *_: self.bt_toggle_scan())
-        scan_row.add_suffix(self.bt_scan_btn)
-        bt_grp.add(scan_row)
-
-        self.bt_list_grp = Adw.PreferencesGroup(title="My Devices")
-        page.add(self.bt_list_grp)
-        self.bt_new_grp = Adw.PreferencesGroup(title="Available Devices")
+        self.bt_sw = main_switch("Use Bluetooth", self.on_bt_toggle)
+        page.group().add(self.bt_sw)
+        grp = page.group()
+        self.bt_scan_row = link("Pair new device", "Put the device in pairing mode first", "add", self.bt_toggle_scan)
+        grp.add(self.bt_scan_row)
+        self.bt_new_grp = page.group("Available devices")
         self.bt_new_grp.set_visible(False)
-        page.add(self.bt_new_grp)
+        self.bt_list_grp = page.group("My devices")
         self.bt_rows = []
         self.bt_setup()
-
+        self.refresh_bt_status()
+        page.connect("hidden", lambda *_: self.bt_stop_scan())
         return page
 
     def open_esim(self):
@@ -200,7 +633,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         from vegas_esim_ui import EsimDialog
         EsimDialog().present(self)
 
-    def open_alerts(self):
+    def build_alerts_page(self):
         """Which emergency alerts to show and how, and the ones received so far."""
         got = {}
         try:
@@ -212,13 +645,10 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             pass
         if "alert_how" not in got:
             self.toast("The phone service is not running")
-            return
-        dialog = Adw.PreferencesDialog(title="Emergency alerts", search_enabled=False)
-        page = Adw.PreferencesPage()
-        dialog.add(page)
-        grp = Adw.PreferencesGroup(description="Sent by the authorities to every phone in an area. The tone is loud. "
-                                               "When the phone is muted, only national alerts still sound.")
-        page.add(grp)
+            return None
+        page = self.new_page("alerts")
+        grp = page.group("Show", "Sent by the authorities to every phone in an area. The tone is loud. "
+                          "When the phone is muted, only national alerts still sound.")
         ways = ["sound", "silent", "off"]
         for key, title, sub in (("national", "National", "Nationwide emergencies. Very rare."),
                                 ("extreme", "Extreme threats", "Danger to life right now"),
@@ -226,19 +656,17 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
                                 ("amber", "AMBER alerts", "Missing children"),
                                 ("safety", "Public safety messages", "Advice such as where to find shelter"),
                                 ("test", "Tests", "Practice alerts from the authorities")):
-            row = Adw.ComboRow(title=title, subtitle=sub, model=Gtk.StringList.new(["With sound", "Silent", "Off"]))
+            row = ChoiceRow(title, ["With sound", "Silent", "Off"], sub)
             how = got["alert_how"].get(key)
             row.set_selected(ways.index(how) if how in ways else 0)
             row.connect("notify::selected", lambda w, _p, k=key: self.phone_send(
                 {"cmd": "alert_how", "kind": k, "how": ways[w.get_selected()]}))
             grp.add(row)
-        more = Adw.PreferencesGroup()
-        page.add(more)
+        more = page.group()
         ex = Adw.ActionRow(title="Show an example", subtitle="Makes no sound", activatable=True)
         ex.connect("activated", lambda *_: self.phone_send({"cmd": "alert_example"}))
         more.add(ex)
-        past = Adw.PreferencesGroup(title="Received")
-        page.add(past)
+        past = page.group("Received")
         for a in reversed(got.get("alerts", [])[-20:]):
             row = Adw.ExpanderRow(title=GLib.markup_escape_text(a["title"]),
                                   subtitle=time.strftime("%B %-d, %-I:%M %p", time.localtime(a["time"])))
@@ -248,7 +676,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             past.add(row)
         if not got.get("alerts"):
             past.add(Adw.ActionRow(title="None yet"))
-        dialog.present(self)
+        return page
 
     # The phone service (vegas-phoned) runs the modem; these rows only ask it.
     def phone_socket(self):
@@ -279,15 +707,17 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             return True
         radio, data = st.get("radio", "off"), st.get("data", "off")
         self.cell_sw_block = True
-        self.cell_sw.set_active(radio != "off" and data != "off")
         self.air_sw.set_active(bool(st.get("airplane")))
         mode = st.get("network", "auto")
-        self.net_row.set_sensitive("network" in st)
-        self.net_row.set_selected(NET_MODES.index(mode) if mode in NET_MODES else 0)
-        self.net_row.set_subtitle("On 5G for now: 4G alone has no service here"
-                                  if mode == "4g" and data == "on" and not st.get("held4g") else
-                                  "Never uses 5G" if mode == "4g" else "5G wherever there is any" if mode == "5g" else
-                                  "On 4G, because 5G is slow here" if st.get("held4g") else "5G, or 4G where 5G is slow")
+        note = ("On 5G for now: 4G alone has no service here"
+                if mode == "4g" and data == "on" and not st.get("held4g") else
+                "Never uses 5G" if mode == "4g" else "5G wherever there is any" if mode == "5g" else
+                "On 4G, because 5G is slow here" if st.get("held4g") else "5G, or 4G where 5G is slow")
+        if self.cell_sw:
+            self.cell_sw.set_active(radio != "off" and data != "off")
+            self.net_row.set_sensitive("network" in st)
+            self.net_row.set_selected(NET_MODES.index(mode) if mode in NET_MODES else 0)
+            self.net_row.set_note(note)
         self.cell_sw_block = False
         network = " · ".join(x for x in (st.get("carrier"), st.get("net"), f"signal {st.get('bars', 0)}/4") if x)
         if not st:
@@ -304,7 +734,9 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             text = "Connecting data · " + network
         else:
             text = "Off · " + network
-        self.cell_sw.set_subtitle(GLib.markup_escape_text(text))
+        for row in (self.cell_sw, self.net_mobile):
+            if row:
+                row.set_subtitle(GLib.markup_escape_text(text))
         return True
 
     def on_cell_toggle(self, sw, _p):
@@ -329,7 +761,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.cell_wait = time.monotonic() + 3
         self.phone_send({"cmd": "airplane", "on": sw.get_active()})
 
-    def show_imei(self, row, button):
+    def show_imei(self, row):
         def ask():
             try:
                 s, f = self.phone_socket()
@@ -352,28 +784,28 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
     def refresh_wifi_status(self):
         def fetch():
             _, radio, _ = sh(["nmcli", "radio", "wifi"])
-            _, active, _ = sh(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi"])
+            _, active, _ = sh(["nmcli", "-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi", "list", "--rescan", "no"])
             _, ip_out, _ = sh(["ip", "-4", "-o", "addr", "show", "wlan0"])
             ip = ip_out.split()[3] if len(ip_out.split()) >= 4 else ""
             conn = None
             for line in active.splitlines():
-                parts = line.split(":")
+                parts = nm_fields(line)
                 if len(parts) >= 3 and parts[0] == "yes":
                     conn = f"{parts[1]} ({parts[2]}%)"
                     break
-            return (radio == "enabled", conn, ip)
+            return (radio == "enabled", conn, ip.split("/")[0])
 
         def apply(res):
-            enabled, conn, ip = res
-            self.wifi_sw_block = True
-            self.wifi_sw.set_active(enabled)
-            self.wifi_sw_block = False
-            if not enabled:
-                self.wifi_sw.set_subtitle("Off")
-            elif conn:
-                self.wifi_sw.set_subtitle(f"Connected: {conn}" + (f" · {ip}" if ip else ""))
-            else:
-                self.wifi_sw.set_subtitle("On · Not connected")
+            enabled, conn, ip = self.wifi_last = res
+            text = "Off" if not enabled else conn + (f" · {ip}" if ip else "") if conn else "Not connected"
+            self.net_wifi.set_subtitle(GLib.markup_escape_text(text))
+            if self.wifi_sw:
+                self.wifi_sw.set_sensitive(True)
+                self.wifi_sw_block = True
+                self.wifi_sw.set_active(enabled)
+                self.wifi_sw_block = False
+                self.wifi_sw.set_subtitle(GLib.markup_escape_text(text if enabled else ""))
+                self.wifi_list_grp.set_visible(enabled)
 
         run_bg(fetch, apply)
 
@@ -387,21 +819,24 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         def done(res):
             if res[0]:
                 self.toast("Could not change Wi-Fi")
+            elif state == "on":
+                GLib.timeout_add_seconds(3, lambda: self.scan_wifi(True) and False)
             self.refresh_wifi_status()
 
         run_bg(lambda: sh(["nmcli", "radio", "wifi", state]), done)
 
-    def scan_wifi(self):
-        self.toast("Scanning Wi-Fi...")
+    def scan_wifi(self, quiet=False):
+        if not quiet:
+            self.toast("Looking for networks...")
 
-        def fetch():
-            sh(["nmcli", "dev", "wifi", "rescan"], timeout=12)
-            _, out, _ = sh(
-                ["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"]
-            )
+        def fetch(fresh=True):
+            if fresh:
+                sh(["nmcli", "dev", "wifi", "rescan"], timeout=12)
+                time.sleep(2)                     # it answers before the results are in
+            _, out, _ = sh(["nmcli", "-t", "-f", "IN-USE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "no"])
             seen = {}
             for line in out.splitlines():
-                parts = line.split(":")
+                parts = nm_fields(line)
                 if len(parts) < 4:
                     continue
                 inuse = parts[0] == "*"
@@ -410,47 +845,46 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
                 sec = parts[3]
                 if not ssid:
                     continue
-                if ssid not in seen or sig > seen[ssid][1]:
-                    seen[ssid] = (inuse, sig, sec)
-            return sorted(seen.items(), key=lambda kv: (not kv[1][0], -kv[1][1]))[:12]
+                if ssid in seen:                  # several routers with one name: one row
+                    inuse, sig = inuse or seen[ssid][0], max(sig, seen[ssid][1])
+                seen[ssid] = (inuse, sig, sec)
+            return sorted(seen.items(), key=lambda kv: (not kv[1][0], -kv[1][1]))[:20]
 
         def apply(nets):
-            for r in self.wifi_rows:
-                self.wifi_list_grp.remove(r)
+            for grp, r in self.wifi_rows:
+                grp.remove(r)
             self.wifi_rows.clear()
             if not nets:
                 r = Adw.ActionRow(title="No networks found")
                 self.wifi_list_grp.add(r)
-                self.wifi_rows.append(r)
+                self.wifi_rows.append((self.wifi_list_grp, r))
                 return
             for ssid, (inuse, sig, sec) in nets:
-                sub = (
-                    ("Connected · " if inuse else "")
-                    + f"Signal {sig}%"
-                    + (f" · {sec}" if sec and sec != "--" else " · Open")
-                )
-                row = Adw.ActionRow(title=GLib.markup_escape_text(ssid), subtitle=GLib.markup_escape_text(sub))
-                btn = Gtk.Button(label="Disconnect" if inuse else "Connect")
-                btn.set_valign(Gtk.Align.CENTER)
-                if not inuse:
-                    btn.add_css_class("suggested-action")
-                btn.connect(
-                    "clicked",
-                    lambda _b, s=ssid, u=inuse, k=sec: self.wifi_action(s, u, k),
-                )
-                row.add_suffix(btn)
-                self.wifi_list_grp.add(row)
-                self.wifi_rows.append(row)
+                secured = bool(sec) and sec != "--"
+                sub = "Connected" if inuse else "" if secured else "Open: anyone nearby can join"
+                row = Adw.ActionRow(title=GLib.markup_escape_text(ssid), subtitle=sub, activatable=True)
+                lead(row, "signal_wifi_4_bar" if sig > 74 else f"network_wifi_{3 if sig > 54 else 2 if sig > 34 else 1}_bar")
+                if secured:
+                    row.add_suffix(icon("lock", "dim"))
+                row.connect("activated", lambda _r, s=ssid, u=inuse, k=sec: self.wifi_action(s, u, k))
+                grp = self.wifi_top if inuse else self.wifi_list_grp
+                grp.add(row)
+                self.wifi_rows.append((grp, row))
 
+        if not self.wifi_rows:
+            run_bg(lambda: fetch(False), apply)
         run_bg(fetch, apply)
 
     def wifi_action(self, ssid, inuse, sec):
         if inuse:
-            self.toast(f"Disconnecting {ssid}...")
-            run_bg(
-                lambda: sh(["nmcli", "con", "down", ssid]),
-                lambda _: (self.refresh_wifi_status(), self.scan_wifi()),
-            )
+            dlg = Adw.AlertDialog(heading=ssid, body="This phone is connected to this network.")
+            dlg.add_response("cancel", "Close")
+            dlg.add_response("down", "Disconnect")
+            dlg.connect("response", lambda _d, r: r == "down" and (
+                self.toast(f"Disconnecting {ssid}..."),
+                run_bg(lambda: sh(["nmcli", "con", "down", ssid]),
+                       lambda _: (self.refresh_wifi_status(), self.scan_wifi(True)))))
+            dlg.present(self)
             return
         self.toast(f"Connecting to {ssid}...")
 
@@ -458,7 +892,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             if res[0] == 0:
                 self.toast(f"Connected to {ssid}")
                 self.refresh_wifi_status()
-                self.scan_wifi()
+                self.scan_wifi(True)
             else:
                 self.join_wifi(ssid, sec)
 
@@ -556,8 +990,9 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.bt_sw.set_active(powered)
         self.bt_sw_block = False
         self.bt_sw.set_subtitle("On" if powered else "Off")
-        self.bt_scan_btn.set_sensitive(powered)
-        self.bt_scan_btn.set_label("Stop" if self.bt_scanning else "Scan")
+        self.bt_scan_row.set_sensitive(powered)
+        self.bt_scan_row.set_title("Stop searching" if self.bt_scanning else "Pair new device")
+        self.bt_scan_row.set_subtitle("Looking for devices nearby..." if self.bt_scanning else "Put the device in pairing mode first")
 
         mine, new = [], []
         for path, ifs in self.bt_objs.items():
@@ -581,40 +1016,45 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             grp.remove(r)
         self.bt_rows.clear()
 
-        def add(grp, title, subtitle="", icon=None, buttons=()):
+        def add(grp, title, subtitle="", kind=None, tap=None, more=None):
             row = Adw.ActionRow(title=GLib.markup_escape_text(title), subtitle=subtitle)
-            if icon:
-                row.add_prefix(Gtk.Image.new_from_icon_name(icon + "-symbolic"))
-            for b in buttons:
-                b.set_valign(Gtk.Align.CENTER)
-                row.add_suffix(b)
+            if kind:
+                lead(row, BT_ICONS.get(kind, "bluetooth"))
+            if tap:
+                row.set_activatable(True)
+                row.connect("activated", lambda *_: tap())
+            if more:
+                gear = Gtk.Button(icon_name="md-info-symbolic", tooltip_text="Device details", valign=Gtk.Align.CENTER,
+                                  css_classes=["flat", "image-button"])
+                gear.connect("clicked", lambda *_: more())
+                row.add_suffix(gear)
             grp.add(row)
             self.bt_rows.append((grp, row))
 
-        def button(label, fn, style=None, busy=False):
-            b = Gtk.Button(label=label)
-            b.set_sensitive(not busy)
-            if style:
-                b.add_css_class(style)
-            b.connect("clicked", lambda *_: fn())
-            return b
-
-        for name, path, conn, icon, busy in mine:
-            act = "Disconnect" if conn else "Connect"
-            forget = Gtk.Button(icon_name="user-trash-symbolic", tooltip_text="Forget")
-            forget.add_css_class("flat")
-            forget.connect("clicked", lambda _b, p=path, n=name: self.bt_forget(p, n))
-            add(self.bt_list_grp, name, busy or ("Connected" if conn else "Not connected"), icon,
-                [button(act, lambda p=path, a=act: self.bt_connect(p, a), busy=bool(busy)), forget])
+        for name, path, conn, kind, busy in mine:
+            details = lambda p=path, n=name, c=conn: self.bt_details(p, n, c)
+            tap = None if busy else details if conn else lambda p=path: self.bt_connect(p, "Connect")
+            add(self.bt_list_grp, name, busy or ("Connected" if conn else "Tap to connect"), kind, tap, details)
         if not mine:
             add(self.bt_list_grp, "No paired devices yet")
 
         self.bt_new_grp.set_visible(self.bt_scanning or bool(new))
-        for name, path, conn, icon, busy in new:
-            add(self.bt_new_grp, name, busy, icon,
-                [button("Pair", lambda p=path: self.bt_pair(p), "suggested-action", bool(busy))])
+        for name, path, conn, kind, busy in new:
+            add(self.bt_new_grp, name, busy or "Tap to pair", kind, None if busy else lambda p=path: self.bt_pair(p))
         if self.bt_scanning and not new:
             add(self.bt_new_grp, "Searching...")
+
+    def bt_details(self, path, name, connected):
+        act = "Disconnect" if connected else "Connect"
+        dlg = Adw.AlertDialog(heading=name, body="Connected" if connected else "Not connected")
+        for word in ("Close", "Forget", act):
+            dlg.add_response(word, word)
+        dlg.set_close_response("Close")
+        dlg.set_response_appearance("Forget", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.set_response_appearance(act, Adw.ResponseAppearance.SUGGESTED)
+        dlg.connect("response", lambda _d, r: self.bt_forget(path, name) if r == "Forget" else
+                    self.bt_connect(path, act) if r == act else None)
+        dlg.present(self)
 
     def bt_toggle_scan(self):
         if self.bt_scanning:
@@ -729,245 +1169,30 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.bt_set(self.bt_adapter()[0], "org.bluez.Adapter1", "Powered", on,
                     lambda *_: self.refresh_bt_status())
 
-    # ---------------- DISPLAY PAGE ----------------
-    def build_display_page(self):
-        page = Adw.PreferencesPage()
-        grp = Adw.PreferencesGroup(title="Screen &amp; Display")
-        page.add(grp)
 
-        try:
-            cur_b = int(open(f"{BL_PATH}/brightness").read().strip())
-            max_b = int(open(f"{BL_PATH}/max_brightness").read().strip())
-            pct = max(5, int(round(cur_b * 100 / max_b)))
-        except Exception:
-            max_b, pct = 2047, 75
-        self.max_bl = max_b
-
-        bl_row = Adw.ActionRow(title="Brightness", subtitle=f"{pct}%")
-        bl_scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
-        bl_scale.set_value(pct)
-        bl_scale.set_size_request(210, -1)
-        bl_scale.set_valign(Gtk.Align.CENTER)
-
-        def on_bl(sc):
-            v = int(sc.get_value())
-            bl_row.set_subtitle(f"{v}%")
-            raw = max(40, int(self.max_bl * v / 100))
-            try:
-                open(f"{BL_PATH}/brightness", "w").write(str(raw))
-            except Exception:
-                pass
-
-        bl_scale.connect("value-changed", on_bl)
-        bl_row.add_suffix(bl_scale)
-        grp.add(bl_row)
-
-        ab_flag = os.path.expanduser("~/.config/vegas-autobrightness-off")   # kept over a restart
-        ab_old = "/tmp/vegas-autobrightness-off"
-        ab_sw = Adw.SwitchRow(
-            title="Auto-Brightness", subtitle="Adjust backlight from ambient light sensor"
-        )
-        ab_sw.set_active(not (os.path.exists(ab_flag) or os.path.exists(ab_old)))
-
-        def on_ab(sw, _p):
-            if sw.get_active():
-                for flag in (ab_flag, ab_old):
-                    if os.path.exists(flag):
-                        os.remove(flag)
-                self.toast("Auto-Brightness enabled")
-            else:
-                open(ab_flag, "w").close()
-                self.toast("Auto-Brightness paused")
-
-        ab_sw.connect("notify::active", on_ab)
-        grp.add(ab_sw)
-
-        rot_sw = Adw.SwitchRow(
-            title="Auto-Rotate Screen", subtitle="Follow accelerometer orientation"
-        )
-        rot_sw.set_active(not os.path.exists(ROT_LOCK))
-
-        def on_rot(sw, _p):
-            if sw.get_active():
-                if os.path.exists(ROT_LOCK):
-                    os.remove(ROT_LOCK)
-                self.toast("Auto-Rotate enabled")
-            else:
-                open(ROT_LOCK, "w").close()
-                self.toast("Rotation locked")
-
-        rot_sw.connect("notify::active", on_rot)
-        grp.add(rot_sw)
-
-        osk_sw = Adw.SwitchRow(
-            title="Auto-Show Keyboard", subtitle="Automatically open Squeekboard on text fields"
-        )
-        _, cur_osk, _ = sh(["gsettings", "get", "org.gnome.desktop.a11y.applications", "screen-keyboard-enabled"])
-        osk_sw.set_active(cur_osk.strip() == "true")
-        def on_osk(sw, _p):
-            val = "true" if sw.get_active() else "false"
-            sh(["gsettings", "set", "org.gnome.desktop.a11y.applications", "screen-keyboard-enabled", val])
-            self.toast("Auto-keyboard " + ("ON" if val == "true" else "OFF"))
-        osk_sw.connect("notify::active", on_osk)
-        grp.add(osk_sw)
-
-        mm_flag = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"), "vegas-move-mode")
-        mm_sw = Adw.SwitchRow(
-            title="Move Windows (Experimental)",
-            subtitle="Drag, resize, pinch and snap windows. Tap the X at the bottom to turn it off",
-        )
-        mm_sw.set_active(os.path.exists(mm_flag))
-
-        def on_mm(sw, _p):
-            if sw.get_active() != os.path.exists(mm_flag):
-                sh(["wtype", "-M", "alt", "-k", "F12", "-m", "alt"])
-            self.toast("Move mode " + ("ON: tap X to leave" if sw.get_active() else "OFF"))
-
-        mm_sw.connect("notify::active", on_mm)
-        grp.add(mm_sw)
-
-        man_row = Adw.ActionRow(
-            title="Manual Orientation", subtitle="Force Portrait or Landscape"
-        )
-        box = Gtk.Box(spacing=6)
-        box.set_valign(Gtk.Align.CENTER)
-        for lbl, tr in [("Port", "normal"), ("Land L", "270"), ("Land R", "90")]:
-            b = Gtk.Button(label=lbl)
-            b.connect(
-                "clicked",
-                lambda _b, t=tr: sh(["wlr-randr", "--output", "DSI-1", "--transform", t]),
-            )
-            box.append(b)
-        man_row.add_suffix(box)
-        grp.add(man_row)
-
-        scales = ["1.5", "1.75", "2.0", "2.25", "2.5"]
-        cur_scale = "2.0"
-        if os.path.exists(SCALE_FILE):
-            cur_scale = open(SCALE_FILE).read().strip()
-        sc_row = Adw.ComboRow(title="Display Scale", subtitle="Size of icons and text")
-        sc_row.set_model(Gtk.StringList.new([f"{s}x" for s in scales]))
-        if cur_scale in scales:
-            sc_row.set_selected(scales.index(cur_scale))
-
-        def on_sc(cr, _p):
-            val = scales[cr.get_selected()]
-            open(SCALE_FILE, "w").write(val)
-            sh(["wlr-randr", "--output", "DSI-1", "--scale", val])
-            sh(["/usr/local/bin/vegas-qs-fit", val])
-            self.toast(f"Display scale set to {val}x")
-
-        sc_row.connect("notify::selected", on_sc)
-        grp.add(sc_row)
-
-        # read by vegas-wayland-session, so the choice survives a restart
-        rate_file = os.path.expanduser("~/.vegas-refresh")
-        rates = ["30", "60", "90", "120"]
-        try:
-            cur_rate = open(rate_file).read().strip()
-        except OSError:
-            cur_rate = "120"
-        rr_row = Adw.ComboRow(title="Refresh Rate", subtitle="Lower rates save battery")
-        rr_row.set_model(Gtk.StringList.new([f"{r} Hz" for r in rates]))
-        rr_row.set_selected(rates.index(cur_rate) if cur_rate in rates else 3)
-
-        def on_rr(cr, _p):
-            val = rates[cr.get_selected()]
-            open(rate_file, "w").write(val)
-            subprocess.Popen(["/usr/local/bin/vegas-refresh", val])
-            self.toast(f"Refresh rate set to {val} Hz")
-
-        rr_row.connect("notify::selected", on_rr)
-        grp.add(rr_row)
-
-        lock_grp = Adw.PreferencesGroup(title="Screen Lock")
-        page.add(lock_grp)
-        pin_row = Adw.ActionRow(title="PIN", subtitle="Asked for when unlocking the screen")
-        pbtn = Gtk.Button(label="Set up")
-        pbtn.set_valign(Gtk.Align.CENTER)
-        pbtn.connect("clicked", lambda *_: subprocess.Popen(["/usr/local/bin/vegas-lock", "--setup"]))
-        pin_row.add_suffix(pbtn)
-        lock_grp.add(pin_row)
-        if os.path.exists("/usr/local/bin/vegas-fingerprint"):
-            fp_row = Adw.ActionRow(title="Fingerprint", subtitle="Unlock with a finger on the power button", activatable=True)
-            fp_row.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
-            fp_row.connect("activated", lambda _r: subprocess.Popen(["/usr/local/bin/vegas-fingerprint"]))
-            lock_grp.add(fp_row)
-
-        ui_grp = Adw.PreferencesGroup(title="Interface Mode")
-        page.add(ui_grp)
-
-        ui_row = Adw.ActionRow(
-            title="Shell Mode", subtitle="Switch Phone Shell or XFCE Desktop"
-        )
-        ubox = Gtk.Box(spacing=6)
-        ubox.set_valign(Gtk.Align.CENTER)
-        for lbl, mode in [("Phone", "phone"), ("Desktop", "desktop")]:
-            b = Gtk.Button(label=lbl)
-            b.connect(
-                "clicked",
-                lambda _b, m=mode: (
-                    subprocess.Popen(["/usr/local/bin/vegas-ui-mode", m]),
-                    self.toast(f"Switched to {m} mode"),
-                ),
-            )
-            ubox.append(b)
-        ui_row.add_suffix(ubox)
-        ui_grp.add(ui_row)
-
-        sleep_row = Adw.ActionRow(
-            title="Sleep Display", subtitle="Turn off screen (press Power to wake)"
-        )
-        sbtn = Gtk.Button(label="Sleep")
-        sbtn.set_valign(Gtk.Align.CENTER)
-        sbtn.connect("clicked", lambda *_: subprocess.Popen(["/usr/local/bin/vegas-screen", "off"]))
-        sleep_row.add_suffix(sbtn)
-        ui_grp.add(sleep_row)
-
-        # read by vegas-autosleep: the flag file means off
-        nap_flag = os.path.expanduser("~/.config/vegas-autosleep-off")
-        nap_sw = Adw.SwitchRow(
-            title="Auto Sleep",
-            subtitle="Sleep 2 minutes after the screen turns off. Wi-Fi and notifications pause",
-        )
-        nap_sw.set_active(not os.path.exists(nap_flag))
-
-        def on_nap(sw, _p):
-            if sw.get_active():
-                if os.path.exists(nap_flag):
-                    os.remove(nap_flag)
-                self.toast("Auto Sleep on")
-            else:
-                open(nap_flag, "w").close()
-                self.toast("Auto Sleep off")
-
-        nap_sw.connect("notify::active", on_nap)
-        ui_grp.add(nap_sw)
-
-        return page
-
-    # ---------------- SOUND PAGE ----------------
+    # ---------------- SOUND ----------------
     def build_sound_page(self):
-        page = Adw.PreferencesPage()
+        page = self.new_page("sound")
+        mic, speakers = self.new_page("mic"), self.new_page("speakers")
+        self.pages.update(mic=mic, speakers=speakers)
         self.snd_block = False
         self.snd_reading = False
         self.snd_lock, self.snd_queue, self.snd_sending = threading.Lock(), {}, False
         self.snd_touched = {}  # slider key -> time of the last drag, so polling doesn't fight a finger
-        self.snd_out = self.snd_device_group(page, "Output", "sink")
-        self.snd_in = self.snd_device_group(page, "Microphone", "source")
-
-        self.hw_build(page)
-
-        self.snd_apps_grp = Adw.PreferencesGroup(title="App Volume")
-        page.add(self.snd_apps_grp)
+        self.snd_out = self.snd_device_group(page, "Media volume", "Play sound on", "volume_up", "sink")
+        self.snd_apps_grp = page.group("App volume")
         self.snd_apps, self.snd_apps_key = {}, None
-
-        self.snd_modes_grp = Adw.PreferencesGroup(title="Headphone Mode")
-        page.add(self.snd_modes_grp)
+        self.snd_modes_grp = page.group("Headphone mode")
         self.snd_modes, self.snd_modes_key = [], None
-
+        more = page.group("More")
+        more.add(link("Microphone", "Volume, sensitivity, test", "mic", lambda: self.open_page("mic")))
+        self.spk_link = link("Speakers &amp; earpiece", "Maximum loudness, tests", "speaker", lambda: self.open_page("speakers"))
+        more.add(self.spk_link)
+        self.snd_in = self.snd_device_group(mic, "Microphone volume", "Record from", "mic", "source")
+        self.hw_build(speakers)
         self.snd_refresh()
         GLib.timeout_add_seconds(2, self.snd_tick)
+        page.connect("showing", lambda *_: self.snd_refresh())
         return page
 
     # ---- built-in audio hardware (mainline sound card "vegas") ----
@@ -1039,19 +1264,15 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         conf = self.hw_load()
 
         # --- speakers ---
-        spk = Adw.PreferencesGroup(title="Built-in Speakers",
-                                   description="Maximum loudness is a hardware limit; the Volume slider above works within it")
-        page.add(spk)
-        lim_row = Adw.ActionRow(title="Maximum loudness")
+        spk = page.group("Built-in speakers", "Maximum loudness is a hardware limit. The media volume works within it.")
+        lim_row = SliderRow("Maximum loudness")
         self.hw_lim = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, -30, 0, 1)
-        self.hw_lim.set_size_request(190, -1)
-        self.hw_lim.set_valign(Gtk.Align.CENTER)
         self.hw_lim.connect("value-changed", lambda sc: (
             lim_row.set_subtitle(f"{int(sc.get_value())} dB" + ("  (louder, may distort)" if sc.get_value() > -10 else "")),
             None if self.hw_block() else self.snd_send("hw_lim", lambda v: (
                 self.amix_set("Left PCM Playback Volume", v),
                 self.amix_set("Right PCM Playback Volume", v)), self.spk_db_to_att(sc.get_value()))))
-        lim_row.add_suffix(self.hw_lim)
+        lim_row.set_scale(self.hw_lim)
         spk.add(lim_row)
         test = Adw.ActionRow(title="Test", subtitle="Tone on one speaker at a time")
         for label, ch in (("Left", 1), ("Right", 2)):
@@ -1063,17 +1284,13 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         spk.add(test)
 
         # --- earpiece ---
-        ear = Adw.PreferencesGroup(title="Earpiece",
-                                   description="The small speaker at the top, for calls. Start low: it is loud close to the ear")
-        page.add(ear)
-        ev_row = Adw.ActionRow(title="Volume")
+        ear = page.group("Earpiece", "The small speaker at the top, for calls. Start low: it is loud close to the ear.")
+        ev_row = SliderRow("Volume")
         self.hw_ear = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-        self.hw_ear.set_size_request(190, -1)
-        self.hw_ear.set_valign(Gtk.Align.CENTER)
         self.hw_ear.connect("value-changed", lambda sc: (
             ev_row.set_subtitle(f"{int(sc.get_value())}%"),
             None if self.hw_block() else (self.hw_save(earpiece_pct=int(sc.get_value())), self.hw_ear_apply())))
-        ev_row.add_suffix(self.hw_ear)
+        ev_row.set_scale(self.hw_ear)
         ear.add(ev_row)
         self.hw_extra = Adw.SwitchRow(title="Use as extra speaker",
                                       subtitle="Also play music and other sound from the earpiece")
@@ -1088,18 +1305,13 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
 
         # --- microphone hardware (added to the existing Microphone group) ---
         mg = self.snd_in["group"]
-        self.hw_mic = Adw.ComboRow(title="Which mic")
-        self.hw_mic.set_model(Gtk.StringList.new([m[0] for m in self.MIC_MODES]))
+        self.hw_mic = ChoiceRow("Which microphone", [m[0] for m in self.MIC_MODES])
         self.hw_mic.connect("notify::selected", lambda r, _p: None if self.hw_block() else
                             run_bg(lambda i=r.get_selected(): [self.amix_set(k, v) for k, v in self.MIC_MODES[i][1].items()]))
         mg.add(self.hw_mic)
-        gain_row = Adw.ActionRow(title="Sensitivity", subtitle="Hardware gain, 6 dB steps")
+        gain_row = SliderRow("Sensitivity")
         self.hw_gain = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 24, 6)
-        self.hw_gain.set_size_request(190, -1)
-        self.hw_gain.set_valign(Gtk.Align.CENTER)
         self.hw_gain.set_round_digits(0)
-        for mark in (0, 6, 12, 18, 24):
-            self.hw_gain.add_mark(mark, Gtk.PositionType.BOTTOM, None)
 
         def gain_changed(sc):
             step = int(round(sc.get_value() / 6))
@@ -1112,7 +1324,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
                                                     self.amix_set("PGA2 Volume", v)), step)
 
         self.hw_gain.connect("value-changed", gain_changed)
-        gain_row.add_suffix(self.hw_gain)
+        gain_row.set_scale(self.hw_gain)
         mg.add(gain_row)
         mt = Adw.ActionRow(title="Test", subtitle="Records 4 seconds, then plays it back")
         mb = Gtk.Button(label="Record", valign=Gtk.Align.CENTER)
@@ -1120,7 +1332,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         mt.add_suffix(mb)
         mg.add(mt)
 
-        self.hw_widgets = [spk, ear, self.hw_mic, gain_row, mt]
+        self.hw_widgets = [spk, ear, self.hw_mic, gain_row, mt, self.spk_link]
         run_bg(self.hw_read, self.hw_show)
 
     def hw_block(self):
@@ -1199,8 +1411,6 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
 
     def snd_slider(self, key, row, command):
         scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
-        scale.set_size_request(190, -1)
-        scale.set_valign(Gtk.Align.CENTER)
 
         def changed(sc):
             if not self.snd_block:
@@ -1235,13 +1445,12 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         if GLib.get_monotonic_time() - self.snd_touched.get(key, 0) > 1500000:
             scale.set_value(percent)
 
-    def snd_device_group(self, page, title, kind):
-        grp = Adw.PreferencesGroup(title=title)
-        page.add(grp)
+    def snd_device_group(self, page, volume, device, picture, kind):
+        grp = page.group()
         ui = {"group": grp, "kind": kind, "names": []}
         default = "@DEFAULT_SINK@" if kind == "sink" else "@DEFAULT_SOURCE@"
 
-        ui["pick"] = Adw.ComboRow(title="Device")
+        ui["pick"] = lead(ChoiceRow(device), "speaker" if kind == "sink" else "mic")
 
         def picked(row, _p):
             i = row.get_selected()
@@ -1252,19 +1461,24 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         ui["pick"].connect("notify::selected", picked)
         grp.add(ui["pick"])
 
-        ui["row"] = Adw.ActionRow(title="Volume")
+        ui["row"] = SliderRow(volume)
         ui["scale"] = self.snd_slider(kind, ui["row"], lambda v: sh(["pactl", f"set-{kind}-volume", default, v]))
-        ui["row"].add_suffix(ui["scale"])
+        ui["row"].set_scale(ui["scale"])
+        ui["mute"] = Gtk.ToggleButton(valign=Gtk.Align.CENTER, tooltip_text="Mute", css_classes=["flat", "image-button"])
+        ui["mute"].connect("toggled", lambda b: self.mute_icon(ui) if self.snd_block else (
+            self.mute_icon(ui), sh(["pactl", f"set-{kind}-mute", default, "1" if b.get_active() else "0"])))
+        self.mute_icon(ui)
+        ui["row"].add_suffix(ui["mute"])
         grp.add(ui["row"])
-
-        ui["mute"] = Adw.SwitchRow(title="Mute")
-        ui["mute"].connect("notify::active", lambda sw, _p: None if self.snd_block else
-                           sh(["pactl", f"set-{kind}-mute", default, "1" if sw.get_active() else "0"]))
-        grp.add(ui["mute"])
         return ui
 
+    @staticmethod
+    def mute_icon(ui):
+        on, off = ("volume_up", "volume_off") if ui["kind"] == "sink" else ("mic", "mic_off")
+        ui["mute"].set_icon_name(f"md-{off if ui['mute'].get_active() else on}-symbolic")
+
     def snd_tick(self):
-        if self.stack.get_visible_child_name() == "sound":
+        if self.visible("sound", "mic", "speakers"):
             self.snd_refresh()
         return True
 
@@ -1307,7 +1521,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             names = [d["name"] for d in devs]
             if names != ui["names"]:
                 ui["names"] = names
-                ui["pick"].set_model(Gtk.StringList.new([d.get("description") or d["name"] for d in devs]))
+                ui["pick"].set_choices([d.get("description") or d["name"] for d in devs])
             if data[kind] in names:
                 i = names.index(data[kind])
                 ui["pick"].set_selected(i)
@@ -1324,14 +1538,13 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             self.snd_apps.clear()
             for x in apps:
                 i, props = x["index"], x["properties"]
-                row = Adw.ActionRow(title=GLib.markup_escape_text(props["application.name"]),
-                                    title_lines=1)
+                row = SliderRow(GLib.markup_escape_text(props["application.name"]))
                 scale = self.snd_slider(("app", i), row, lambda v, i=i: sh(["pactl", "set-sink-input-volume", str(i), v]))
-                mute = Gtk.ToggleButton(icon_name="audio-volume-muted-symbolic", valign=Gtk.Align.CENTER)
+                mute = Gtk.ToggleButton(icon_name="md-volume_up-symbolic", valign=Gtk.Align.CENTER, css_classes=["flat", "image-button"])
                 mute.connect("toggled", lambda b, i=i: None if self.snd_block else
                              (sh(["pactl", "set-sink-input-mute", str(i), "1" if b.get_active() else "0"]),
                                                                    self.snd_refresh()))
-                row.add_suffix(scale)
+                row.set_scale(scale)
                 row.add_suffix(mute)
                 self.snd_apps_grp.add(row)
                 self.snd_apps[i] = (row, scale, mute)
@@ -1343,7 +1556,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             row, scale, mute = self.snd_apps[x["index"]]
             self.snd_show(("app", x["index"]), scale, row, percent(x))
             mute.set_active(bool(x["mute"]))
-            mute.set_icon_name("audio-volume-muted-symbolic" if x["mute"] else "audio-volume-high-symbolic")
+            mute.set_icon_name("md-volume_off-symbolic" if x["mute"] else "md-volume_up-symbolic")
 
         # Bluetooth only: switching the built-in card's profile could leave the phone silent
         cards = [c for c in data["cards"] if c["name"].startswith("bluez_card")]
@@ -1361,9 +1574,8 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
                     desc = c["profiles"][n].get("description", n)
                     codec = desc.rsplit("codec ", 1)[-1].rstrip(")") if "codec " in desc else n
                     labels.append(("Music" if n.startswith("a2dp") else "Call, with mic") + f" ({codec})")
-                row = Adw.ComboRow(title=GLib.markup_escape_text(
-                    c.get("properties", {}).get("device.description", "Headphones")), title_lines=1)
-                row.set_model(Gtk.StringList.new(labels))
+                row = ChoiceRow(GLib.markup_escape_text(
+                    c.get("properties", {}).get("device.description", "Headphones")), labels)
                 if c["active_profile"] in profs:
                     row.set_selected(profs.index(c["active_profile"]))
 
@@ -1376,129 +1588,157 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
                 self.snd_modes_grp.add(row)
                 self.snd_modes.append(row)
 
-    # ---------------- SYSTEM PAGE ----------------
-    def build_system_page(self):
-        page = Adw.PreferencesPage()
 
-        info_grp = Adw.PreferencesGroup(title="Device Status")
-        page.add(info_grp)
+    # ---------------- DISPLAY ----------------
+    def flag_switch(self, title, subtitle, name, get, put):
+        """A switch for a setting that is read with get() and written with put(on)."""
+        row = lead(Adw.SwitchRow(title=title, subtitle=subtitle, active=get()), name)
+        row.connect("notify::active", lambda r, _p: put(r.get_active()))
+        return row
 
-        self.bat_row = Adw.ActionRow(title="Battery", subtitle="Reading...")
-        info_grp.add(self.bat_row)
+    def build_display_page(self):
+        page = self.new_page("display")
+        grp = page.group("Brightness")
+        bl_row = SliderRow("Brightness level")
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 5, 100, 1)
+        bl_row.set_scale(scale)
+        grp.add(bl_row)
+        self.max_bl, self.bl_block = 2047, True
 
-        if os.path.exists("/usr/local/sbin/vegas-charge-limit"):
-            self.add_charge_limit(info_grp)
-
-        self.stor_row = Adw.ActionRow(title="microSD Storage", subtitle="Reading...")
-        info_grp.add(self.stor_row)
-
-        self.dev_row = Adw.ActionRow(
-            title="Moto G Power 2026 (XT2617V)",
-            subtitle="MT6835 · Mali-G57 MC2 (120 Hz GPU) · Arch Linux ARM",
-        )
-        info_grp.add(self.dev_row)
-
-        id_grp = Adw.PreferencesGroup(title="Phone Identity")
-        page.add(id_grp)
-        imei_row = Adw.ActionRow(title="IMEI (SIM slot)", subtitle="Carriers ask for this")
-        imei_btn = Gtk.Button(label="Show", valign=Gtk.Align.CENTER)
-        imei_btn.connect("clicked", lambda b: self.show_imei(imei_row, b))
-        imei_row.add_suffix(imei_btn)
-        id_grp.add(imei_row)
-
-        if _os.path.exists("/usr/local/bin/vegas-gpu-turbo") and \
-                _os.path.exists("/sys/class/devfreq/13000000.gpu/max_freq"):
-            perf_grp = Adw.PreferencesGroup(title="Performance")
-            page.add(perf_grp)
-            gmodes = ["saver", "normal", "turbo", "ultra"]
-            gmhz = {}
+        def read(*_):
             try:
-                for ln in subprocess.run(["/usr/local/sbin/vegas-gpu-turbo-ctl", "list"], capture_output=True,
-                                         text=True, timeout=5).stdout.splitlines():
-                    k, v = ln.split()
-                    gmhz[k] = v
-            except Exception:
+                self.max_bl = int(open(f"{BL_PATH}/max_brightness").read())
+                pct = max(5, round(int(open(f"{BL_PATH}/brightness").read()) * 100 / self.max_bl))
+            except (OSError, ValueError):
+                pct = 75
+            self.bl_block = True
+            scale.set_value(pct)
+            bl_row.set_subtitle(f"{pct}%")
+            self.bl_block = False
+
+        def on_bl(sc):
+            v = int(sc.get_value())
+            bl_row.set_subtitle(f"{v}%")
+            if self.bl_block:
+                return
+            try:
+                with open(f"{BL_PATH}/brightness", "w") as f:
+                    f.write(str(max(40, int(self.max_bl * v / 100))))
+            except OSError:
                 pass
-            glabels = [f"{t} · {gmhz.get(m, '?')} MHz" for t, m in
-                       (("Battery Saver", "saver"), ("Normal", "normal"), ("Turbo", "turbo"), ("Ultra Turbo", "ultra"))]
-            try:
-                gcur = subprocess.run(["/usr/local/bin/vegas-gpu-turbo"], capture_output=True,
-                                      text=True, timeout=5).stdout.strip()
-            except Exception:
-                gcur = "normal"
-            g_row = Adw.ComboRow(title="GPU Speed",
-                                 subtitle="Saver lasts longer; Turbo modes run hotter and use more battery")
-            g_row.set_model(Gtk.StringList.new(glabels))
-            g_row.set_selected(gmodes.index(gcur) if gcur in gmodes else 1)
 
-            def on_gpu(cr, _p):
-                m = gmodes[cr.get_selected()]
-                r = subprocess.run(["/usr/local/bin/vegas-gpu-turbo", m], capture_output=True, text=True)
-                self.toast(f"GPU speed: {glabels[gmodes.index(m)].split(' ·')[0]}" if r.returncode == 0
-                           else "Could not change GPU speed")
+        read()
+        scale.connect("value-changed", on_bl)
+        page.connect("showing", read)      # adaptive brightness changes it meanwhile
 
-            g_row.connect("notify::selected", on_gpu)
-            perf_grp.add(g_row)
+        ab_flag = os.path.expanduser("~/.config/vegas-autobrightness-off")   # kept over a restart
+        ab_old = "/tmp/vegas-autobrightness-off"
 
-        pwr_grp = Adw.PreferencesGroup(title="Dual-Boot &amp; Power")
-        page.add(pwr_grp)
-
-        def add_pwr(title, sub, btn_lbl, cmd, destructive=False):
-            row = Adw.ActionRow(title=title, subtitle=sub)
-            b = Gtk.Button(label=btn_lbl)
-            b.set_valign(Gtk.Align.CENTER)
-            if destructive:
-                b.add_css_class("destructive-action")
+        def put_ab(on):
+            if on:
+                for flag in (ab_flag, ab_old):
+                    if os.path.exists(flag):
+                        os.remove(flag)
             else:
-                b.add_css_class("suggested-action")
+                open(ab_flag, "w").close()
 
-            def ask(_b):
-                dlg = Adw.AlertDialog(heading=title, body=f"{sub}. Continue?")
-                dlg.add_response("cancel", "Cancel")
-                dlg.add_response("ok", btn_lbl)
-                dlg.set_response_appearance(
-                    "ok",
-                    Adw.ResponseAppearance.DESTRUCTIVE
-                    if destructive
-                    else Adw.ResponseAppearance.SUGGESTED,
-                )
-                dlg.connect(
-                    "response", lambda _d, r: subprocess.Popen(cmd) if r == "ok" else None
-                )
-                dlg.present(self)
+        grp.add(self.flag_switch("Adaptive brightness", "Follows the light around you", "brightness_auto",
+                                 lambda: not (os.path.exists(ab_flag) or os.path.exists(ab_old)), put_ab))
 
-            b.connect("clicked", ask)
-            row.add_suffix(b)
-            pwr_grp.add(row)
+        grp = page.group("Rotation")
 
-        add_pwr(
-            "Reboot to Fastboot",
-            "Enter bootloader fastboot mode",
-            "Fastboot",
-            ["sudo", "/usr/local/sbin/reboot-bootloader"],
-        )
-        add_pwr(
-            "Reboot Arch Linux",
-            "Restart the phone into Arch Linux",
-            "Reboot",
-            ["systemctl", "reboot"],
-        )
-        add_pwr(
-            "Power Off",
-            "Shut down the phone completely",
-            "Power Off",
-            ["systemctl", "poweroff"],
-            destructive=True,
-        )
+        def put_rot(on):
+            if on:
+                if os.path.exists(ROT_LOCK):
+                    os.remove(ROT_LOCK)
+            else:
+                open(ROT_LOCK, "w").close()
 
+        grp.add(self.flag_switch("Auto-rotate screen", "Turns the picture when you turn the phone", "screen_rotation",
+                                 lambda: not os.path.exists(ROT_LOCK), put_rot))
+        turn = Adw.ActionRow(title="Orientation", subtitle="Turn it now")
+        for label, how in (("Upright", "normal"), ("Left", "270"), ("Right", "90")):
+            b = Gtk.Button(label=label, valign=Gtk.Align.CENTER)
+            b.connect("clicked", lambda _b, t=how: sh(["wlr-randr", "--output", "DSI-1", "--transform", t]))
+            turn.add_suffix(b)
+        grp.add(turn)
+
+        grp = page.group("Appearance")
+        scales = ["1.5", "1.75", "2.0", "2.25", "2.5"]
+        try:
+            cur = open(SCALE_FILE).read().strip()
+        except OSError:
+            cur = "2.0"
+        size = lead(ChoiceRow("Display size", ["Smallest (1.5x)", "Small (1.75x)", "Default (2x)", "Large (2.25x)",
+                                               "Largest (2.5x)"], about="The size of text and icons."), "format_size")
+        size.set_selected(scales.index(cur) if cur in scales else 2)
+
+        def on_size(r, _p):
+            val = scales[r.get_selected()]
+            with open(SCALE_FILE, "w") as f:
+                f.write(val)
+            sh(["wlr-randr", "--output", "DSI-1", "--scale", val])
+            sh(["/usr/local/bin/vegas-qs-fit", val])
+
+        size.connect("notify::selected", on_size)
+        grp.add(size)
+
+        # read by vegas-wayland-session, so the choice survives a restart
+        rate_file = os.path.expanduser("~/.vegas-refresh")
+        rates = ["30", "60", "90", "120"]
+        try:
+            cur = open(rate_file).read().strip()
+        except OSError:
+            cur = "120"
+        rate = lead(ChoiceRow("Refresh rate", [f"{r} Hz" for r in rates],
+                              about="Higher rates look smoother. Lower rates save battery."), "speed")
+        rate.set_selected(rates.index(cur) if cur in rates else 3)
+
+        def on_rate(r, _p):
+            val = rates[r.get_selected()]
+            with open(rate_file, "w") as f:
+                f.write(val)
+            subprocess.Popen(["/usr/local/bin/vegas-refresh", val])
+
+        rate.connect("notify::selected", on_rate)
+        grp.add(rate)
+
+        page.group().add(link("Turn screen off", "Press the power button to wake it", "bedtime",
+                              lambda: subprocess.Popen(["/usr/local/bin/vegas-screen", "off"])))
+        return page
+
+    # ---------------- BATTERY ----------------
+    def build_battery_page(self):
+        page = self.new_page("battery")
+        self.bat_hero = Hero()
+        page.add(self.bat_hero)
+        grp = page.group("Battery care")
+        if os.path.exists("/usr/local/sbin/vegas-charge-limit"):
+            self.add_charge_limit(grp)
+
+        # read by vegas-autosleep: the flag file means off
+        nap_flag = os.path.expanduser("~/.config/vegas-autosleep-off")
+
+        def put_nap(on):
+            if not on:
+                open(nap_flag, "w").close()
+            elif os.path.exists(nap_flag):
+                os.remove(nap_flag)
+
+        grp = page.group("Standby")
+        grp.add(self.flag_switch("Auto sleep", "2 minutes after the screen turns off. Wi-Fi and notifications pause.",
+                                 "bedtime", lambda: not os.path.exists(nap_flag), put_nap))
+        self.show_battery()
         return page
 
     def add_charge_limit(self, grp):
         def ctl(word):
             return sh(["sudo", "-n", "/usr/local/sbin/vegas-charge-limit", word])
 
-        lim_sw = Adw.SwitchRow(title="Stop Charging at 80%", subtitle="Slows battery aging. Best if you charge often.")
-        once_row = Adw.ActionRow(title="Charge to 100% This Time", subtitle="Back to 80% after you unplug")
+        lim_sw = lead(Adw.SwitchRow(title="Stop charging at 80%", subtitle="Slows battery aging. Best if you charge often."),
+                      "battery_saver")
+        once_row = lead(Adw.ActionRow(title="Charge to 100% this time", subtitle="Back to 80% after you unplug"),
+                        "battery_charging_full")
         once_btn = Gtk.Button(valign=Gtk.Align.CENTER)
         once_row.add_suffix(once_btn)
 
@@ -1528,26 +1768,165 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         grp.add(lim_sw)
         grp.add(once_row)
 
+    def show_battery(self):
+        if not self.battery:
+            return
+        percent, state, volts = self.battery
+        self.home_rows["battery"].set_subtitle(f"{percent}% · {state}")
+        if hasattr(self, "bat_hero"):
+            self.bat_hero.show_value(percent, volts, state, "low" if percent <= 15 else "good")
+
+    # ---------------- STORAGE ----------------
+    def build_storage_page(self):
+        page = self.new_page("storage")
+        self.space_hero = Hero()
+        page.add(self.space_hero)
+        grp = page.group("Memory card")
+        self.space_rows = [Adw.ActionRow(title=t) for t in ("Used", "Free", "Total")]
+        for r in self.space_rows:
+            grp.add(r)
+        self.show_space()
+        return page
+
+    def show_space(self):
+        if not self.space:
+            return
+        used, free, total, percent = self.space
+        self.home_rows["storage"].set_subtitle(f"{percent}% used · {free:.0f} GB free")
+        if hasattr(self, "space_hero"):
+            self.space_hero.show_value(percent, f"used of {total:.0f} GB", "", "low" if percent >= 90 else "")
+            for row, n in zip(self.space_rows, (used, free, total)):
+                row.set_subtitle(f"{n:.1f} GB")
+
     def refresh_system_info(self):
-        _, bout, _ = sh(["/usr/local/bin/vegas-battery"])
-        try:
-            b = json.loads(bout)
-            self.bat_row.set_subtitle(b.get("tooltip", b.get("text", "Unknown")))
-        except Exception:
-            pass
-        try:
-            u = shutil.disk_usage("/")
-            used = u.used / (1024**3)
-            tot = u.total / (1024**3)
-            free = u.free / (1024**3)
-            pct = int(round(u.used * 100 / u.total))
-            self.stor_row.set_subtitle(
-                f"{used:.1f} GB used of {tot:.1f} GB ({pct}%) · {free:.1f} GB free"
-            )
-        except Exception:
-            pass
+        def fetch():
+            battery = space = None
+            try:
+                text = json.loads(sh(["/usr/local/bin/vegas-battery"])[1])["tooltip"]
+                m = re.match(r"(\d+)% \(([\d.]+)V, (.*)\)", text)
+                state = {"Discharging": "On battery", "Unknown": "Reading..."}.get(m[3], m[3])
+                battery = int(m[1]), state, f"{m[2]} V"
+            except (ValueError, KeyError, TypeError):
+                pass
+            try:
+                u, gb = shutil.disk_usage("/"), 1024 ** 3
+                space = u.used / gb, u.free / gb, u.total / gb, round(u.used * 100 / u.total)
+            except OSError:
+                pass
+            return battery, space
+
+        def apply(got):
+            self.battery, self.space = got[0] or self.battery, got[1] or self.space
+            self.show_battery()
+            self.show_space()
+
+        run_bg(fetch, apply)
         return True
+
+    # ---------------- SECURITY ----------------
+    def build_security_page(self):
+        page = self.new_page("security")
+        grp = page.group("Screen lock")
+        grp.add(link("PIN", "Asked for when unlocking the screen", "pin",
+                     lambda: subprocess.Popen(["/usr/local/bin/vegas-lock", "--setup"])))
+        if os.path.exists("/usr/local/bin/vegas-fingerprint"):
+            grp.add(link("Fingerprint", "Unlock with a finger on the power button", "fingerprint",
+                         lambda: subprocess.Popen(["/usr/local/bin/vegas-fingerprint"])))
+        return page
+
+    # ---------------- SYSTEM ----------------
+    def build_system_page(self):
+        page = self.new_page("system")
+        grp = page.group("Keyboard and windows")
+        key = ["org.gnome.desktop.a11y.applications", "screen-keyboard-enabled"]
+        grp.add(self.flag_switch("Show keyboard automatically", "When you tap a text field", "keyboard",
+                                 lambda: sh(["gsettings", "get", *key])[1] == "true",
+                                 lambda on: sh(["gsettings", "set", *key, "true" if on else "false"])))
+        mm_flag = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"), "vegas-move-mode")
+
+        def put_move(on):
+            if on != os.path.exists(mm_flag):
+                sh(["wtype", "-M", "alt", "-k", "F12", "-m", "alt"])
+            if on:
+                self.toast("Tap the X at the bottom to leave")
+
+        grp.add(self.flag_switch("Move windows (experimental)", "Drag, resize, pinch and snap windows", "open_with",
+                                 lambda: os.path.exists(mm_flag), put_move))
+        try:
+            now = open(os.path.expanduser("~/.vegas-ui-mode")).read().strip()
+        except OSError:
+            now = "phone"
+        mode = lead(ChoiceRow("Phone or desktop mode", ["Phone", "Desktop (XFCE)"]), "desktop_windows")
+        mode.set_selected(1 if now == "desktop" else 0)
+        mode.connect("notify::selected", lambda r, _p: subprocess.Popen(
+            ["/usr/local/bin/vegas-ui-mode", ["phone", "desktop"][r.get_selected()]]))
+        grp.add(mode)
+
+        if os.path.exists("/usr/local/bin/vegas-gpu-turbo") and \
+                os.path.exists("/sys/class/devfreq/13000000.gpu/max_freq"):
+            modes = ["saver", "normal", "turbo", "ultra"]
+            mhz = dict(ln.split() for ln in sh(["/usr/local/sbin/vegas-gpu-turbo-ctl", "list"])[1].splitlines()
+                       if len(ln.split()) == 2)
+            names = [f"{t} · {mhz.get(m, '?')} MHz" for t, m in
+                     (("Battery saver", "saver"), ("Normal", "normal"), ("Turbo", "turbo"), ("Ultra turbo", "ultra"))]
+            cur = sh(["/usr/local/bin/vegas-gpu-turbo"])[1]
+            gpu = lead(ChoiceRow("GPU speed", names, about="Battery saver lasts longer. The turbo modes run hotter "
+                                                          "and use more battery."), "memory")
+            gpu.set_selected(modes.index(cur) if cur in modes else 1)
+            gpu.connect("notify::selected", lambda r, _p: None if sh(
+                ["/usr/local/bin/vegas-gpu-turbo", modes[r.get_selected()]])[0] == 0
+                else self.toast("Could not change the GPU speed"))
+            page.group("Performance").add(gpu)
+
+        grp = page.group("Power")
+        for title, text, name, word, cmd in (
+            ("Restart", "Starts Arch Linux again", "restart_alt", "Restart", ["systemctl", "reboot"]),
+            ("Restart to fastboot", "The bootloader, for flashing from a PC", "developer_mode", "Restart",
+             ["sudo", "/usr/local/sbin/reboot-bootloader"]),
+            ("Power off", "Shuts the phone down", "power_settings_new", "Power off", ["systemctl", "poweroff"]),
+        ):
+            grp.add(link(title, text, name, lambda t=title, s=text, w=word, c=cmd: self.confirm(t, s, w, c)))
+        return page
+
+    def confirm(self, title, text, word, cmd):
+        dlg = Adw.AlertDialog(heading=f"{title}?", body=f"{text}.")
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", word)
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.DESTRUCTIVE if word == "Power off"
+                                    else Adw.ResponseAppearance.SUGGESTED)
+        dlg.connect("response", lambda _d, r: subprocess.Popen(cmd) if r == "ok" else None)
+        dlg.present(self)
+
+    # ---------------- ABOUT ----------------
+    def build_about_page(self):
+        page = self.new_page("about")
+        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=["about"])
+        top.append(icon("smartphone", "blue", "round", size=30))
+        top.get_first_child().set_halign(Gtk.Align.CENTER)
+        top.append(Gtk.Label(label="Moto G Power 2026", css_classes=["phone-name"]))
+        top.append(Gtk.Label(label="Arch Linux ARM", css_classes=["dim"]))
+        page.add(top)
+        grp = page.group("Phone")
+        for title, text in (("Model", "XT2617V"), ("Processor", "MediaTek MT6835"), ("Graphics", "Mali-G57 MC2")):
+            grp.add(Adw.ActionRow(title=title, subtitle=text))
+        imei = Adw.ActionRow(title="IMEI (SIM slot)", subtitle="Tap to show. Carriers ask for this.", activatable=True)
+        imei.connect("activated", lambda r: self.show_imei(r))
+        grp.add(imei)
+        grp = page.group("Software")
+        grp.add(Adw.ActionRow(title="Linux version", subtitle=os.uname().release))
+        up = Adw.ActionRow(title="Time since restart")
+        grp.add(up)
+
+        def uptime(*_):
+            minutes = int(time.clock_gettime(time.CLOCK_BOOTTIME) // 60)
+            days, hours, minutes = minutes // 1440, minutes // 60 % 24, minutes % 60
+            up.set_subtitle(" ".join(f"{n} {w}{'' if n == 1 else 's'}" for n, w in
+                                     ((days, "day"), (hours, "hour"), (minutes, "minute")) if n or w == "minute"))
+
+        uptime()
+        page.connect("showing", uptime)
+        return page
 
 
 if __name__ == "__main__":
-    VegasSettingsApp().run(None)
+    _sys.exit(VegasSettingsApp().run(_sys.argv))

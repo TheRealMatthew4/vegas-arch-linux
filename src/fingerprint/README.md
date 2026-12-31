@@ -23,7 +23,7 @@ Linux cannot read the internal storage on this phone, so copy it while Android i
 
     ./install.sh 04010000000000000000000000000000.tlbin
 
-The installer accepts only the exact version it knows. It needs `gcc` and an internet connection, and puts the `unicorn` emulator (from PyPI) in its own folder. Also install the new `vegas-lock` and `vegas-settings` from this repo.
+The installer accepts only the exact version it knows. It needs `gcc` and an internet connection, and puts the `unicorn` emulator (from PyPI) in its own folder. Also install [`../phone-pin`](../phone-pin), which checks the PIN, with the new `vegas-lock`, and [`../settings`](../settings).
 
 ## How it decides
 - FPC's program must report a match, and the score must be at least 220 of 1000. FPC's own limit appears to be about 190. In a small test, mirrored prints reached 162 at most and the right finger scored 192 to 365.

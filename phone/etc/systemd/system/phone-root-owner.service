@@ -1,0 +1,18 @@
+[Unit]
+Description=Give the root folder back to root after Android had the card
+Documentation=man:systemd-tmpfiles(8)
+# Android treats the card as its own storage and makes / belong to its user 1023. systemd-tmpfiles then
+# refuses to work below /, so folders such as /run/lock are missing, and sshd complains.
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=systemd-sysusers.service systemd-tmpfiles-setup-dev.service systemd-tmpfiles-setup.service sysinit.target
+ConditionPathIsReadWrite=/
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/chown root:root /
+ExecStart=/usr/bin/chmod 755 /
+
+[Install]
+WantedBy=sysinit.target

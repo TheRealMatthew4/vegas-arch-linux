@@ -1,0 +1,12 @@
+[Unit]
+Description=Asks on the PIN pad when a program needs permission
+ConditionUser=!root
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/phone-polkit-agent
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

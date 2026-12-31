@@ -1,0 +1,12 @@
+#!/bin/sh
+# The volume buttons: vegas-volume up|down|mute. vegas-osd changes the volume and shows it; without it, only change it.
+pipe="$XDG_RUNTIME_DIR/vegas-osd"
+if [ -p "$pipe" ] && [ "$(cat "/proc/$(cat "$pipe.pid" 2>/dev/null)/comm" 2>/dev/null)" = vegas-osd ]; then
+  echo "$1" 1<>"$pipe"
+  exit
+fi
+case "$1" in
+  up) wpctl set-mute @DEFAULT_AUDIO_SINK@ 0; wpctl set-volume -l 1.0 @DEFAULT_AUDIO_SINK@ 6.25%+ ;;
+  down) wpctl set-volume @DEFAULT_AUDIO_SINK@ 6.25%- ;;
+  mute) wpctl set-mute @DEFAULT_AUDIO_SINK@ toggle ;;
+esac

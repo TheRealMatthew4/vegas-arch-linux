@@ -1,0 +1,21 @@
+[Unit]
+Description=Checks the PIN for the lock screen and the fingerprint reader
+After=local-fs.target
+Before=getty@tty1.service phone-fingerprint.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/sbin/phone-pin
+Restart=always
+RestartSec=1
+UMask=0077
+LimitCORE=0
+StateDirectory=phone-pin
+StateDirectoryMode=0700
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
+PrivateTmp=yes
+ProtectHome=yes
+
+[Install]
+WantedBy=multi-user.target

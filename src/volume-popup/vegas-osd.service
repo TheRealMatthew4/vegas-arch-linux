@@ -1,0 +1,8 @@
+[Unit]
+Description=Volume pop-up
+
+[Service]
+Environment=WAYLAND_DISPLAY=wayland-0 GSK_RENDERER=cairo LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so
+ExecStart=/usr/local/bin/vegas-osd
+Restart=on-failure
+RestartSec=2

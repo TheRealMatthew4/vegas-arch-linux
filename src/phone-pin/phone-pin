@@ -1,0 +1,138 @@
+#!/usr/bin/python3
+"""phone-pin: checks the phone's PIN for the lock screen and the fingerprint reader, as root.
+
+The PIN is the password of the phone's user, the one sudo asks for. Programs of the user can neither read it
+nor reset the count of wrong tries. One JSON line in, one out, on /run/phone-pin.sock:
+  {"cmd": "state"}                      -> {"asks": true|false}       does the lock screen ask for the PIN
+  {"cmd": "check", "pin"}               -> {"ok", "message"}
+  {"cmd": "change", "pin", "new"}       -> {"ok", "message"}          also makes the lock screen ask again
+  {"cmd": "stop-asking", "pin"}         -> {"ok", "message"}
+"""
+import ctypes
+import grp
+import hmac
+import json
+import math
+import os
+import socket
+import subprocess
+import time
+
+USER = os.environ.get("PHONE_PIN_USER", "alarm")
+SOCK = os.environ.get("PHONE_PIN_SOCK", "/run/phone-pin.sock")
+STATE = os.environ.get("PHONE_PIN_STATE", "/var/lib/phone-pin/state.json")
+SHADOW = os.environ.get("PHONE_PIN_SHADOW", "/etc/shadow")
+MIN_PIN, MAX_PIN = 4, 12
+WAITS = [(20, 900), (10, 300), (5, 30)]          # from this many wrong tries on: seconds until the next one
+
+libcrypt = ctypes.CDLL("libcrypt.so.2")
+libcrypt.crypt.restype = ctypes.c_char_p
+libcrypt.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+
+
+def load():
+    try:
+        with open(STATE) as f:
+            d = json.load(f)
+        return {"fails": int(d.get("fails", 0)), "until": float(d.get("until", 0)), "asks": bool(d.get("asks", True))}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {"fails": 0, "until": 0, "asks": True}
+
+
+def save(d):
+    tmp = STATE + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        json.dump(d, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, STATE)
+
+
+def right(pin):
+    with open(SHADOW) as f:
+        stored = next((l.split(":")[1] for l in f if l.startswith(USER + ":")), "")
+    if not stored.startswith("$") or not pin or "\0" in pin:
+        return False
+    return hmac.compare_digest(libcrypt.crypt(pin.encode(), stored.encode()) or b"", stored.encode())
+
+
+def span(seconds):
+    return f"{seconds} s" if seconds < 100 else f"{(seconds + 59) // 60} min"
+
+
+def check(pin):
+    """None if the PIN is right, else what to tell the user."""
+    d = load()
+    longest = next((w for n, w in WAITS if d["fails"] >= n), 0)
+    left = d["until"] - time.time()
+    if left > longest:                       # the clock was set back: start the wait again, do not wait for years
+        left, d["until"] = longest, time.time() + longest
+        save(d)
+    if left > 0:
+        return f"Try again in {span(math.ceil(left))}"
+    # counted before the answer is known, so cutting the power does not give a free try
+    d["fails"] += 1
+    wait = next((w for n, w in WAITS if d["fails"] >= n), 0)
+    d["until"] = time.time() + wait if wait else 0
+    save(d)
+    if right(pin):
+        d.update(fails=0, until=0)
+        save(d)
+        return None
+    return "Wrong PIN" + (f". Try again in {span(wait)}" if wait else "")
+
+
+def change(new):
+    if not (new.isascii() and new.isdigit() and MIN_PIN <= len(new) <= MAX_PIN):
+        return f"Use {MIN_PIN} to {MAX_PIN} digits"
+    r = subprocess.run(["chpasswd"], input=f"{USER}:{new}\n", text=True, capture_output=True)
+    return None if r.returncode == 0 else "The PIN could not be saved"
+
+
+def answer(m):
+    cmd = m.get("cmd")
+    if cmd == "state":
+        return {"asks": load()["asks"]}
+    if cmd not in ("check", "change", "stop-asking"):
+        return {"ok": False, "message": "unknown command"}
+    wrong = check(str(m.get("pin", "")))
+    if wrong is None and cmd == "change":
+        wrong = change(str(m.get("new", "")))
+    if wrong is None and cmd != "check":
+        d = load()
+        d["asks"] = cmd == "change"
+        save(d)
+    return {"ok": wrong is None, "message": wrong or ""}
+
+
+def main():
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    s = socket.socket(socket.AF_UNIX)
+    os.umask(0o177)
+    s.bind(SOCK)
+    if os.getuid() == 0:
+        os.chown(SOCK, 0, grp.getgrnam(USER).gr_gid)
+    os.chmod(SOCK, 0o660)
+    s.listen(8)
+    while True:
+        c, _ = s.accept()
+        with c:
+            c.settimeout(1)
+            try:
+                line = b""
+                while not line.endswith(b"\n") and len(line) < 1000:
+                    got = c.recv(1000)
+                    if not got:
+                        break
+                    line += got
+                m = json.loads(line)
+                c.sendall(json.dumps(answer(m) if isinstance(m, dict) else {"ok": False}).encode() + b"\n")
+            except (OSError, ValueError) as e:
+                print("request:", type(e).__name__, flush=True)     # never what was in it
+
+
+if __name__ == "__main__":
+    main()

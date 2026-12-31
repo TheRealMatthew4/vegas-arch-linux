@@ -1,0 +1,6 @@
+#%PAM-1.0
+# Asked on the phone's PIN pad; there is no other way to answer, so a closed pad ends it (and is not a wrong try).
+auth       [success=done default=die]  pam_exec.so quiet seteuid /usr/local/sbin/phone-approve
+account    include      system-auth
+password   include      system-auth
+session    include      system-auth

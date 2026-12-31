@@ -1,5 +1,7 @@
 [Unit]
 Description=Floating lens button while a program uses the camera
+# an SSH login as root has no screen to draw on
+ConditionUser=!root
 
 [Service]
 Environment=LD_PRELOAD=/usr/lib/libgtk4-layer-shell.so GSK_RENDERER=gl

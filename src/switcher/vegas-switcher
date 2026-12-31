@@ -537,8 +537,16 @@ class Switcher(Gtk.Application):
         scene = self.scene
         wins = dict(self.wl.windows())
         for oid, h in wins.items():
+            # The compositor gives a closed window's number to the next one: a card that still
+            # belongs to the old window must not stand for the new one.
+            old = scene.cards.get(oid)
+            if old is not None and old.handle is not h:
+                scene.drop_card(old)
+                self.shots.pop(oid, None)
+                self.known.discard(oid)
             if oid not in scene.cards:
                 card = Card(oid, scene)
+                card.handle = h
                 card.texture = self.shots.get(oid)
                 card.set_texture(card.texture)
                 scene.cards[oid] = card
@@ -549,7 +557,10 @@ class Switcher(Gtk.Application):
                 traceback.print_exc()
         for oid in list(scene.cards):
             if oid not in wins and not scene.cards[oid].dying:
-                scene.retire(scene.cards[oid])      # gone already: slide it away
+                if self.win.get_visible():
+                    scene.retire(scene.cards[oid])      # gone already: slide it away
+                else:
+                    scene.drop_card(scene.cards[oid])   # nobody sees it, and no frame would end it
         # least recently used first, so the one you were just in is on the right
         scene.order = [oid for oid, _h in self.wl.windows() if oid in scene.cards
                        and not scene.cards[oid].dying]
@@ -690,6 +701,9 @@ class Switcher(Gtk.Application):
         scene = self.scene
         scene.picked, scene.pick = None, 0.0
         scene.vel = 0.0
+        scene.clearing = False
+        for card in [c for c in scene.cards.values() if c.dying]:
+            scene.drop_card(card)       # left over from last time: its window may still be open
         self.windows_changed()
         for card in scene.cards.values():
             card.dismiss = 0.0

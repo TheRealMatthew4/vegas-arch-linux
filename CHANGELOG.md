@@ -1,5 +1,17 @@
 # Change log
 
+## 2026-12-30 (new Settings, one PIN, volume pop-up)
+- **New Settings app** in the style of Android 17 (`src/settings`): a home page with search, a page for each topic, and large switches and sliders. Every earlier setting is still there. Wi-Fi names containing a colon now work, and scrolling over a slider no longer moves it.
+- **One PIN for the lock screen and `sudo`** (`src/phone-pin`), checked by a root service that programs cannot reset. **The lock screen and the fingerprint service now need it:** install `src/phone-pin` before or together with the new `vegas-lock`, or the phone stays locked.
+- **A PIN pad with a fingerprint button** appears when a program uses `sudo` or installs software. Not tried yet with a real finger on the button.
+- **Volume pop-up** (`src/volume-popup`): the volume buttons now show the level on the screen.
+- **Fixed: the app switcher sometimes said "No open apps" while apps were open.** A new window had taken over the number of a closed one.
+- **Fixed: recordings through the phone camera could end early or jump.** A program first got the last picture of the previous use, with its old time. Apply the new `src/phone-camera/v4l2loopback-idle-camera.patch` and build the module again.
+- **Fixed: Android made the memory card's root folder its own at every start**, and Linux services then complained or did not start properly. `phone-root-owner.service` gives it back to root at boot.
+- Fixed: the lens button service crashed when root signed in over SSH, and the HDOS window helper held up every shutdown by 3 seconds.
+- Automatic network mode has now moved from weak 5G to 4G by itself.
+- The phone could lock up when the screen was touched while the graphics chip was waking up. That fix is in the kernel, `mt6835-linux-7.4`.
+
 ## 2026-12-29 (switching to 4G)
 - **Fixed: the phone often could not switch from 5G to 4G**, so it stayed on slow 5G. It now asks the modem for 4G the way Android does. After a restart, the old request found no network in three out of three tries, and the new one worked in three out of three. This affects both "4G only" and Automatic in Settings, Network.
 - On one weak 5G signal, 57 to 80 % of large packets got no reply; on 4G in the same place 1 to 9 %. Android on the same weak 5G was about as bad (46 to 64 %).

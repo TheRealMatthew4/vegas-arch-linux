@@ -1,0 +1,209 @@
+#!/usr/bin/python3
+"""vegas-osd: the volume pop-up, a dark square with a speaker and 16 bars like the one of macOS.
+
+vegas-volume (the volume buttons) writes up, down or mute into $XDG_RUNTIME_DIR/vegas-osd. This program changes the
+volume by one bar and shows it for a moment. Touches go through the square to whatever is below.
+"""
+import math
+import os
+import re
+import signal
+import subprocess
+import time
+
+import cairo
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, Gio, GLib, GLibUnix, Gtk, Gtk4LayerShell as Layer  # noqa: E402
+
+RUN = os.environ["XDG_RUNTIME_DIR"]
+PIPE, PID = os.path.join(RUN, "vegas-osd"), os.path.join(RUN, "vegas-osd.pid")
+SIZE, BARS, STAY, FADE = 200, 16, 1.1, 0.35
+SINK = "@DEFAULT_AUDIO_SINK@"
+CSS = "window.vegas-osd, window.vegas-osd * { background: none; box-shadow: none; }"
+
+
+class Osd:
+    def __init__(self):
+        self.bar, self.muted = 0, False
+        self.seen = 0.0             # when the volume was last known for sure
+        self.win = self.area = None
+        self.until = 0.0
+        self.timer = 0
+        self.setting = self.again = False
+        css = Gtk.CssProvider()
+        css.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+        if os.path.lexists(PIPE):
+            os.unlink(PIPE)
+        os.mkfifo(PIPE, 0o600)
+        self.fd = os.open(PIPE, os.O_RDWR | os.O_NONBLOCK)      # also open for writing, so it never reads as closed
+        GLibUnix.fd_add_full(GLib.PRIORITY_DEFAULT, self.fd, GLib.IOCondition.IN, self.pressed)
+        with open(PID, "w") as f:
+            f.write(str(os.getpid()))
+
+    # ---- the sound ------------------------------------------------------------------
+    def ask(self):
+        try:
+            out = subprocess.run(["wpctl", "get-volume", SINK], capture_output=True, text=True, timeout=2).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        m = re.search(r"Volume: ([\d.]+)( \[MUTED\])?", out)
+        if m:
+            level = float(m[1]) * BARS
+            self.bar, self.muted = min(BARS, max(0, level)), bool(m[2])
+        return bool(m)
+
+    def pressed(self, fd, _cond):
+        for word in os.read(fd, 4096).decode("ascii", "replace").split():
+            now = time.monotonic()
+            if now - self.seen > 1.5 and not self.ask():    # something else may have changed it
+                self.blind(word)
+                continue
+            self.seen = now
+            if word == "mute":
+                self.muted = not self.muted
+            elif word == "up":
+                self.bar, self.muted = min(BARS, math.floor(self.bar + 0.01) + 1), False
+            elif word == "down":
+                self.bar = max(0, math.ceil(self.bar - 0.01) - 1)
+            else:
+                continue
+            self.apply()
+            self.show()
+        return True
+
+    @staticmethod
+    def blind(word):
+        """The volume could not be read: never guess it, only ask for a bit more or less."""
+        print("volume could not be read", flush=True)
+        order = {"up": f"wpctl set-mute {SINK} 0; wpctl set-volume -l 1.0 {SINK} 6.25%+",
+                 "down": f"wpctl set-volume {SINK} 6.25%-", "mute": f"wpctl set-mute {SINK} toggle"}.get(word)
+        if order:
+            Gio.Subprocess.new(["sh", "-c", order], Gio.SubprocessFlags.STDERR_SILENCE)
+
+    def apply(self):
+        """One command at a time; presses in between are taken together."""
+        if self.setting:
+            self.again = True
+            return
+        self.setting, self.again = True, False
+        level = f"{self.bar / BARS:.4f}"
+        order = f"wpctl set-volume {SINK} {level}; wpctl set-mute {SINK} {int(self.muted)}"
+        proc = Gio.Subprocess.new(["sh", "-c", order], Gio.SubprocessFlags.STDERR_SILENCE)
+
+        def done(p, res):
+            try:
+                p.wait_finish(res)
+            except GLib.Error:
+                pass
+            self.setting = False
+            if self.again:
+                self.apply()
+        proc.wait_async(None, done)
+
+    # ---- the picture ----------------------------------------------------------------
+    def show(self):
+        self.until = time.monotonic() + STAY
+        if self.win is None:
+            win = self.win = Gtk.Window()
+            win.add_css_class("vegas-osd")
+            Layer.init_for_window(win)
+            Layer.set_namespace(win, "vegas-osd")
+            Layer.set_layer(win, Layer.Layer.OVERLAY)
+            Layer.set_exclusive_zone(win, -1)
+            Layer.set_keyboard_mode(win, Layer.KeyboardMode.NONE)
+            Layer.set_anchor(win, Layer.Edge.TOP, True)
+            Layer.set_margin(win, Layer.Edge.TOP, 110)
+            self.area = Gtk.DrawingArea(content_width=SIZE, content_height=SIZE)
+            self.area.set_draw_func(self.draw)
+            win.set_child(self.area)
+            win.connect("realize", lambda w: w.get_surface().set_input_region(cairo.Region()))
+            win.present()
+        self.win.set_opacity(1.0)
+        self.area.queue_draw()
+        if not self.timer:
+            self.timer = GLib.timeout_add(100, self.wait)
+
+    def wait(self):
+        if time.monotonic() < self.until:
+            return True
+        self.timer = GLib.timeout_add(16, self.fade)
+        return False
+
+    def fade(self):
+        k = 1 - (time.monotonic() - self.until) / FADE
+        if k > 1:                   # pressed again meanwhile
+            self.timer = GLib.timeout_add(100, self.wait)
+            return False
+        if k > 0:
+            self.win.set_opacity(k)
+            return True
+        self.win.destroy()          # a new one each time: the panel's restart closes old surfaces
+        self.win = self.area = None
+        self.timer = 0
+        return False
+
+    def draw(self, _area, c, w, h):
+        r = 20
+        c.new_path()
+        for x, y, a in ((w - r, r, -90), (w - r, h - r, 0), (r, h - r, 90), (r, r, 180)):
+            c.arc(x, y, r, math.radians(a), math.radians(a + 90))
+        c.close_path()
+        c.set_source_rgba(0.13, 0.13, 0.14, 0.86)
+        c.fill()
+        off = self.muted or self.bar <= 0
+
+        # the speaker, 0..100 units around its middle
+        c.save()
+        c.translate(w / 2 - 50, 34)
+        c.set_source_rgba(1, 1, 1, 0.92)
+        c.set_line_join(cairo.LINE_JOIN_ROUND)
+        c.set_line_cap(cairo.LINE_CAP_ROUND)
+        shift = 16 if off else 0
+        c.move_to(4 + shift, 36)
+        for x, y in ((18, 36), (40, 16), (40, 84), (18, 64), (4, 64)):
+            c.line_to(x + shift, y)
+        c.close_path()
+        c.set_line_width(5)
+        c.fill_preserve()
+        c.stroke()
+        if off:
+            c.set_line_width(6)
+            for x0, y0, x1, y1 in ((68, 38, 90, 62), (90, 38, 68, 62)):
+                c.move_to(x0, y0)
+                c.line_to(x1, y1)
+                c.stroke()
+        else:
+            c.set_line_width(6.5)
+            for n, radius in enumerate((17, 32, 47)):
+                c.set_source_rgba(1, 1, 1, 0.92 if self.bar > n * BARS / 3 else 0.18)
+                c.arc(42, 50, radius, math.radians(-42), math.radians(42))
+                c.stroke()
+        c.restore()
+
+        # the bars
+        left, gap = 20, 1.5
+        each = (w - 2 * left - gap * (BARS - 1)) / BARS
+        for n in range(BARS):
+            c.rectangle(left + n * (each + gap), h - 32, each, 9)
+            full = min(1, max(0, self.bar - n))
+            c.set_source_rgba(1, 1, 1, 0.16 + (0.76 * full if not self.muted else 0.14 * full))
+            c.fill()
+
+
+if __name__ == "__main__":
+    Gtk.init()
+    loop = GLib.MainLoop()
+    osd = Osd()
+    GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
+    Gdk.Display.get_default().connect("closed", lambda *_: loop.quit())
+    try:
+        loop.run()
+    finally:
+        for path in (PIPE, PID):
+            if os.path.lexists(path):
+                os.unlink(path)

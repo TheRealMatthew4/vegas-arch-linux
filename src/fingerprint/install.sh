@@ -26,4 +26,4 @@ install -m644 phone-*.service phone-*.path "$R/etc/systemd/system/"
 systemctl daemon-reload
 systemctl enable phone-fingerprint.service phone-fplive.path
 systemctl restart phone-fingerprint.service phone-fplive.path
-echo "Installed. Add a finger in Settings > Screen & Display > Screen Lock > Fingerprint."
+echo "Installed. Add a finger in Settings > Security > Fingerprint."

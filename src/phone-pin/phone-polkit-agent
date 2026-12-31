@@ -1,0 +1,61 @@
+#!/usr/bin/python3
+"""phone-polkit-agent: when a program needs permission from polkit, have it asked on the phone-approve pad.
+
+It decides nothing: polkit's root helper runs PAM, and PAM shows the pad."""
+import os
+import subprocess
+
+import gi
+gi.require_version("Polkit", "1.0")
+gi.require_version("PolkitAgent", "1.0")
+from gi.repository import Gio, GLib, Polkit, PolkitAgent
+
+PATH = "/org/vegas/PolkitAgent"
+HINT = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/run/user/1000"), "phone-approve.hint")
+XML = """<node><interface name="org.freedesktop.PolicyKit1.AuthenticationAgent">
+<method name="BeginAuthentication"><arg type="s"/><arg type="s"/><arg type="s"/><arg type="a{ss}"/><arg type="s"/><arg type="a(sa{sv})"/></method>
+<method name="CancelAuthentication"><arg type="s"/></method></interface></node>"""
+running = {}
+
+
+def begin(call, message, cookie):
+    with open(HINT, "w") as f:
+        f.write(message)
+    session = PolkitAgent.Session.new(Polkit.UnixUser.new(os.getuid()), cookie)
+    running[cookie] = session
+
+    def completed(_s, _gained):
+        if running.pop(cookie, None):
+            call.return_value(None)
+
+    session.connect("completed", completed)
+    session.connect("request", lambda s, *_: s.cancel())        # the pad was not used: there is no other way to ask here
+    session.connect("show-error", lambda _s, text: print("polkit:", text, flush=True))
+    session.initiate()
+
+
+def called(_bus, sender, _path, _iface, method, args, call):
+    if sender != owner:                                     # only polkit itself
+        return call.return_dbus_error("org.freedesktop.PolicyKit1.Error.Failed", "not polkit")
+    a = args.unpack()
+    if method == "BeginAuthentication":
+        return begin(call, a[1], a[4])
+    session = running.get(a[0])
+    if session:
+        session.cancel()
+    call.return_value(None)
+
+
+bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+owner = bus.call_sync("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "GetNameOwner",
+                      GLib.Variant("(s)", ("org.freedesktop.PolicyKit1",)), None, 0, 5000).unpack()[0]
+bus.register_object(PATH, Gio.DBusNodeInfo.new_for_xml(XML).interfaces[0], called, None, None)
+seat = subprocess.run(["loginctl", "show-user", str(os.getuid()), "-p", "Display", "--value"], capture_output=True, text=True).stdout.strip()
+bus.call_sync("org.freedesktop.PolicyKit1", "/org/freedesktop/PolicyKit1/Authority", "org.freedesktop.PolicyKit1.Authority",
+              "RegisterAuthenticationAgent", GLib.Variant("((sa{sv})ss)", (("unix-session", {"session-id": GLib.Variant("s", seat)}), "en_US.UTF-8", PATH)),
+              None, 0, 5000)
+print("agent for session", seat, flush=True)
+# polkit forgets its agents when it restarts: end, and be started again
+bus.signal_subscribe("org.freedesktop.DBus", "org.freedesktop.DBus", "NameOwnerChanged", "/org/freedesktop/DBus",
+                     "org.freedesktop.PolicyKit1", 0, lambda *_: os._exit(3))
+GLib.MainLoop().run()

@@ -1,0 +1,351 @@
+#!/usr/bin/python3
+"""phone-approve: a PIN pad with a fingerprint button on the phone's screen for sudo and for installing software.
+
+  phone-approve           called by PAM (pam_exec): asks on the screen; exit 0 means approved
+  phone-approve serve     the root service that shows the pad
+  phone-approve ui        the pad itself, started by the service: what is wanted comes as JSON on stdin
+
+Everything here runs as root, so the programs that ask cannot touch it. The PIN is checked by phone-pin and the
+finger by phone-fingerprint. Whenever the pad cannot be shown, PAM goes on and asks for the PIN in the terminal.
+"""
+import json
+import os
+import pwd
+import re
+import select
+import socket
+import subprocess
+import sys
+import time
+
+USER = "alarm"
+SOCK = os.environ.get("PHONE_APPROVE_SOCK", "/run/phone-approve.sock")
+RUNTIME = f"/run/user/{pwd.getpwnam(USER).pw_uid}"
+LOCKED = RUNTIME + "/vegas-locked"
+SCREEN = "/run/vegas-screen/state"
+HINT = RUNTIME + "/phone-approve.hint"                  # polkit's own text, passed on by phone-polkit-agent
+SHOW_SECONDS, FINGER_SECONDS = 45, 20
+PATIENCE, PAUSE = 3, 60                                 # so many unanswered pads in a row, then none for a minute
+
+
+def plain(text, limit):
+    """One readable line: nothing that could hide or reorder part of it."""
+    text = "".join(c if c.isprintable() else "\N{REPLACEMENT CHARACTER}" for c in text)
+    return text if len(text) <= limit else text[:limit - 12] + " … (cut off)"
+
+
+# ---- called by PAM
+
+def stat_of(pid):
+    with open(f"/proc/{pid}/stat") as f:
+        s = f.read()
+    return s[s.index("(") + 1:s.rindex(")")], int(s[s.rindex(")") + 2:].split()[1])
+
+
+def sudo_args():
+    """(pid, arguments) of the sudo that is asking."""
+    pid = os.getppid()
+    for _ in range(4):
+        comm, parent = stat_of(pid)
+        if comm == "sudo":
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                args = f.read().split(b"\0")[1:-1]
+            return pid, [a.decode(errors="replace") for a in args]
+        pid = parent
+    raise OSError("not called by sudo")
+
+
+def remote(pid):
+    """Does this process belong to somebody signed in over the network?"""
+    with open(f"/proc/{pid}/cgroup") as f:
+        m = re.search(r"/session-(\w+)\.scope", f.read())
+    if not m:
+        return False
+    with open("/run/systemd/sessions/" + m.group(1)) as f:
+        return "REMOTE=1" in f.read().split()
+
+
+def client():
+    service = os.environ.get("PAM_SERVICE", "")
+    if os.environ.get("PAM_TYPE") != "auth" or os.environ.get("PAM_USER") != USER or os.environ.get("PAM_RHOST"):
+        return 1
+    ask = {"kind": service, "text": ""}
+    if service == "sudo":
+        pid, args = sudo_args()
+        ask["text"] = " ".join(args)
+        if remote(pid):
+            return 1
+    elif service != "polkit-1":
+        return 1
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(SHOW_SECONDS + 10)
+        s.connect(SOCK)
+        s.sendall(json.dumps(ask).encode() + b"\n")
+        return 0 if s.recv(10) == b"yes\n" else 1
+
+
+# ---- the service
+
+def can_show():
+    try:
+        with open(SCREEN) as f:
+            on = f.read().strip() != "off"
+    except OSError:
+        on = True
+    return on and not os.path.exists(LOCKED) and os.path.exists(RUNTIME + "/wayland-0")
+
+
+def hint():
+    try:
+        with open(os.open(HINT, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)) as f:
+            text = f.read(400) if time.time() - os.fstat(f.fileno()).st_mtime < 20 else ""
+    except (OSError, ValueError):
+        text = ""
+    return text
+
+
+def show(conn, ask):
+    env = {"PATH": "/usr/bin", "LANG": "C.UTF-8", "HOME": "/run/phone-approve", "XDG_RUNTIME_DIR": "/run/phone-approve",
+           "WAYLAND_DISPLAY": RUNTIME + "/wayland-0", "GDK_BACKEND": "wayland", "GSK_RENDERER": "gl",
+           "GSETTINGS_BACKEND": "memory", "GTK_A11Y": "none", "GIO_USE_VFS": "local",
+           "LD_PRELOAD": "/usr/lib/libgtk4-layer-shell.so"}
+    p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), "ui"], env=env, stdin=subprocess.PIPE, cwd="/")
+    p.stdin.write(json.dumps(ask).encode())
+    p.stdin.close()
+    end = time.monotonic() + SHOW_SECONDS + 5
+    try:
+        while p.poll() is None:
+            if time.monotonic() > end or not can_show():
+                return False
+            if select.select([conn], [], [], 0.2)[0]:       # the program gave up
+                return False
+        return p.returncode == 0
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            try:
+                p.wait(2)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+
+
+def serve():
+    try:
+        os.unlink(SOCK)
+    except FileNotFoundError:
+        pass
+    os.umask(0o177)
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(SOCK)
+    os.umask(0o077)
+    s.listen(4)
+    ignored, quiet = 0, 0
+    while True:
+        conn, _ = s.accept()
+        with conn:
+            try:
+                conn.settimeout(2)
+                ask = json.loads(conn.makefile().readline(20000))
+                yes = False
+                if time.monotonic() >= quiet and can_show():
+                    if ask["kind"] == "polkit-1":
+                        ask["text"] = hint()
+                    began = time.monotonic()
+                    yes = show(conn, ask)
+                    print(ask["kind"], "approved" if yes else "not approved", f"after {time.monotonic() - began:.0f} s", flush=True)
+                    ignored = 0 if yes else ignored + 1
+                    if ignored >= PATIENCE:
+                        ignored, quiet = 0, time.monotonic() + PAUSE
+                conn.sendall(b"yes\n" if yes else b"no\n")
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                print("request:", type(e).__name__, flush=True)
+
+
+# ---- the pad
+
+CSS = """
+window.approve { background: rgba(8, 12, 24, 0.93); color: #f2f5fb; }
+.approve .title { font-size: 21px; font-weight: bold; }
+.approve .what { font-size: 15px; background: rgba(255, 255, 255, 0.09); border-radius: 12px; padding: 10px 14px; }
+.approve .command { font-family: monospace; }
+.approve .finger { min-width: 76px; min-height: 76px; border-radius: 38px; padding: 0; color: #f2f5fb;
+                   background: rgba(255, 255, 255, 0.11); }
+.approve .finger.listening { background: #2f81f7; }
+"""
+
+
+def ui():
+    import importlib.machinery
+    import importlib.util
+    ask = json.load(sys.stdin)
+    loader = importlib.machinery.SourceFileLoader("vegas_lock", "/usr/local/bin/vegas-lock")
+    lock = importlib.util.module_from_spec(importlib.util.spec_from_loader("vegas_lock", loader))
+    sys.dont_write_bytecode = True
+    loader.exec_module(lock)
+    import gi
+    gi.require_version("Gtk4LayerShell", "1.0")
+    from gi.repository import Gdk, GLib, Gtk, Pango
+    from gi.repository import Gtk4LayerShell as Shell
+    if not Gtk.init_check() or not Shell.is_supported():
+        sys.exit(1)
+    lock.load_css()
+    css = Gtk.CssProvider()
+    css.load_from_string(CSS)
+    Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 2)
+    loop = GLib.MainLoop()
+    done = {"code": 1}
+
+    def finish(code):
+        done["code"] = code
+        loop.quit()
+
+    def fingers(message, wait):
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(wait)
+        s.connect("/run/vegas-fingerprint.sock")
+        s.sendall(json.dumps(message).encode() + b"\n")
+        return s
+
+    class Finger:
+        """Listens only after its button was pressed."""
+
+        def __init__(self):
+            self.sock = self.watch = self.timer = None
+            self.buf = b""
+            self.button = Gtk.Button(focusable=False, halign=Gtk.Align.CENTER, tooltip_text="Use your fingerprint")
+            self.button.set_child(Gtk.Image(icon_name="auth-fingerprint-symbolic", pixel_size=48))
+            self.button.add_css_class("finger")
+            self.button.connect("clicked", self.pressed)
+            try:
+                with fingers({"cmd": "status"}, 1.5) as s:
+                    self.button.set_visible(bool(json.loads(s.makefile().readline()).get("fingers")))
+            except (OSError, ValueError):
+                self.button.set_visible(False)
+
+        def pressed(self, _b):
+            if self.sock:
+                return self.stop("Enter your PIN")
+            try:
+                self.sock = fingers({"cmd": "verify", "test": False}, 2)
+                self.sock.setblocking(False)
+            except OSError:
+                self.sock = None
+                return pad.reset("The fingerprint reader is not answering.\nEnter your PIN")
+            self.buf = b""
+            self.watch = GLib.io_add_watch(self.sock.fileno(), GLib.PRIORITY_DEFAULT,
+                                           GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, self.read)
+            self.timer = GLib.timeout_add_seconds(FINGER_SECONDS, lambda: self.stop("Enter your PIN", timer=True))
+            self.button.add_css_class("listening")
+            pad.reset("Touch the power button\nwith your finger")
+
+        def stop(self, text, timer=False):
+            if self.watch:
+                GLib.source_remove(self.watch)
+            if self.timer and not timer:
+                GLib.source_remove(self.timer)
+            if self.sock:
+                self.sock.close()
+            self.sock = self.watch = self.timer = None
+            self.button.remove_css_class("listening")
+            pad.reset(text)
+            return GLib.SOURCE_REMOVE
+
+        def read(self, *_a):
+            try:
+                data = self.sock.recv(4096)
+            except BlockingIOError:
+                return GLib.SOURCE_CONTINUE
+            except OSError:
+                data = b""
+            if not data:
+                self.watch = None
+                return self.stop("Enter your PIN")
+            self.buf += data
+            *lines, self.buf = self.buf.split(b"\n")
+            for line in lines:
+                try:
+                    m = json.loads(line)
+                except ValueError:
+                    continue
+                event = m.get("event")
+                if event == "match":
+                    finish(0)
+                    return GLib.SOURCE_CONTINUE
+                if event == "nomatch":
+                    pad.reset(f"Not recognised, {m.get('tries', 0)} tries left")
+                elif event == "again":
+                    pad.reset(str(m.get("text", "Lift and touch again")))
+                elif event in ("pin", "none"):
+                    self.watch = None
+                    return self.stop("Enter your PIN once.\nFingerprint needs it after a restart" if m.get("why") == "restart"
+                                     else "Too many tries. Enter your PIN" if event == "pin" else "No finger is set up.\nEnter your PIN")
+            return GLib.SOURCE_CONTINUE
+
+    def submit(pin):
+        finger.stop("Checking")
+        ok, message = lock.check_pin(pin)
+        if not ok:
+            return pad.reset(message)
+        try:
+            with fingers({"cmd": "pinok", "pin": pin}, 2) as s:         # fingers count again after a restart
+                s.recv(4096)
+        except OSError:
+            pass
+        finish(0)
+
+    def key(_c, keyval, _code, _state):
+        char = chr(Gdk.keyval_to_unicode(keyval) or 0)
+        name = {Gdk.KEY_Return: "✓", Gdk.KEY_KP_Enter: "✓", Gdk.KEY_BackSpace: "⌫"}.get(keyval)
+        if keyval == Gdk.KEY_Escape:
+            finish(1)
+        elif name or char in "0123456789" and char:
+            pad.press(None, name or char)
+        return True
+
+    sudo = ask.get("kind") == "sudo"
+    pad = lock.PinPad("Enter your PIN", submit)
+    pad.set_valign(Gtk.Align.START)
+    finger = Finger()
+    title = lock.label("A program wants full control of the phone" if sudo else "A program wants to change the system", "title")
+    what = lock.label(plain(ask.get("text") or ("sudo" if sudo else "Install or remove software"), 300), "what")
+    what.set_wrap_mode(Pango.WrapMode.WORD_CHAR)
+    if sudo:
+        what.add_css_class("command")
+    cancel = Gtk.Button(label="Cancel", focusable=False)
+    cancel.add_css_class("textkey")
+    cancel.connect("clicked", lambda *_: finish(1))
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14, valign=Gtk.Align.CENTER, halign=Gtk.Align.CENTER,
+                  margin_start=24, margin_end=24, margin_top=20, margin_bottom=20)
+    for w in (title, what, pad, finger.button, cancel):
+        box.append(w)
+    win = Gtk.Window(decorated=False)
+    win.add_css_class("approve")
+    win.set_child(Gtk.ScrolledWindow(child=box, hscrollbar_policy=Gtk.PolicyType.NEVER))
+    Shell.init_for_window(win)
+    Shell.set_namespace(win, "phone-approve")
+    Shell.set_layer(win, Shell.Layer.OVERLAY)
+    Shell.set_exclusive_zone(win, -1)
+    Shell.set_keyboard_mode(win, Shell.KeyboardMode.EXCLUSIVE)
+    for edge in (Shell.Edge.TOP, Shell.Edge.BOTTOM, Shell.Edge.LEFT, Shell.Edge.RIGHT):
+        Shell.set_anchor(win, edge, True)
+    keys = Gtk.EventControllerKey()
+    keys.connect("key-pressed", key)
+    win.add_controller(keys)
+    win.present()
+    GLib.timeout_add_seconds(SHOW_SECONDS, lambda: finish(1))
+    loop.run()
+    sys.exit(done["code"])
+
+
+if __name__ == "__main__":
+    mode = sys.argv[1] if len(sys.argv) > 1 else ""
+    if mode == "serve":
+        serve()
+    elif mode == "ui":
+        ui()
+    else:
+        try:
+            sys.exit(client())
+        except (OSError, ValueError, IndexError):
+            sys.exit(1)
