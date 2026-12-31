@@ -4,7 +4,7 @@ import os as _os, sys as _sys
 if _os.environ.get("VEGAS_GPU") != "vegas-settings" and _os.path.exists("/usr/local/bin/vegas-gpu"):
     _os.execv("/usr/local/bin/vegas-gpu", ["vegas-gpu", "vegas-settings", "/usr/bin/python3", __file__, *_sys.argv[1:]])
 
-import json, os, re, shutil, socket, subprocess, threading, time
+import json, os, re, shlex, shutil, signal, socket, subprocess, threading, time
 os.environ.setdefault("GSK_RENDERER", "cairo")
 
 import gi
@@ -126,6 +126,7 @@ CSS = """
 .vs .violet { background-color: #7a4dff; color: #ffffff; }
 .vs .red { background-color: #ff3b1f; color: #ffffff; }
 .vs .grey { background-color: #5b6b86; color: #ffffff; }
+.vs .indigo { background-color: #4b63ff; color: #ffffff; }
 .vs .teal { background-color: #ff0f5b; color: #ffffff; }
 
 .vs .hero { padding: 0 12px; }
@@ -138,6 +139,11 @@ CSS = """
 .vs .hero.good progress { background-color: #2fc850; }
 .vs .about { background-color: @vs_card; border-radius: 28px; padding: 22px; }
 .vs .phone-name { font-size: 24px; }
+.vs .app-top { padding: 8px 0 4px 0; }
+.vs button.app-button { min-height: 76px; border-radius: 24px; padding: 0 6px; background-color: @vs_card; font-weight: 500;
+  font-size: 15px; color: @vs_accent; }
+.vs button.app-button:active { background-color: #283246; }
+.vs button.app-button:disabled { color: #6d7789; }
 """
 
 
@@ -343,8 +349,205 @@ def main_switch(title, handler):
     return row
 
 
+# ---- installed apps
+
+# launchers that are switches, not apps
+NOT_APPS = {"vegas-desktop-mode.desktop", "vegas-phone-mode.desktop", "vegas-boot-fastboot.desktop"}
+# never stopped from here: they carry the phone itself
+NO_STOP = {"vegas-settings.desktop", "org.vegas.Phone.desktop"}
+# packages other parts of the phone build on
+NEEDED = {"chromium": "Chromium Mobile and the web apps use it", "firefox": "Firefox Mobile uses it",
+          "gnome-software": "It installs and updates apps", "thunar": "The desktop mode uses it",
+          "xfce4-terminal": "The desktop mode uses it"}
+# title, icon, types, launchers that can do it without saying so
+DEFAULTS = [
+    ("Browser", "language", ["x-scheme-handler/https", "x-scheme-handler/http", "text/html"],
+     ["firefox-mobile.desktop", "chromium-mobile.desktop"]),
+    ("Photos", "photo_library", ["image/jpeg", "image/png", "image/webp", "image/gif"], []),
+    ("Videos", "movie", ["video/mp4", "video/webm", "video/x-matroska", "video/quicktime"], []),
+    ("Music", "library_music", ["audio/mpeg", "audio/flac", "audio/ogg", "audio/mp4", "audio/x-wav"], []),
+    ("Folders", "folder", ["inode/directory"], ["org.vegas.Files.desktop"]),
+    ("Documents (PDF)", "description", ["application/pdf"], []),
+    ("Calendar", "calendar_month", ["text/calendar"], []),
+    ("Maps", "map", ["x-scheme-handler/geo"], []),
+]
+STARTERS = {"env", "sh", "bash", "python3", "python", "vegas-gpu", "hybris-run", "flatpak", "exec", "gtk-launch"}
+SHARED = {"run", "chromium-mobile"}         # programs that start many apps say nothing about which one runs
+# an optional file that knows further kinds of apps: kind(info) -> id or None, describe(id) -> dict, uninstall(id) -> (ok, text)
+EXTRA_KINDS = os.environ.get("VEGAS_SETTINGS_EXTRA", "/usr/local/lib/vegas-settings/extra.py")
+
+
+def load_extra():
+    if not os.path.exists(EXTRA_KINDS):
+        return None
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("vegas_settings_extra", EXTRA_KINDS)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        SHARED.update(getattr(module, "SHARED", ()))
+        return module
+    except Exception as e:                      # a broken extra must not take the settings away
+        print("extra.py:", e, flush=True)
+        return None
+
+
+def all_apps():
+    apps = [a for a in Gio.AppInfo.get_all() if a.should_show() and a.get_id() not in NOT_APPS]
+    return sorted(apps, key=lambda a: a.get_display_name().lower())
+
+
+def app_picture(info, size):
+    img = Gtk.Image(pixel_size=size, valign=Gtk.Align.CENTER)
+    found = info.get_icon()
+    if found:
+        img.set_from_gicon(found)
+    else:
+        img.set_from_icon_name("md-apps-symbolic")
+    return img
+
+
+def app_program(info):
+    """The file name of the program behind a launcher, without env, vegas-gpu and the like; "" if that says nothing."""
+    try:
+        words = shlex.split(info.get_commandline() or "")
+    except ValueError:
+        return ""
+    skip = False
+    for w in words:
+        name = os.path.basename(w)
+        if skip:
+            skip = False
+        elif name == "vegas-gpu":               # vegas-gpu NAME PROGRAM
+            skip = True
+        elif name not in STARTERS and "=" not in w and not w.startswith("-"):
+            return "" if name in SHARED else name
+    return ""
+
+
+def user_processes():
+    """(pid, launcher it was started from, its program names, its Flatpak) of every process of the user but this one."""
+    out, uid, own = [], os.getuid(), os.getpid()
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            if int(pid) == own or os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/environ", "rb") as f:
+                env = dict(e.split(b"=", 1) for e in f.read().split(b"\0") if b"=" in e)
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                argv = [os.path.basename(a.decode(errors="replace")) for a in f.read().split(b"\0")[:3] if a]
+        except OSError:
+            continue
+        first = argv[1:3] if argv and (argv[0] in STARTERS or argv[0].startswith("python")) else argv[:1]
+        out.append((int(pid), os.path.basename(env.get(b"GIO_LAUNCHED_DESKTOP_FILE", b"").decode(errors="replace")), first,
+                    env.get(b"FLATPAK_ID", b"").decode(errors="replace")))
+    return out
+
+
+def app_processes(info, flatpak="", among=None):
+    """Processes of an app: started from its launcher, running its program, or inside its Flatpak."""
+    program, desktop = app_program(info), info.get_id()
+    return {pid for pid, started, first, inside in (user_processes() if among is None else among)
+            if started == desktop or (program and program in first) or (flatpak and inside == flatpak)}
+
+
+def stop_app(info, flatpak=""):
+    """Asks the app to end, and ends it after two seconds. True if nothing of it is left."""
+    for sig, wait in ((signal.SIGTERM, 2.0), (signal.SIGKILL, 1.0)):
+        for pid in app_processes(info, flatpak):
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                pass
+        end = time.monotonic() + wait
+        while app_processes(info, flatpak):
+            if time.monotonic() > end:
+                break
+            time.sleep(0.1)
+        else:
+            return True
+    return False
+
+
+def folder_size(path):
+    total = 0
+    for base, dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.lstat(os.path.join(base, name)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def size_text(n):
+    return "0 MB" if n < 50_000 else f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB" if n >= 1e7 else f"{n / 1e6:.1f} MB"
+
+
+def flatpaks():
+    out = {}
+    text = sh(["flatpak", "list", "--app", "--columns=application,version,size,installation,origin"], 20)[1]
+    for line in text.splitlines():
+        c = (line.split("\t") + [""] * 5)[:5]
+        out[c[0]] = {"version": c[1], "size": c[2].replace("\u00a0", " "), "where": c[3], "origin": c[4]}
+    return out
+
+
+def packages(infos):
+    """launcher name -> package, for launchers that came with a package."""
+    files = [p for p in (f"/usr/share/applications/{a.get_id()}" for a in infos) if os.path.exists(p)]
+    text = sh(["env", "LC_ALL=C", "pacman", "-Qo", *files], 20)[1] if files else ""
+    return {os.path.basename(m[1]): m[2] for m in re.finditer(r"^(\S+) is owned by (\S+) ", text, re.M)}
+
+
+def package_info(name):
+    text = sh(["env", "LC_ALL=C", "pacman", "-Qi", name], 20)[1]
+    got = dict(re.findall(r"^([A-Z][^:\n]*?)\s*: (.*)$", text, re.M))
+    size = got.get("Installed Size", "").replace("iB", "B")
+    needed = got.get("Required By", "None")
+    return {"version": got.get("Version", ""), "size": size, "needed": "" if needed == "None" else needed.split()[0]}
+
+
+class AppTable:
+    """What kind of app each launcher is. Read once in the background, and again after a change."""
+
+    def __init__(self):
+        self.extra = load_extra()
+        self.flatpaks, self.packages, self.ready = {}, {}, False
+
+    def read(self):
+        self.flatpaks, self.packages = flatpaks(), packages(all_apps())
+        self.ready = True
+
+    def kind(self, info):
+        """(kind, id): flatpak, package, extra, web, appimage, own (a launcher of the user) or phone."""
+        name, line, path = info.get_id()[:-8], info.get_commandline() or "", info.get_filename() or ""
+        if name in self.flatpaks:
+            return "flatpak", name
+        other = self.extra and self.extra.kind(info)
+        if other:
+            return "extra", other
+        if info.get_id() in self.packages:
+            return "package", self.packages[info.get_id()]
+        home = path.startswith(os.path.expanduser("~/"))
+        if home and "--app=http" in line:
+            return "web", line.split("--app=", 1)[1].split()[0]
+        image = re.search(r"(\S+\.appimage)\b", line, re.I)
+        if home and image:
+            return "appimage", image[1]
+        if home and re.search(r"(^|[ =])" + re.escape(os.path.expanduser("~/")), line):
+            return "own", path
+        return "phone", ""
+
+    def label(self, info):
+        kind, name = self.kind(info)
+        return {"flatpak": lambda: self.flatpaks[name]["size"], "extra": lambda: self.extra.describe(name).get("kind", ""),
+                "package": lambda: "System package", "web": lambda: "Web app", "appimage": lambda: "AppImage",
+                "own": lambda: "Added by hand", "phone": lambda: "Part of this phone"}[kind]()
+
+
 # where each page is reached from
-PARENT = {"network": "", "wifi": "network", "mobile": "network", "bluetooth": "", "sound": "", "mic": "sound",
+PARENT = {"network": "", "wifi": "network", "mobile": "network", "bluetooth": "", "apps": "", "defaults": "apps", "sound": "", "mic": "sound",
           "speakers": "sound", "display": "", "battery": "", "storage": "", "security": "", "alerts": "", "system": "", "about": ""}
 
 # what the search finds: title, other words, page
@@ -356,6 +559,8 @@ INDEX = [
     ("Airplane mode", "flight radio off", "network"),
     ("Bluetooth", "connected devices", "bluetooth"),
     ("Pair new device", "bluetooth headphones earbuds speaker keyboard watch", "bluetooth"),
+    ("Apps", "installed applications uninstall remove force stop close", "apps"),
+    ("Default apps", "browser links open with photos videos music files", "defaults"),
     ("Volume", "sound media loud mute quiet", "sound"),
     ("Sound output", "device speaker headphones", "sound"),
     ("App volume", "sound music", "sound"),
@@ -390,6 +595,7 @@ INDEX = [
     ("IMEI", "identity number carrier", "about"),
 ]
 TITLES = {"network": "Network & internet", "wifi": "Wi-Fi", "mobile": "Mobile network", "bluetooth": "Connected devices",
+          "apps": "Apps", "defaults": "Default apps",
           "sound": "Sound", "mic": "Microphone", "speakers": "Speakers & earpiece", "display": "Display", "battery": "Battery",
           "storage": "Storage", "security": "Security", "alerts": "Emergency alerts", "system": "System", "about": "About phone"}
 # names other programs use to open a page
@@ -419,8 +625,15 @@ class VegasSettingsApp(Adw.Application):
         page = args[0] if args else line.getenv("VEGAS_SETTINGS_PAGE") or ""
         win = self.props.active_window or VegasSettingsWindow(application=self)
         page = ALIAS.get(page, page)
+        if page and win.get_visible_dialog():
+            win.get_visible_dialog().close()
         if page in PARENT:
             win.open_page(page, False)
+        elif page.startswith("app:"):               # the page of one app
+            info = next((a for a in all_apps() if a.get_id() == page[4:]), None)
+            if info:
+                win.open_page("apps", False)
+                win.open_app(info)
         win.present()
         return 0
 
@@ -486,7 +699,8 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.home_rows = {}
         for items in (
             (("network", "wifi", "teal", "Wi-Fi, mobile, airplane mode"),
-             ("bluetooth", "devices", "green", "Bluetooth, pairing")),
+             ("bluetooth", "devices", "green", "Bluetooth, pairing"),
+             ("apps", "apps", "indigo", "Installed apps, default apps")),
             (("sound", "volume_up", "pink", "Volume, microphone, speakers"),
              ("display", "brightness_6", "orange", "Brightness, rotation, refresh rate")),
             (("battery", "battery_full", "lime", ""),
@@ -515,12 +729,15 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         none = Gtk.Label(label="Nothing found", css_classes=["dim"], margin_top=40, visible=False)
         page.add(none)
         rows, typing, state = [], [""], {"wait": 0, "hits": None}
+        apps = {a.get_id(): a for a in all_apps()}
 
         def find():
             state["wait"] = 0
             words = (field.get_text() + typing[0]).lower().replace("wifi", "wi-fi").split()
             hits = [(t, tag) for t, more, tag in INDEX
                     if words and all(w in f"{t} {more} {TITLES[tag]}".lower() for w in words)]
+            hits += [(a.get_display_name(), key) for key, a in apps.items()
+                     if words and all(w in a.get_display_name().lower() for w in words)]
             hits.sort(key=lambda h: not h[0].lower().startswith(words[0]))
             if hits == state["hits"] and words:
                 return False
@@ -529,8 +746,11 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
                 grp.remove(r)
             rows.clear()
             for title, tag in hits[:12]:
-                row = Adw.ActionRow(title=title, subtitle=GLib.markup_escape_text(TITLES[tag]), activatable=True)
-                row.connect("activated", lambda _r, t=tag: self.open_page(t))
+                if tag in apps:
+                    row = self.app_row(apps[tag], "App")
+                else:
+                    row = Adw.ActionRow(title=title, subtitle=GLib.markup_escape_text(TITLES[tag]), activatable=True)
+                    row.connect("activated", lambda _r, t=tag: self.open_page(t))
                 grp.add(row)
                 rows.append(row)
             none.set_visible(bool(words) and not hits)
@@ -550,6 +770,315 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         field.set_search_delay(60)
         field.connect("search-changed", later)
         page.connect("shown", lambda *_: field.grab_focus())
+        return page
+
+    # ---------------- APPS ----------------
+    def build_apps_page(self):
+        page = self.new_page("apps")
+        self.table = getattr(self, "table", None) or AppTable()
+        pill = Gtk.Button(css_classes=["search-pill"])
+        inside = Gtk.Box(spacing=14)
+        inside.append(icon("search"))
+        inside.append(Gtk.Label(label="Search apps"))
+        pill.set_child(inside)
+        pill.connect("clicked", lambda *_: self.nav.push(self.build_search()))
+        page.add(pill)
+        page.group().add(link("Default apps", "Browser, photos, videos, folders", "open_in_new",
+                              lambda: self.open_page("defaults")))
+        self.apps_open = page.group("Open now")
+        self.apps_open.set_visible(False)
+        self.apps_group = page.group("All apps")
+        self.apps_rows, self.apps_shown, self.apps_open_rows = [], None, []
+        self.apps_fill()
+        page.connect("shown", lambda *_: self.apps_read())
+        # an installation writes several files: look once, a moment later
+        self.apps_monitor, self.apps_wait = Gio.AppInfoMonitor.get(), 0
+
+        def changed(*_):
+            if not self.apps_wait:
+                self.apps_wait = GLib.timeout_add(1500, again)
+
+        def again():
+            self.apps_wait = 0
+            self.apps_read()
+            return False
+
+        self.apps_monitor.connect("changed", changed)
+        return page
+
+    def app_row(self, info, text):
+        row = Adw.ActionRow(title=GLib.markup_escape_text(info.get_display_name()), subtitle=GLib.markup_escape_text(text),
+                            activatable=True, title_lines=1)
+        row.add_prefix(app_picture(info, 40))
+        row.connect("activated", lambda *_: self.open_app(info))
+        return row
+
+    def apps_read(self):
+        def fetch():
+            self.table.read()
+            infos, now = all_apps(), user_processes()
+            return [a.get_id() for a in infos if a.get_id() != "vegas-settings.desktop"
+                    and app_processes(a, a.get_id()[:-8] if a.get_id()[:-8] in self.table.flatpaks else "", now)]
+        run_bg(fetch, self.apps_fill)
+
+    def apps_fill(self, running=()):
+        infos = all_apps()
+        now = [(a.get_id(), a.get_display_name(), self.table.label(a) if self.table.ready else "") for a in infos]
+        if now != self.apps_shown:
+            self.apps_shown = now
+            for r in self.apps_rows:
+                self.apps_group.remove(r)
+            self.apps_rows = [self.app_row(a, n[2]) for a, n in zip(infos, now)]
+            for r in self.apps_rows:
+                self.apps_group.add(r)
+            self.apps_group.set_title(f"All {len(infos)} apps")
+            self.home_rows["apps"].set_subtitle(f"{len(infos)} installed, default apps")
+        for r in self.apps_open_rows:
+            self.apps_open.remove(r)
+        self.apps_open_rows = [self.app_row(a, "Running") for a in infos if a.get_id() in running]
+        for r in self.apps_open_rows:
+            self.apps_open.add(r)
+        self.apps_open.set_visible(bool(self.apps_open_rows))
+
+    def open_app(self, info):
+        """The page of one app, made anew each time."""
+        self.get_page("apps")
+        name = info.get_display_name()
+        page = SettingsPage(name, "app")
+        page.big.set_visible(False)
+        top = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, css_classes=["app-top"])
+        picture = app_picture(info, 80)
+        picture.set_halign(Gtk.Align.CENTER)
+        top.append(picture)
+        top.append(Gtk.Label(label=name, wrap=True, justify=Gtk.Justification.CENTER, css_classes=["phone-name"]))
+        about = Gtk.Label(label="", css_classes=["dim"])
+        top.append(about)
+        page.add(top)
+        bar = Gtk.Box(spacing=8, homogeneous=True)
+        page.add(bar)
+        buttons = {}
+        for key, word, pic, fn in (("open", "Open", "open_in_new", self.app_open),
+                                   ("remove", "Uninstall", "delete", self.app_uninstall),
+                                   ("stop", "Force stop", "block", self.app_stop)):
+            inside = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+            inside.append(icon(pic))
+            inside.append(Gtk.Label(label=word))
+            b = buttons[key] = Gtk.Button(child=inside, css_classes=["app-button"], sensitive=key == "open")
+            b.connect("clicked", lambda _b, fn=fn: fn(page))
+            bar.append(b)
+        page.info, page.buttons, page.about, page.facts, page.made = info, buttons, about, {}, False
+        page.connect("shown", lambda *_: self.app_read(page))
+        self.nav.push(page)
+
+    def app_read(self, page):
+        info = page.info
+
+        def fetch():
+            if not self.table.ready:
+                self.table.read()
+            kind, name = self.table.kind(info)
+            f = {"kind": kind, "name": name, "version": "", "size": "", "why": "", "what": self.table.label(info)}
+            f["flatpak"] = name if kind == "flatpak" else ""
+            if kind == "flatpak":
+                f.update(self.table.flatpaks[name], what="Flatpak app")
+                data = os.path.expanduser(f"~/.var/app/{name}")
+                f["cache"] = folder_size(data + "/cache")
+                f["data"] = folder_size(data) - f["cache"]
+                f["may"] = self.flatpak_rights(name)
+            elif kind == "package":
+                f.update(package_info(name))
+                f["why"] = NEEDED.get(name) or (f"{f['needed']} needs it" if f["needed"] else "")
+            elif kind == "extra":
+                f.update(self.table.extra.describe(name))
+            elif kind == "appimage" and os.path.exists(name):
+                f["size"] = size_text(os.path.getsize(name))
+            elif kind == "phone":
+                f["why"] = "It is part of this phone's software"
+            f["running"] = bool(app_processes(info, f["flatpak"]))
+            return f
+
+        def show(f):
+            page.facts = f
+            page.about.set_label(" · ".join(x for x in (f["what"], f["version"]) if x))
+            page.buttons["open"].set_sensitive(True)
+            page.buttons["remove"].set_sensitive(not f["why"])
+            page.buttons["stop"].set_sensitive(f["running"] and info.get_id() not in NO_STOP)
+            if page.made:
+                if "cache" in f:
+                    page.cache.set_subtitle(size_text(f["cache"]))
+                    page.clear.set_sensitive(f["cache"] > 0 and not f["running"])
+                return
+            page.made = True
+            if f["size"]:
+                grp = page.group("Storage")
+                grp.add(Adw.ActionRow(title="App", subtitle=f["size"]))
+                if "data" in f:
+                    grp.add(Adw.ActionRow(title="Your data", subtitle=size_text(f["data"])))
+                    page.cache = Adw.ActionRow(title="Cache", subtitle=size_text(f["cache"]))
+                    page.clear = Gtk.Button(label="Clear", valign=Gtk.Align.CENTER,
+                                            sensitive=f["cache"] > 0 and not f["running"])
+                    page.clear.connect("clicked", lambda *_: self.app_clear(page))
+                    page.cache.add_suffix(page.clear)
+                    grp.add(page.cache)
+            if "may" in f:
+                grp = page.group("Permissions")
+                if f["may"]["asks_net"]:
+                    grp.add(self.flag_switch("Internet", "From the next start of the app", "language",
+                                             lambda: f["may"]["net"], lambda on: self.app_net(f["name"], on)))
+                grp.add(lead(Adw.ActionRow(title="Files", subtitle=f["may"]["files"]), "folder"))
+            if f["why"]:
+                page.group().add(lead(Adw.ActionRow(title="Can't be uninstalled", subtitle=GLib.markup_escape_text(f["why"])),
+                                      "info"))
+
+        run_bg(fetch, show)
+
+    @staticmethod
+    def flatpak_rights(name):
+        def context(text):
+            got = {}
+            for key, val in re.findall(r"^(shared|filesystems)=(.*)$", text, re.M):
+                got[key] = [v for v in val.split(";") if v]
+            return got
+        app = context(sh(["flatpak", "info", "--show-permissions", name])[1])
+        mine = context(sh(["flatpak", "override", "--user", "--show", name])[1])
+        places = [p.split(":")[0] for p in app.get("filesystems", []) if not p.startswith("!")]
+        if {"host", "home"} & set(places):
+            files = "All your files"
+        else:
+            known = {"xdg-download": "Downloads", "xdg-pictures": "Pictures", "xdg-videos": "Videos", "xdg-music": "Music",
+                     "xdg-documents": "Documents", "xdg-desktop": "Desktop", "/run/media": "Drives", "/media": "Drives"}
+            named = dict.fromkeys(known[p] for p in places if p in known)
+            files = ", ".join(named) if named else "Only its own, and files you pick"
+        return {"asks_net": "network" in app.get("shared", []), "net": "!network" not in mine.get("shared", []), "files": files}
+
+    def app_net(self, name, on):
+        if sh(["flatpak", "override", "--user", "--share=network" if on else "--unshare=network", name])[0]:
+            self.toast("That did not work")
+
+    def app_open(self, page):
+        ctx = self.get_display().get_app_launch_context()
+        for key in ("VEGAS_GPU", "GSK_RENDERER", "LD_PRELOAD", "VEGAS_SETTINGS_PAGE", "VEGAS_SETTINGS_ID", "VEGAS_SETTINGS_ICONS"):
+            ctx.unsetenv(key)
+        try:
+            page.info.launch([], ctx)
+        except GLib.Error as e:
+            self.toast(e.message)
+        GLib.timeout_add(2500, lambda: self.app_read(page) and False)
+
+    def app_ask(self, page, title, text, word, fn):
+        dlg = Adw.AlertDialog(heading=title, body=text)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("ok", word)
+        dlg.set_response_appearance("ok", Adw.ResponseAppearance.DESTRUCTIVE)
+        dlg.connect("response", lambda _d, r: fn() if r == "ok" else None)
+        dlg.present(self)
+        return dlg
+
+    def app_stop(self, page):
+        name = page.info.get_display_name()
+
+        def done(ok):
+            self.toast(f"{name} stopped" if ok else f"{name} is still running")
+            self.app_read(page)
+
+        self.app_ask(page, f"Force stop {name}?", "Anything not saved is lost.", "Force stop",
+                     lambda: run_bg(lambda: stop_app(page.info, page.facts["flatpak"]), done))
+
+    def app_clear(self, page):
+        cache = os.path.expanduser(f"~/.var/app/{page.facts['flatpak']}/cache")
+        page.clear.set_sensitive(False)
+
+        def clear():
+            for entry in os.scandir(cache) if page.facts["flatpak"] and os.path.isdir(cache) else ():
+                if entry.is_dir(follow_symlinks=False):
+                    shutil.rmtree(entry.path, ignore_errors=True)
+                else:
+                    os.unlink(entry.path)
+
+        run_bg(clear, lambda _r: self.app_read(page))
+
+    def app_uninstall(self, page):
+        info, f = page.info, page.facts
+        name, kind = info.get_display_name(), f["kind"]
+        path = info.get_filename()
+        mine = path and path.startswith(os.path.expanduser("~/.local/share/applications/"))
+        text = {"flatpak": "Its settings and files stay, in case you install it again.",
+                "package": "Its settings and files stay, in case you install it again.",
+                "extra": "Its data is deleted too.",
+                "web": "Only the icon is removed. Your data on the website stays.",
+                "appimage": "The app's file goes to the trash.",
+                "own": "Only the icon is removed, to the trash. The app's own folder stays."}[kind]
+
+        def trash(p):
+            try:
+                return Gio.File.new_for_path(p).trash(None)
+            except GLib.Error as e:
+                print("trash:", e.message, flush=True)
+                return False
+
+        def work():
+            if kind in ("flatpak", "package"):
+                stop_app(info, f["flatpak"])
+                cmd = ["flatpak", "uninstall", f"--{f['where']}", "-y", f["name"]] if kind == "flatpak" else \
+                    ["pkexec", "/usr/bin/pacman", "-R", "--noconfirm", f["name"]]
+                code, _out, err = sh(cmd, 300)
+                if code:
+                    print("uninstall:", err[-300:], flush=True)
+                    refused = code in (126, 127) or "not allowed" in err.lower() or "authoriz" in err.lower()
+                    return False, "Not approved, nothing was removed" if refused else f"{name} could not be uninstalled"
+            elif kind == "extra":
+                return self.table.extra.uninstall(f["name"])
+            else:
+                stop_app(info)
+                if kind == "appimage" and os.path.exists(f["name"]) and not trash(f["name"]):
+                    return False, f"{name} could not be uninstalled"
+            if mine and os.path.exists(path):       # also the phone's own launcher for a package or Flatpak
+                trash(path)
+            return True, f"{name} uninstalled"
+
+        def done(got):
+            ok, words = got
+            self.toast(words)
+            if ok:
+                if self.nav.get_visible_page() is page:
+                    self.nav.pop()
+                self.apps_read()
+            else:
+                self.app_read(page)
+
+        def go():
+            for b in page.buttons.values():
+                b.set_sensitive(False)
+            page.about.set_label("Uninstalling...")
+            run_bg(work, done)
+
+        self.app_ask(page, f"Uninstall {name}?", text, "Uninstall", go)
+
+    def build_defaults_page(self):
+        page = self.new_page("defaults")
+        grp = page.group("", "Which app opens links and files.")
+        apps = {a.get_id(): a for a in all_apps()}
+        for title, pic, types, more in DEFAULTS:
+            able = [a for a in apps.values() if types[0] in (a.get_supported_types() or ()) or a.get_id() in more]
+            now = Gio.AppInfo.get_default_for_type(types[0], False)
+            if now and now.get_id() not in [a.get_id() for a in able]:
+                able.append(now)
+            if not able:
+                continue
+            row = lead(ChoiceRow(title, [a.get_display_name() for a in able]), pic)
+            row.set_selected(next((i for i, a in enumerate(able) if now and a.get_id() == now.get_id()), -1))
+            if not now:
+                row.set_subtitle("Not set")
+
+            def put(r, _p, able=able, types=types):
+                try:
+                    for t in types:
+                        able[r.get_selected()].set_as_default_for_type(t)
+                except GLib.Error as e:
+                    self.toast(e.message)
+
+            row.connect("notify::selected", put)
+            grp.add(row)
         return page
 
     # ---------------- NETWORK ----------------

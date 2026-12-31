@@ -1,5 +1,11 @@
 # Change log
 
+## 2026-12-31 (Apps in Settings)
+- **New Apps page in Settings:** all installed apps, which ones are running, and a page for each with Open, Uninstall and Force stop. Flatpak apps also show their storage, a button to clear the cache, a switch for internet access and which files they can reach.
+- **Default apps:** choose what opens links, photos, videos, music, folders, PDFs, calendar files and maps.
+- The search in Settings finds apps too.
+- Uninstalling a Flatpak or a system package asks on the PIN pad (`src/phone-pin`). Not tried yet: approving an uninstall on the pad itself. Refusing it was tested, and removes nothing.
+
 ## 2026-12-30 (new Settings, one PIN, volume pop-up)
 - **New Settings app** in the style of Android 17 (`src/settings`): a home page with search, a page for each topic, and large switches and sliders. Every earlier setting is still there. Wi-Fi names containing a colon now work, and scrolling over a slider no longer moves it.
 - **One PIN for the lock screen and `sudo`** (`src/phone-pin`), checked by a root service that programs cannot reset. **The lock screen and the fingerprint service now need it:** install `src/phone-pin` before or together with the new `vegas-lock`, or the phone stays locked.
