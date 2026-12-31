@@ -4,4 +4,6 @@ Shows processor, memory, graphics, battery, network and storage live with a grap
 
 `probe.py` reads everything from `/proc` and `/sys`. Graphics use per app needs a counter in the Panfrost driver that costs a little power, so `phone-tasks.service` switches it on only while the app is open. `python3 probe.py` prints one reading as text.
 
+**Status:** new, used on one phone. Closing an app was tested with a made-up app only. This installer has not been run on a phone.
+
 `./install.sh` as root on the phone, `./install.sh undo` to remove it. Needs GTK 4, libadwaita and PyGObject.

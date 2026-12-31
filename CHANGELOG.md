@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-31 (what still needs work)
+- The README links to a list of what is broken, unproven or missing. Task Manager and screenshots now say what was tested.
+
 ## 2026-12-31 (battery, Task Manager, screenshots)
 - **Less battery use in the background.** With the screen on and Task Manager open, the processor went from about 5.3 % busy to 1.3 % on one phone; some of the first number was probably touch use during the measurement.
   - **The camera could stay on after its app was killed** (about 0.6 W, once for 3 hours). It now switches itself off when nothing uses it. Take `vegas/camera/vegas-cam-up` from `mt6835-linux-7.4` too.

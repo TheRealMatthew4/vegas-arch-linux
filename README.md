@@ -5,6 +5,8 @@
 services and phone apps that run on it. The first version of this project ran on Linux 5.15, and its instructions are
 kept [further down](#earlier-bring-up-on-linux-515-history) as history.
 
+**Not finished, and tried on one phone only.** What is broken, unproven or missing: [still to work on](https://github.com/TheRealMatthew4/mt6835-mainline#still-to-work-on).
+
 ## Phone software on Linux 7.4
 
 [`src/phone/`](src/phone/) has the Phone and Messages apps and the cellular service (calls, texts, mobile data).
