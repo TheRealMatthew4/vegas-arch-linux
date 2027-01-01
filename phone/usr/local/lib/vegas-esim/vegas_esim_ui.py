@@ -41,6 +41,17 @@ def box(*children, horizontal=False, spacing=6, css=None):
     return b
 
 
+def keep_focus(widget):
+    """Buttons that leave the text field focused: otherwise touching one closes the on-screen keyboard,
+    the window moves under the finger and the touch is lost."""
+    if isinstance(widget, Gtk.Button):
+        widget.set_focus_on_click(False)
+    child = widget.get_first_child()
+    while child:
+        keep_focus(child)
+        child = child.get_next_sibling()
+
+
 class EsimDialog(Adw.Dialog):
     def __init__(self):
         super().__init__(title="eSIMs", content_width=500, content_height=900)
@@ -255,8 +266,22 @@ class EsimDialog(Adw.Dialog):
         dialog.set_close_response("cancel")
         if extra:
             dialog.set_extra_child(extra)
-        dialog.connect("response", lambda _d, r: r == "go" and action())
+        done = []
+
+        def answer(_d, r):
+            if r == "go" and not done:
+                done.append(True)
+                action()
+
+        def enter(*_):
+            answer(dialog, "go")
+            dialog.close()
+
+        dialog.connect("response", answer)
+        if isinstance(extra, Gtk.Entry):
+            extra.connect("activate", enter)
         dialog.present(self)
+        keep_focus(dialog)
 
     def ask_switch(self, p):
         self.ask(f"Turn on “{title_of(p)}”?",

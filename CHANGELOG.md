@@ -1,5 +1,11 @@
 # Change log
 
+## 2026-12-31 (SIM settings)
+- **New in Settings > Mobile network:** roaming, a name for the SIM, data usage by day with a warning, a limit and a billing day, and the access point (APN). For the SIM in the tray only. See `src/phone/README.md` for what was tested.
+- The phone service needs the new `sims.py`; `src/phone/install.sh` installs it.
+- **eSIM: adding a profile with a QR code works on Linux 7.4.** The scanner has zoom buttons, because the camera cannot focus up close. Calls, texts and data still cannot use an eSIM.
+- Fixed: Save in the eSIM's Rename box could be lost when the keyboard closed.
+
 ## 2026-12-31 (what still needs work)
 - The README links to a list of what is broken, unproven or missing. Task Manager and screenshots now say what was tested.
 

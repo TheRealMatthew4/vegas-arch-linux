@@ -16,7 +16,7 @@ install -m 755 vegas-phone-bar /usr/local/bin/
 python3 -I bar.py
 install -m 755 vegas-phonectl /usr/local/bin/
 python3 -I qs.py
-install -m 644 mms.py modemat.py cbs.py alertview.py /usr/local/lib/vegas-phone/
+install -m 644 mms.py modemat.py cbs.py sims.py alertview.py /usr/local/lib/vegas-phone/
 # only used with the standard modem setup (vegas-modem-setup standard)
 install -D -m 644 modemmanager.conf /etc/systemd/system/ModemManager.service.d/vegas.conf
 install -D -m 644 sysusers.conf /etc/sysusers.d/vegas-radio.conf

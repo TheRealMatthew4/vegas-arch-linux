@@ -67,6 +67,7 @@ class ScanDialog(Adw.Dialog):
         self.found = found
         self.proc = None
         self.pending = False
+        self.zoom = 2.5             # the lens cannot focus up close: look from further away and zoom in
         view = Adw.ToolbarView()
         view.add_top_bar(Adw.HeaderBar())
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin_bottom=20)
@@ -74,6 +75,14 @@ class ScanDialog(Adw.Dialog):
         self.note = Gtk.Label(label="Starting the camera…", wrap=True, margin_start=12, margin_end=12)
         box.append(self.picture)
         box.append(self.note)
+        zooms = Gtk.Box(spacing=12, halign=Gtk.Align.CENTER, homogeneous=True)
+        first = None
+        for z in (1.0, 2.5, 4.0):
+            b = Gtk.ToggleButton(label=f"{z:g}×", css_classes=["pill"], group=first, active=z == self.zoom)
+            first = first or b
+            b.connect("toggled", self.set_zoom, z)
+            zooms.append(b)
+        box.append(zooms)
         view.set_content(box)
         self.set_child(view)
         self.connect("closed", lambda *_: self.stop())
@@ -84,6 +93,11 @@ class ScanDialog(Adw.Dialog):
             self.note.set_label(f"Could not start the camera: {e}")
             return
         threading.Thread(target=self.read, args=(self.proc,), daemon=True).start()
+
+    def set_zoom(self, button, z):
+        if button.get_active():
+            self.zoom = z
+            self.send(f"zoom {z}")
 
     def send(self, line):
         try:
@@ -104,6 +118,7 @@ class ScanDialog(Adw.Dialog):
             kind, _, rest = line.decode(errors="replace").strip().partition(" ")
             if kind == "R":
                 self.send(f"display {rotation()}")
+                self.send(f"zoom {self.zoom}")
             elif kind == "E":
                 error = rest
             elif kind == "F":
@@ -126,7 +141,7 @@ class ScanDialog(Adw.Dialog):
         self.pending = False
         if self.proc:
             self.picture.set_paintable(Gdk.MemoryTexture.new(w, h, Gdk.MemoryFormat.R8G8B8, GLib.Bytes.new(data), w * 3))
-            self.note.set_label("Point the camera at the QR code")
+            self.note.set_label("Hold the phone about half a metre away. Blurry? Move further back and zoom in.")
 
     def done(self, text):
         if self.proc:

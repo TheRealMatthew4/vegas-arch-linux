@@ -4,7 +4,7 @@ import os as _os, sys as _sys
 if _os.environ.get("VEGAS_GPU") != "vegas-settings" and _os.path.exists("/usr/local/bin/vegas-gpu"):
     _os.execv("/usr/local/bin/vegas-gpu", ["vegas-gpu", "vegas-settings", "/usr/bin/python3", __file__, *_sys.argv[1:]])
 
-import json, os, re, shlex, shutil, signal, socket, subprocess, threading, time
+import datetime, json, os, re, shlex, shutil, signal, socket, subprocess, threading, time
 os.environ.setdefault("GSK_RENDERER", "cairo")
 
 import gi
@@ -46,6 +46,7 @@ def run_bg(fn, cb=None):
 
 
 NET_MODES = ["auto", "5g", "4g"]
+DATA_SIZES = [1, 2, 3, 5, 10, 15, 20, 30, 50, 100]          # GB
 
 def nm_fields(line):
     """One line of nmcli -t: fields split at colons, where a colon inside a name is written as \\:"""
@@ -484,6 +485,25 @@ def size_text(n):
     return "0 MB" if n < 50_000 else f"{n / 1e9:.1f} GB" if n >= 1e9 else f"{n / 1e6:.0f} MB" if n >= 1e7 else f"{n / 1e6:.1f} MB"
 
 
+def day_text(iso, weekday=False):
+    try:
+        d = datetime.date.fromisoformat(iso)
+    except ValueError:
+        return "the start"
+    if weekday and d == datetime.date.today():
+        return "Today"
+    return f"{d:%a}, {d:%b} {d.day}" if weekday else f"{d:%b} {d.day}"
+
+def keep_focus(widget):
+    """Buttons that leave the text field focused: otherwise touching one closes the on-screen keyboard,
+    the window moves under the finger and the touch is lost."""
+    if isinstance(widget, Gtk.Button):
+        widget.set_focus_on_click(False)
+    child = widget.get_first_child()
+    while child:
+        keep_focus(child)
+        child = child.get_next_sibling()
+
 def flatpaks():
     out = {}
     text = sh(["flatpak", "list", "--app", "--columns=application,version,size,installation,origin"], 20)[1]
@@ -547,7 +567,7 @@ class AppTable:
 
 
 # where each page is reached from
-PARENT = {"network": "", "wifi": "network", "mobile": "network", "bluetooth": "", "apps": "", "defaults": "apps", "sound": "", "mic": "sound",
+PARENT = {"network": "", "wifi": "network", "mobile": "network", "sims": "mobile", "usage": "mobile", "apn": "mobile", "bluetooth": "", "apps": "", "defaults": "apps", "sound": "", "mic": "sound",
           "speakers": "sound", "display": "", "battery": "", "storage": "", "security": "", "alerts": "", "system": "", "about": ""}
 
 # what the search finds: title, other words, page
@@ -555,7 +575,13 @@ INDEX = [
     ("Wi-Fi", "internet wireless network password scan connect", "wifi"),
     ("Mobile data", "cellular internet 4g 5g sim", "mobile"),
     ("Network mode", "4g 5g lte cellular preferred", "mobile"),
-    ("eSIMs", "sim carrier add", "mobile"),
+    ("SIMs", "sim card esim carrier calls texts data primary", "sims"),
+    ("eSIMs", "sim carrier add qr code", "sims"),
+    ("Data usage", "mobile data used gb billing month cellular", "usage"),
+    ("Data warning and limit", "mobile data cap gb billing", "usage"),
+    ("Billing day", "data usage period month start", "usage"),
+    ("Access point (APN)", "apn access point name carrier user password internet settings", "apn"),
+    ("Roaming", "data abroad travel other networks", "mobile"),
     ("Airplane mode", "flight radio off", "network"),
     ("Bluetooth", "connected devices", "bluetooth"),
     ("Pair new device", "bluetooth headphones earbuds speaker keyboard watch", "bluetooth"),
@@ -594,7 +620,7 @@ INDEX = [
     ("About phone", "model processor version linux kernel", "about"),
     ("IMEI", "identity number carrier", "about"),
 ]
-TITLES = {"network": "Network & internet", "wifi": "Wi-Fi", "mobile": "Mobile network", "bluetooth": "Connected devices",
+TITLES = {"network": "Network & internet", "wifi": "Wi-Fi", "mobile": "Mobile network", "sims": "SIMs", "usage": "Data usage", "apn": "Access point (APN)", "bluetooth": "Connected devices",
           "apps": "Apps", "defaults": "Default apps",
           "sound": "Sound", "mic": "Microphone", "speakers": "Speakers & earpiece", "display": "Display", "battery": "Battery",
           "storage": "Storage", "security": "Security", "alerts": "Emergency alerts", "system": "System", "about": "About phone"}
@@ -649,6 +675,9 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.nav = Adw.NavigationView()
         self.toast_overlay.set_child(self.nav)
         self.pages, self.battery, self.space = {}, None, None
+        self.sim, self.sim_block = None, False                  # what the phone service said about the SIM
+        self.roam_sw = self.sim_row = self.usage_hero = self.apn_save = None
+        self.apn_fresh = self.apn_typed = False
         self.nav.push(self.build_home())
         self.refresh_system_info()
         GLib.timeout_add_seconds(5, self.refresh_system_info)
@@ -679,9 +708,11 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         page = self.get_page(tag)
         if page is None or self.visible(tag):
             return
-        way = [self.home]
-        if PARENT[tag]:
-            way.append(self.get_page(PARENT[tag]))
+        way, up = [], PARENT[tag]
+        while up:
+            way.insert(0, self.get_page(up))
+            up = PARENT[up]
+        way.insert(0, self.home)
         if animate and self.nav.get_visible_page() is way[-1]:
             self.nav.push(page)
         else:
@@ -1114,10 +1145,215 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
         self.net_row = ChoiceRow("Network mode", ["Automatic", "5G preferred", "4G only"])
         self.net_row.connect("notify::selected", self.on_net_mode)
         grp.add(lead(self.net_row, "swap_vert"))
-        grp.add(link("eSIMs", "Add and manage built-in eSIMs", "sim_card", self.open_esim))
+        self.roam_sw = lead(Adw.SwitchRow(title="Roaming", subtitle="Use mobile data on other carriers' networks"), "language")
+        self.roam_sw.set_sensitive(False)
+        self.roam_sw.connect("notify::active", lambda sw, _p: self.sim_block or self.sim_send(roaming=sw.get_active()))
+        grp.add(self.roam_sw)
+        grp = page.group()
+        self.sims_row = link("SIMs", "SIM card and eSIMs", "sim_card", lambda: self.open_page("sims"))
+        self.usage_row = link("Data usage", "", "storage", lambda: self.open_page("usage"))
+        self.apn_row = link("Access point (APN)", "", "settings_ethernet", lambda: self.open_page("apn"))
+        for row in (self.sims_row, self.usage_row, self.apn_row):
+            grp.add(row)
+        page.connect("showing", lambda *_: self.load_sims())
         self.cell_sw_block = False
         self.refresh_cell_status()
         return page
+
+    # ---------------- SIM: usage, access point, name ----------------
+    def phone_ask(self, message, done):
+        """Send one request about the SIM; done(answer) runs on the main loop, with {} if nothing came."""
+        def work():
+            try:
+                s, f = self.phone_socket()
+                s.settimeout(15)
+                f.readline()
+                s.sendall((json.dumps(message) + "\n").encode())
+                for line in f:
+                    got = json.loads(line)
+                    if "sims" in got or "apn_ok" in got:
+                        s.close()
+                        return got
+            except (OSError, ValueError):
+                pass
+            return {}
+        run_bg(work, done)
+
+    def load_sims(self, *_):
+        self.phone_ask({"cmd": "sims"}, self.show_sims)
+
+    def sim_send(self, **change):
+        self.phone_ask(dict(change, cmd="sim_set"), self.show_sims)
+
+    def show_sims(self, got):
+        sim = got.get("sims", {}).get("1") if got else None
+        if not sim:
+            if got == {}:
+                self.toast("The phone service did not answer")
+            return
+        self.sim = sim
+        self.sim_block = True
+        name = sim["name"] or sim["carrier"] or "SIM card"
+        if self.roam_sw:
+            self.roam_sw.set_sensitive(True)
+            self.roam_sw.set_active(sim["roaming"])
+            self.sims_row.set_subtitle(GLib.markup_escape_text(name))
+            self.usage_row.set_subtitle(f"{size_text(sim['used'])} since {day_text(sim['start'])}")
+            self.apn_row.set_subtitle(GLib.markup_escape_text(
+                sim["apn"]["apn"] + (" · your own" if sim["own_apn"] else " · default")))
+        for fill in (self.fill_sims, self.fill_usage, self.fill_apn):
+            fill(sim, name)
+        self.sim_block = False
+
+    def build_sims_page(self):
+        page = self.new_page("sims")
+        grp = page.group("SIM card")
+        self.sim_row = link("SIM card", "", "sim_card", self.rename_sim)
+        grp.add(self.sim_row)
+        grp = page.group("eSIMs")
+        grp.add(link("Manage eSIMs", "Add, name, switch on or remove", "sim_card", self.open_esim))
+        grp = page.group("Used for", "Calls, texts and mobile data cannot use an eSIM yet.")
+        self.used_rows = [lead(Adw.ActionRow(title=t), i) for t, i in
+                          (("Calls", "call"), ("Texts", "sms"), ("Mobile data", "swap_vert"))]
+        for row in self.used_rows:
+            grp.add(row)
+        page.connect("showing", self.load_sims)
+        return page
+
+    def fill_sims(self, sim, name):
+        if self.sim_row:
+            self.sim_row.set_title(GLib.markup_escape_text(name))
+            self.sim_row.set_subtitle(GLib.markup_escape_text(" · ".join(x for x in (sim["carrier"], "tap to rename") if x)))
+            for row in self.used_rows:
+                row.set_subtitle(GLib.markup_escape_text(name))
+
+    def rename_sim(self):
+        if not self.sim:
+            return
+        entry = Gtk.Entry(text=self.sim["name"], placeholder_text=self.sim["carrier"], max_length=40)
+        dlg = Adw.AlertDialog(heading="Name of this SIM", body="Leave empty to show the carrier's name.", extra_child=entry)
+        dlg.add_response("cancel", "Cancel")
+        dlg.add_response("go", "Save")
+        dlg.set_response_appearance("go", Adw.ResponseAppearance.SUGGESTED)
+        dlg.set_close_response("cancel")
+        dlg.connect("response", lambda _d, x: x == "go" and self.sim_send(name=entry.get_text()))
+        entry.connect("activate", lambda *_: (self.sim_send(name=entry.get_text()), dlg.force_close()))
+        dlg.present(self)
+        keep_focus(dlg)
+
+    def build_usage_page(self):
+        page = self.new_page("usage")
+        self.usage_hero = Hero()
+        page.add(self.usage_hero)
+        grp = page.group()
+        self.warn_row = ChoiceRow("Data warning", ["Off"] + [f"{g} GB" for g in DATA_SIZES], "Shows a notification")
+        self.limit_row = ChoiceRow("Data limit", ["Off"] + [f"{g} GB" for g in DATA_SIZES], "Switches mobile data off")
+        self.day_row = ChoiceRow("Billing period starts on", [f"Day {d}" for d in range(1, 29)], "of each month")
+        for row, name, key in ((self.warn_row, "warning", "warn"), (self.limit_row, "block", "limit")):
+            row.connect("notify::selected", lambda w, _p, k=key: self.sim_block or self.sim_send(
+                **{k: ([0] + DATA_SIZES)[w.get_selected()] * 10 ** 9}))
+            grp.add(lead(row, name))
+        self.day_row.connect("notify::selected", lambda w, _p: self.sim_block or self.sim_send(day=w.get_selected() + 1))
+        grp.add(lead(self.day_row, "calendar_month"))
+        self.days_grp = page.group("By day")
+        self.day_rows = []
+        page.connect("showing", self.load_sims)
+        return page
+
+    def fill_usage(self, sim, _name):
+        if not self.usage_hero:
+            return
+        used, cap = sim["used"], sim["limit"] or sim["warn"]
+        number, unit = size_text(used).split(" ")
+        self.usage_hero.show_value(min(100, used * 100 // cap) if cap else 0, "", "")
+        self.usage_hero.number.set_label(number)
+        self.usage_hero.unit.set_label(unit)
+        self.usage_hero.bar.set_visible(bool(cap))
+        text = f"Mobile data since {day_text(sim['start'])}"
+        if cap:
+            text += f", of your {size_text(cap).replace('.0 ', ' ')} {'limit' if sim['limit'] else 'warning'}"
+        if sim["since"] > sim["start"]:
+            text += f". Counting began {day_text(sim['since'])}"
+        self.usage_hero.text.set_label(text + ". Your carrier may count a little differently.")
+        self.usage_hero.text.set_visible(True)
+        for row, key in ((self.warn_row, "warn"), (self.limit_row, "limit")):
+            gb = sim[key] // 10 ** 9
+            row.set_selected(([0] + DATA_SIZES).index(gb) if gb in DATA_SIZES else 0)
+        self.day_row.set_selected(sim["day"] - 1)
+        for row in self.day_rows:
+            self.days_grp.remove(row)
+        self.day_rows = []
+        for day, got, sent in sim["recent"]:
+            if got + sent < 50_000 and self.day_rows:
+                continue
+            row = Adw.ActionRow(title=day_text(day, True), subtitle=f"{size_text(got)} received · {size_text(sent)} sent")
+            row.add_suffix(Gtk.Label(label=size_text(got + sent)))
+            self.days_grp.add(row)
+            self.day_rows.append(row)
+
+    def build_apn_page(self):
+        page = self.new_page("apn")
+        grp = page.group("", "Only change this if your carrier tells you to. A wrong access point stops mobile data and "
+                         "picture messages; the default brings them back. Calls and texts do not use it.")
+        self.apn_name = Adw.EntryRow(title="Name")
+        self.apn_apn = Adw.EntryRow(title="APN", input_purpose=Gtk.InputPurpose.URL)
+        self.apn_user = Adw.EntryRow(title="User name (only if given)", input_purpose=Gtk.InputPurpose.URL)
+        self.apn_pass = Adw.PasswordEntryRow(title="Password (only if given)")
+        self.apn_auth = ChoiceRow("Kind of sign-in", ["None", "PAP", "CHAP", "PAP or CHAP"])
+        for row in (self.apn_name, self.apn_apn, self.apn_user, self.apn_pass, self.apn_auth):
+            grp.add(row)
+        buttons = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.apn_save = Gtk.Button(label="Save", css_classes=["pill", "suggested-action"])
+        self.apn_save.connect("clicked", lambda *_: self.save_apn())
+        self.apn_reset = Gtk.Button(label="Reset to default", css_classes=["pill"])
+        self.apn_reset.connect("clicked", lambda *_: self.send_apn({"cmd": "apn_reset"}))
+        for b in (self.apn_save, self.apn_reset):
+            b.set_focus_on_click(False)
+            b.set_sensitive(False)
+            buttons.append(b)
+        page.add(buttons)
+        self.apn_pass.connect("changed", lambda *_: self.sim_block or setattr(self, "apn_typed", True))
+        self.apn_fresh = True
+        page.connect("showing", lambda *_: (setattr(self, "apn_fresh", True), self.load_sims()))
+        return page
+
+    def fill_apn(self, sim, _name):
+        if not self.apn_save or not self.apn_fresh:
+            return                                  # never over what is being typed
+        self.apn_fresh = self.apn_typed = False
+        apn = sim["apn"]
+        self.apn_name.set_text(apn["name"])
+        self.apn_apn.set_text(apn["apn"])
+        self.apn_user.set_text(apn["user"])
+        self.apn_pass.set_text("")
+        self.apn_pass.set_title("Password (saved, type to replace)" if apn["has_password"] else "Password (only if given)")
+        self.apn_auth.set_selected(apn["auth"])
+        self.apn_save.set_sensitive(True)
+        self.apn_reset.set_sensitive(sim["own_apn"])
+
+    def save_apn(self):
+        new = {"cmd": "apn_set", "name": self.apn_name.get_text(), "apn": self.apn_apn.get_text().strip(),
+               "user": self.apn_user.get_text().strip(), "auth": self.apn_auth.get_selected()}
+        if self.apn_typed:
+            new["password"] = self.apn_pass.get_text()
+        if (new["user"] or new.get("password")) and not new["auth"]:
+            new["auth"] = 3                         # a name or password is of no use without a sign-in
+        self.send_apn(new)
+
+    def send_apn(self, message):
+        self.apn_save.set_sensitive(False)
+        self.apn_reset.set_sensitive(False)
+
+        def done(got):
+            self.apn_save.set_sensitive(True)
+            if got.get("apn_ok"):
+                self.apn_fresh = True
+                self.toast("Saved. Mobile data connects again")
+                self.show_sims(got)
+            else:
+                self.apn_reset.set_sensitive(bool(self.sim and self.sim["own_apn"]))
+                self.toast(got.get("error") or "The phone service did not answer")
+        self.phone_ask(message, done)
 
     def build_wifi_page(self):
         page = self.new_page("wifi")
@@ -1211,7 +1447,7 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
     def phone_socket(self):
         s = socket.socket(socket.AF_UNIX)
         s.settimeout(3)
-        s.connect("/run/vegas-phone.sock")
+        s.connect(os.environ.get("VEGAS_PHONE_SOCK", "/run/vegas-phone.sock"))
         return s, s.makefile("r")
 
     def phone_send(self, *messages):
@@ -1259,6 +1495,8 @@ class VegasSettingsWindow(Adw.ApplicationWindow):
             text = st.get("note") or "Cellular is off"
         elif data == "on":
             text = "Connected · " + network
+        elif data == "roaming":
+            text = "No data while roaming · " + network
         elif data == "starting":
             text = "Connecting data · " + network
         else:

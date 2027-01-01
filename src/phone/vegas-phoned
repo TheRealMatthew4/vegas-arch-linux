@@ -5,16 +5,18 @@ Commands: on, off, dial {number}, answer, hangup, mute {on}, output {to} (earpie
 sms {number, text},
 alert_ok {id}, alert_how {kind, how}, alert_example (emergency alerts),
 contact_save {id?, name, number}, contact_delete {id},
+sims (asks for the SIM settings and data usage), sim_set {roaming | day | warn | limit | name}, apn_set {apn, name, user, password, auth}, apn_reset,
 voicemail, read {number}, seen_calls, data {on}, network {mode}, airplane {on},
 hold, swap, merge, answer_end, reject (a waiting call), hangup,
 dial {number, text} (text: a text call once they answer), textcall {on} (answer or switch to text: the other person is transcribed, typed text is spoken to them), say {text}. Also sends {"contacts": [...]}, {"messages": [...]} to all clients. Every state change is sent to all clients.
 """
 import contextlib
-import array, base64, calendar, glob, grp, json, math, mmap, os, queue, re, select, socket, struct, subprocess, sys, threading, time, wave
+import array, base64, calendar, datetime, glob, grp, json, math, mmap, os, queue, re, select, socket, struct, subprocess, sys, threading, time, wave
 sys.path.insert(0, "/usr/local/lib/vegas-phone")
 import cbs
 import mms
 import modemat
+import sims
 
 SOCK = "/run/vegas-phone.sock"
 TEXTCALL = "/usr/local/lib/vegas-textcall/engine.py"
@@ -923,7 +925,7 @@ def message_notice(phone, number, who, text, key):
 def notify(title, text, app="Messages"):
     """A notification that stays in the notification shade until it is dismissed."""
     subprocess.run(["/usr/local/bin/vegas-vibrate", "400"], check=False)
-    icon = "mail-unread-symbolic" if app == "Messages" else "call-missed-symbolic"
+    icon = {"Messages": "mail-unread-symbolic", "Settings": "network-cellular-symbolic"}.get(app, "call-missed-symbolic")
     args = ["notify-send", "-a", app, "-u", "critical", "-i", icon]
     if app != "Phone":
         as_user(*args, title, text[:120], check=False)
@@ -1122,6 +1124,7 @@ WEAK_5G = -101                          # dBm: 5G was fast at -96 and very slow 
 MODES = ("auto", "5g", "4g")
 
 LEND = 120        # seconds to wait for a connection for a picture message
+FRAMES = "/run/vegas-phone-data.txt"         # request for the modem, there only while it is sent
 SEAL = "909"      # routing table and rule for a connection that is only for them
 
 class Data:
@@ -1153,6 +1156,11 @@ class Data:
         self.area = ""
         self.seen = (None, 0, 0)
         self.calm = time.time()
+        self.usage = sims.Usage()
+        self.number = None                      # the modem's number for the connection
+        self.abroad = False                     # roaming, and that is switched off
+        self.looked = 0
+        self.fresh = False                      # the access point was changed
 
     def set_mode(self, mode):
         if mode not in MODES:
@@ -1163,6 +1171,85 @@ class Data:
         self.gap, self.hold, self.refused = 300, 1800, 1800
         self.phone.push(network=mode)
         self.wake.set()
+
+    def sim(self):
+        return dict({"name": "", "roaming": True, "day": 1, "warn": 0, "limit": 0, "apn": None}, **settings().get("sim1", {}))
+
+    def sim_keep(self, **kw):
+        remember(sim1=dict(settings().get("sim1", {}), **kw))
+
+    def sim_info(self):
+        """For Settings. The password stays here."""
+        d, apn = self.sim(), self.sim()["apn"]
+        shown = {k: v for k, v in (apn or {}).items() if k != "password"}
+        standard = sims.default_apn()
+        return {"name": d["name"], "carrier": self.phone.state["carrier"], "own": self.phone.own,
+                "roaming": d["roaming"], "abroad": self.abroad, "day": d["day"], "warn": d["warn"], "limit": d["limit"],
+                "used": self.usage.used("1", d["day"]), "recent": self.usage.recent("1"), "since": self.usage.d["since"],
+                "start": sims.period(datetime.date.today(), d["day"]).isoformat(),
+                "apn": dict(shown, has_password=bool(apn and apn["password"])) if apn else
+                       {"name": standard, "apn": standard, "user": "", "auth": 0, "has_password": False},
+                "own_apn": bool(apn), "standard": standard}
+
+    def sim_set(self, m):
+        """Only what Settings may change, each checked."""
+        if isinstance(m.get("roaming"), bool):
+            self.sim_keep(roaming=m["roaming"])
+            self.looked = 0
+            self.wake.set()
+        if type(m.get("day")) is int and 1 <= m["day"] <= 28:
+            self.sim_keep(day=m["day"], warned="", stopped="")
+        for k in ("warn", "limit"):
+            if type(m.get(k)) is int and 0 <= m[k] <= 10 ** 13:
+                self.sim_keep(**{k: m[k], "warned" if k == "warn" else "stopped": ""})
+        if isinstance(m.get("name"), str) and m["name"].isprintable():
+            self.sim_keep(name=m["name"].strip()[:40])
+
+    def apn_change(self, apn):
+        self.sim_keep(apn=apn)
+        log("data: access point changed")
+        self.fresh = True                       # the thread closes the old connection and opens the new one
+        self.tries = self.again = 0
+        self.wake.set()
+
+    def close(self):
+        """Ends the connection in the modem too; otherwise it stays open beside a new one."""
+        if self.number is None:
+            return
+        try:
+            sims.write_frames(PRIV + "/frames-volte.txt", FRAMES, close=self.number)
+            subprocess.run(["python3", "/usr/local/sbin/vegas-mipc", FRAMES, sims.DEACT], capture_output=True, timeout=60)
+        finally:
+            self.number = None
+            if os.path.exists(FRAMES):
+                os.unlink(FRAMES)
+
+    def measure(self, force=False):
+        """Data usage, its warning and its limit."""
+        if self.ifc:
+            self.usage.tick(self.ifc)
+        self.usage.save(time.time(), force)
+        d = self.sim()
+        if not (d["warn"] or d["limit"]):
+            return
+        used, now = self.usage.used("1", d["day"]), sims.period(datetime.date.today(), d["day"]).isoformat()
+        if d["limit"] and used >= d["limit"] and self.want and d.get("stopped") != now:
+            self.sim_keep(stopped=now)          # once per period: switched on again by hand, it stays on
+            log("data: limit reached, switching off")
+            self.set(False)
+            notify("Mobile data is off", "You reached your data limit. You can turn it on again in Settings.", "Settings")
+        elif d["warn"] and used >= d["warn"] and d.get("warned") != now:
+            self.sim_keep(warned=now)
+            notify("Data warning", "You have used %.1f GB of mobile data in this period." % (used / 1e9), "Settings")
+
+    def allowed(self):
+        """False while roaming with roaming switched off."""
+        if self.sim()["roaming"]:
+            self.abroad = False
+        elif time.time() - self.looked > 60:
+            self.looked = time.time()
+            self.abroad = self.phone.roaming()
+        return not self.abroad
 
     def note(self, *a):
         """Why the network was switched. No place is written down, only signal and times."""
@@ -1383,6 +1470,8 @@ class Data:
     def state(self):
         if not self.want or self.phone.state["radio"] != "on":
             return "off"
+        if self.abroad:
+            return "roaming"
         return "on" if self.ifc else "starting"
 
     def alive(self):
@@ -1402,8 +1491,9 @@ class Data:
         return self.lost < 2
 
     def servers(self):
+        apn = self.sim()["apn"]
         for l in self.phone.at.cmd("AT+CGCONTRDP"):
-            if "fast." not in l:
+            if ("\"" + apn["apn"].lower() if apn else "fast.") not in l.lower():
                 continue
             out = []
             for f in re.findall(r'"((?:\d+\.){15}\d+)"', l):
@@ -1416,8 +1506,18 @@ class Data:
     def up(self):
         for n in range(4):                            # what an earlier connection left: addresses and a route
             run("ip", "link", "set", "ccmni%d" % n, "down")
-        r = subprocess.run(["python3", "/usr/local/sbin/vegas-mipc", "frames-volte.txt", "DATA_ACT_CALL_REQ"],
-                           cwd=PRIV, capture_output=True, text=True, timeout=150)
+        apn, frames = self.sim()["apn"], "frames-volte.txt"
+        if apn:
+            frames = FRAMES
+            sims.write_frames(PRIV + "/frames-volte.txt", FRAMES, apn)
+        try:
+            r = subprocess.run(["python3", "/usr/local/sbin/vegas-mipc", frames, "DATA_ACT_CALL_REQ"],
+                               cwd=PRIV, capture_output=True, text=True, timeout=150)
+        finally:
+            if os.path.exists(FRAMES):
+                os.unlink(FRAMES)
+        n = re.search(r"[08]125 = ([0-9a-f]{2})000000", r.stdout)
+        self.number = int(n.group(1), 16) if n else None
         m = re.search(r"[08]109 = ([0-9a-f]{32})", r.stdout)
         if not m:
             log("data: no address from the modem")
@@ -1447,6 +1547,7 @@ class Data:
 
     def down(self):
         if self.ifc:
+            self.measure(True)
             run("resolvectl", "revert", self.ifc)
             run("ip", "link", "set", self.ifc, "down")
             if self.sealed:
@@ -1469,7 +1570,14 @@ class Data:
             self.wake.wait(10)
             self.wake.clear()
             try:
-                if self.phone.state["radio"] != "on" or not (self.want or self.needs):
+                self.measure()
+                if self.fresh and self.phone.state["radio"] == "on" and self.phone.state["call"] == "idle":
+                    self.fresh = False
+                    self.down()
+                    self.close()
+                if self.phone.state["radio"] == "on" and (self.want or self.needs) and not self.allowed():
+                    self.down()
+                elif self.phone.state["radio"] != "on" or not (self.want or self.needs):
                     self.down()
                     self.tries = 0
                     if self.phone.state["radio"] != "on":
@@ -2002,7 +2110,7 @@ class Phone:
         self.send_all(self.shared())
 
     def roaming(self):
-        return any(re.match(r"\+CEREG: \d+,5", l) for l in self.at.cmd("AT+CEREG?", 4))
+        return any(re.match(r"\+C(E|5G)REG: \d+,5", l) for c in ("AT+CEREG?", "AT+C5GREG?") for l in self.at.cmd(c, 4))
 
     def resend(self, m):
         parts = []
@@ -2164,6 +2272,20 @@ class Phone:
             return
         if cmd == "network":                                # auto, 5g or 4g
             self.data.set_mode(m.get("mode"))
+            return
+        if cmd == "sims":
+            self.send_all({"sims": {"1": self.data.sim_info()}})
+            return
+        if cmd == "sim_set":
+            self.data.sim_set(m)
+            self.send_all({"sims": {"1": self.data.sim_info()}})
+            return
+        if cmd in ("apn_set", "apn_reset"):
+            try:
+                self.data.apn_change(sims.check_apn(m, self.data.sim()["apn"]) if cmd == "apn_set" else None)
+                self.send_all({"sims": {"1": self.data.sim_info()}, "apn_ok": True})
+            except (ValueError, TypeError) as e:
+                self.send_all({"apn_ok": False, "error": str(e) if type(e) is ValueError else "That does not look right"})
             return
         if cmd == "identity":                               # Settings asks; only ever sent on request
             got = [x for l in self.at.cmd("AT+CGSN") for x in re.findall(r"(?<!\d)\d{15}(?!\d)", l)]
