@@ -1,5 +1,8 @@
 # Change log
 
+## 2026-12-31 (low battery)
+- **New: the phone switches itself off cleanly at 3 %** (`src/battery-guard`), with warnings at 15 and 5 %. Before this it was sent to sleep at 2 % and would have run until it cut out. `vegas-sleep` now checks the battery during sleep. Tested with pretend readings only; a real run down to 3 % is still to do.
+
 ## 2026-12-31 (SIM settings)
 - **New in Settings > Mobile network:** roaming, a name for the SIM, data usage by day with a warning, a limit and a billing day, and the access point (APN). For the SIM in the tray only. See `src/phone/README.md` for what was tested.
 - The phone service needs the new `sims.py`; `src/phone/install.sh` installs it.

@@ -1,0 +1,11 @@
+[Unit]
+Description=Warn about a low battery and switch off before it is empty
+After=vegas-battery-gauge.service
+
+[Service]
+ExecStart=/usr/local/sbin/vegas-battery-guard
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

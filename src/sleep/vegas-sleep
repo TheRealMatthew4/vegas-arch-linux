@@ -38,6 +38,28 @@ modem_wake() {
     irq=$(cat /sys/power/pm_wakeup_irq 2>/dev/null) || return 1
     awk -v n="$irq:" '$1 == n && $NF ~ /^CCIF/ {found = 1} END {exit !found}' /proc/interrupts
 }
+# true when vegas-battery-guard has to act: at 15 and 5 % it warns, at 3 % it switches the phone off
+battery_level() { cat /sys/class/power_supply/battery/capacity 2>/dev/null || echo 100; }
+battery_due() {
+    local now volt w
+    now=$(battery_level)
+    for w in 15 5 3; do [ "$level" -gt $w ] && [ "$now" -le $w ] && return 0; done
+    [ "$now" -le 3 ] && return 0
+    volt=$(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null || echo 0)
+    [ "$volt" -gt 2000000 ] && [ "$volt" -lt 3350000 ]
+}
+# set the timer for the next look at the battery, or for the alarm if that is sooner
+set_timer() {
+    local now t
+    now=$(cat /sys/class/rtc/rtc0/since_epoch)
+    look_at=$((now + ($(battery_level) > 20 ? 3600 : 900)))
+    t=$look_at
+    [ -z "$wake_at" ] || [ "$wake_at" -gt $t ] || t=$wake_at
+    [ $t -gt $((now + 2)) ] || t=$((now + 2))
+    echo 0 > /sys/class/rtc/rtc0/wakealarm
+    echo $t > /sys/class/rtc/rtc0/wakealarm
+}
+looked() { [ "$(cat /sys/class/rtc/rtc0/since_epoch)" -ge "$look_at" ]; }
 # false while there is a call (the phone service notices one within a second or two)
 no_call() {
     timeout 5 python3 -c 'import json, socket, sys
@@ -94,7 +116,9 @@ if [ -n "$next" ]; then
     [ $next -ge 20 ] || { echo "an alarm is about to ring, not sleeping"; exit 2; }
     [ -n "$wake" ] && [ "$wake" -le $next ] || wake=$next
 fi
-[ -n "$wake" ] && echo "+$wake" > /sys/class/rtc/rtc0/wakealarm
+wake_at=
+[ -z "$wake" ] || wake_at=$(($(cat /sys/class/rtc/rtc0/since_epoch) + wake))
+level=$(battery_level)
 sync
 # the stuck-processor watchdog can take a processor that is asleep in s2idle for a stuck one and panic
 watchdog=$(cat /proc/sys/kernel/watchdog)
@@ -102,19 +126,21 @@ echo 0 > /proc/sys/kernel/watchdog
 # like Android: serve the modem and go straight back to sleep, with everything still prepared
 modem=0
 while :; do
+    set_timer
     echo mem > /sys/power/state
     rc=$?
-    [ $rc = 0 ] && modem_wake || break
+    [ $rc = 0 ] && { modem_wake || looked; } || break
     sleep 4    # its request is served, and a call or text shows up
     n=0; while [ -e /run/vegas-phone.busy ] && [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done    # picture message
     [ "$(cat /run/vegas-screen/state)" = off ] || break
     [ ! -e /run/vegas-nosleep ] || break    # someone wants to work over SSH
     no_call || break
+    battery_due && { echo "battery at $(battery_level) %, waking up for it"; break; }
     # the timed wake passed while we were up
-    [ -z "$wake" ] || [ -n "$(cat /sys/class/rtc/rtc0/wakealarm)" ] || break
+    [ -z "$wake_at" ] || [ "$(cat /sys/class/rtc/rtc0/since_epoch)" -lt "$wake_at" ] || break
     modem=$((modem + 1))
 done
-[ $modem = 0 ] || echo "went back to sleep $modem times after waking for the modem"
+[ $modem = 0 ] || echo "went back to sleep $modem times after waking for the modem or a look at the battery"
 # undo the pre-sleep changes first: with them still in place the display reset had no effect
 trap - EXIT INT TERM
 restore

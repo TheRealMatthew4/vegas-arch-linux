@@ -1,0 +1,135 @@
+#!/usr/bin/python3
+"""vegas-battery-guard: warns when the battery gets low and switches the phone off cleanly before it is empty.
+
+Warnings at 15 and 5 %. At 3 %, or when the voltage stays very low, a notice and half a minute later a clean
+power off; plugging in a charger stops it. During a call it waits until 1 %. vegas-sleep looks at the battery
+during sleep and wakes the phone in time (see vegas-sleep).
+VEGAS_BATTERY_DIR, VEGAS_BATTERY_DRY (say it, do nothing) and VEGAS_BATTERY_FAST (no waiting) are for tests.
+"""
+import json, os, socket, subprocess, time
+
+BAT = os.environ.get("VEGAS_BATTERY_DIR", "/sys/class/power_supply/battery")
+DRY = "VEGAS_BATTERY_DRY" in os.environ
+FAST = "VEGAS_BATTERY_FAST" in os.environ
+WARN = (15, 5)
+OFF, OFF_IN_CALL = 3, 1
+EMPTY = 3_300_000                       # microvolts, in three readings in a row: the percentage can be wrong
+NOTICE = 30                             # seconds from the notice to the power off
+NOSLEEP = "/run/vegas-nosleep"
+AS_USER = ["setpriv", "--reuid=alarm", "--regid=alarm", "--init-groups", "env", "HOME=/home/alarm",
+           "XDG_RUNTIME_DIR=/run/user/1000", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"]
+
+
+def read(name):
+    try:
+        with open(os.path.join(BAT, name)) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def number(name):
+    """None when it cannot be read: a failed reading must never switch the phone off."""
+    try:
+        return int(read(name))
+    except ValueError:
+        return None
+
+
+def charging():
+    return read("status") != "Discharging"      # also when unknown
+
+
+def run(*cmd):
+    try:
+        subprocess.run(cmd, timeout=15, check=False)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        print("could not run", cmd[0], e, flush=True)
+
+
+def tell(title, text, buzz=400):
+    print(title, "|", text, flush=True)
+    if not DRY:
+        run("/usr/local/bin/vegas-vibrate", str(buzz))
+        run(*AS_USER, "notify-send", "-a", "Battery", "-u", "critical", "-i", "battery-caution-symbolic",
+            "-h", "string:x-canonical-private-synchronous:vegas-battery", title, text)
+
+
+def in_call():
+    if DRY:
+        return "VEGAS_BATTERY_CALL" in os.environ
+    try:
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(3)
+        s.connect("/run/vegas-phone.sock")
+        call = json.loads(s.makefile().readline()).get("call", "idle")
+        s.close()
+        return call != "idle"
+    except (OSError, ValueError):
+        return False
+
+
+def pause(seconds):
+    time.sleep(0.05 if FAST else seconds)
+
+
+class Guard:
+    def __init__(self):
+        self.told = 101                 # lowest warning given since the last charge
+        self.weak = 0
+
+    def empty(self):
+        """Why the phone has to go off now, or "". Asked only while discharging."""
+        level, volt = number("capacity"), number("voltage_now")
+        self.weak = self.weak + 1 if volt is not None and 2_000_000 < volt < EMPTY else 0
+        if self.weak >= 3:
+            return "voltage %.2f V" % (volt / 1e6)
+        if level is not None and level <= (OFF_IN_CALL if in_call() else OFF):
+            return "%d %%" % level
+        return ""
+
+    def step(self):
+        """One look. True when the phone is going off."""
+        if charging():
+            self.told, self.weak = 101, 0
+            return False
+        why = self.empty()
+        if why:
+            return self.finish(why)
+        level = number("capacity")
+        due = [w for w in WARN if level is not None and level <= w < self.told]
+        if due:
+            self.told = min(due)
+            tell("Battery low", "%d %% left. Plug in the charger%s." % (level, "" if level > 5 else " now"))
+        return False
+
+    def finish(self, why):
+        mine = not DRY and not os.path.exists(NOSLEEP)
+        if mine:
+            open(NOSLEEP, "w").close()
+        tell("Switching off", "The battery is empty (%s). Plug in the charger to stop this." % why, 1000)
+        for _ in range(NOTICE):
+            pause(1)
+            if charging():
+                if mine and os.path.exists(NOSLEEP):
+                    os.unlink(NOSLEEP)
+                self.told, self.weak = 101, 0
+                tell("Charging", "The phone stays on.")
+                return False
+        print("powering off:", why, flush=True)
+        if not DRY:
+            os.sync()
+            run("systemctl", "poweroff")
+            time.sleep(120)
+        return True
+
+
+def main():
+    guard = Guard()
+    while not guard.step():
+        level = number("capacity")
+        pause(10 if guard.weak or (level is not None and level <= 16) else 30)
+
+
+if __name__ == "__main__":
+    main()
