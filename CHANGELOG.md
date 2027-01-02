@@ -1,5 +1,9 @@
 # Change log
 
+## 2027-01-02 (Task Manager icon, window buttons)
+- **Task Manager has an icon in the app drawer.** An old icon index in `/usr/local/share/icons/hicolor` hid it; `install.sh` now removes that index. The icon is the one of the app Resources (GPL-3.0-or-later, see `NOTICE.md`).
+- **Fixed: Task Manager and Settings showed minimize, maximize and close buttons in phone mode**, where the phone's own bar closes apps. Desktop mode keeps them.
+
 ## 2026-12-31 (low battery)
 - **New: the phone switches itself off cleanly at 3 %** (`src/battery-guard`), with warnings at 15 and 5 %. Before this it was sent to sleep at 2 % and would have run until it cut out. `vegas-sleep` now checks the battery during sleep. Tested with pretend readings only; a real run down to 3 % is still to do.
 

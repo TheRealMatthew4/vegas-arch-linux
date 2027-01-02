@@ -160,7 +160,7 @@ class Page(Adw.NavigationPage):
         super().__init__(title=title, tag=tag)
         view = Adw.ToolbarView()
         bar = Adw.HeaderBar(show_back_button=False)
-        if "XFCE" not in os.environ.get("XDG_CURRENT_DESKTOP", "").upper():     # the phone's own bar closes apps
+        if os.environ.get("XDG_CURRENT_DESKTOP", "").upper() != "XFCE":     # phone mode is "XFCE:labwc"; its own bar closes apps
             bar.set_show_start_title_buttons(False)
             bar.set_show_end_title_buttons(False)
         if not home:
